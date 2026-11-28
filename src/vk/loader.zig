@@ -1,0 +1,386 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright (c) 2026 buntatoes
+//
+// Dynamic Vulkan 1.3 / 1.4 loader (vulkan-1.dll on Windows PE, optional mock/host loader in tests)
+// with Vulkan 1.3 baseline + 1.4 opportunistic feature capability flags.
+
+const std = @import("std");
+const builtin = @import("builtin");
+const vk = @import("types.zig");
+const abi = @import("../com/abi.zig");
+
+pub const vk_cc = abi.win_cc;
+
+pub const PfnVoidFunction = *const fn () callconv(vk_cc) void;
+pub const PfnGetInstanceProcAddr = *const fn (vk.Instance, [*:0]const u8) callconv(vk_cc) ?PfnVoidFunction;
+pub const PfnGetDeviceProcAddr = *const fn (vk.Device, [*:0]const u8) callconv(vk_cc) ?PfnVoidFunction;
+pub const PfnEnumerateInstanceVersion = *const fn (*u32) callconv(vk_cc) vk.Result;
+pub const PfnEnumerateInstanceExtensionProperties = *const fn (?[*:0]const u8, *u32, ?[*]vk.ExtensionProperties) callconv(vk_cc) vk.Result;
+pub const PfnCreateInstance = *const fn (*const vk.InstanceCreateInfo, ?*const anyopaque, *vk.Instance) callconv(vk_cc) vk.Result;
+pub const PfnDestroyInstance = *const fn (vk.Instance, ?*const anyopaque) callconv(vk_cc) void;
+pub const PfnEnumeratePhysicalDevices = *const fn (vk.Instance, *u32, ?[*]vk.PhysicalDevice) callconv(vk_cc) vk.Result;
+pub const PfnGetPhysicalDeviceProperties = *const fn (vk.PhysicalDevice, *vk.PhysicalDeviceProperties) callconv(vk_cc) void;
+pub const PfnGetPhysicalDeviceMemoryProperties = *const fn (vk.PhysicalDevice, *vk.PhysicalDeviceMemoryProperties) callconv(vk_cc) void;
+pub const PfnGetPhysicalDeviceQueueFamilyProperties = *const fn (vk.PhysicalDevice, *u32, ?[*]vk.QueueFamilyProperties) callconv(vk_cc) void;
+pub const PfnEnumerateDeviceExtensionProperties = *const fn (vk.PhysicalDevice, ?[*:0]const u8, *u32, ?[*]vk.ExtensionProperties) callconv(vk_cc) vk.Result;
+pub const PfnCreateDevice = *const fn (vk.PhysicalDevice, *const vk.DeviceCreateInfo, ?*const anyopaque, *vk.Device) callconv(vk_cc) vk.Result;
+pub const PfnDestroyDevice = *const fn (vk.Device, ?*const anyopaque) callconv(vk_cc) void;
+pub const PfnGetDeviceQueue = *const fn (vk.Device, u32, u32, *vk.Queue) callconv(vk_cc) void;
+pub const PfnDeviceWaitIdle = *const fn (vk.Device) callconv(vk_cc) vk.Result;
+pub const PfnQueueWaitIdle = *const fn (vk.Queue) callconv(vk_cc) vk.Result;
+pub const PfnCreateWin32SurfaceKHR = *const fn (vk.Instance, *const vk.Win32SurfaceCreateInfoKHR, ?*const anyopaque, *vk.SurfaceKHR) callconv(vk_cc) vk.Result;
+pub const PfnDestroySurfaceKHR = *const fn (vk.Instance, vk.SurfaceKHR, ?*const anyopaque) callconv(vk_cc) void;
+pub const PfnGetPhysicalDeviceSurfaceCapabilitiesKHR = *const fn (vk.PhysicalDevice, vk.SurfaceKHR, *vk.SurfaceCapabilitiesKHR) callconv(vk_cc) vk.Result;
+pub const PfnGetPhysicalDeviceSurfaceFormatsKHR = *const fn (vk.PhysicalDevice, vk.SurfaceKHR, *u32, ?[*]vk.SurfaceFormatKHR) callconv(vk_cc) vk.Result;
+pub const PfnGetPhysicalDeviceSurfacePresentModesKHR = *const fn (vk.PhysicalDevice, vk.SurfaceKHR, *u32, ?[*]vk.PresentModeKHR) callconv(vk_cc) vk.Result;
+pub const PfnCreateSwapchainKHR = *const fn (vk.Device, *const vk.SwapchainCreateInfoKHR, ?*const anyopaque, *vk.SwapchainKHR) callconv(vk_cc) vk.Result;
+pub const PfnDestroySwapchainKHR = *const fn (vk.Device, vk.SwapchainKHR, ?*const anyopaque) callconv(vk_cc) void;
+pub const PfnGetSwapchainImagesKHR = *const fn (vk.Device, vk.SwapchainKHR, *u32, ?[*]vk.Image) callconv(vk_cc) vk.Result;
+pub const PfnAcquireNextImageKHR = *const fn (vk.Device, vk.SwapchainKHR, u64, vk.Semaphore, vk.Fence, *u32) callconv(vk_cc) vk.Result;
+pub const PfnQueuePresentKHR = *const fn (vk.Queue, *const vk.PresentInfoKHR) callconv(vk_cc) vk.Result;
+pub const PfnCmdPipelineBarrier2 = *const fn (vk.CommandBuffer, *const vk.DependencyInfo) callconv(vk_cc) void;
+pub const PfnCreateBuffer = *const fn (vk.Device, *const vk.BufferCreateInfo, ?*const anyopaque, *vk.Buffer) callconv(vk_cc) vk.Result;
+pub const PfnDestroyBuffer = *const fn (vk.Device, vk.Buffer, ?*const anyopaque) callconv(vk_cc) void;
+pub const PfnGetBufferMemoryRequirements = *const fn (vk.Device, vk.Buffer, *vk.MemoryRequirements) callconv(vk_cc) void;
+pub const PfnCreateImage = *const fn (vk.Device, *const vk.ImageCreateInfo, ?*const anyopaque, *vk.Image) callconv(vk_cc) vk.Result;
+pub const PfnDestroyImage = *const fn (vk.Device, vk.Image, ?*const anyopaque) callconv(vk_cc) void;
+pub const PfnGetImageMemoryRequirements = *const fn (vk.Device, vk.Image, *vk.MemoryRequirements) callconv(vk_cc) void;
+pub const PfnCreateImageView = *const fn (vk.Device, *const vk.ImageViewCreateInfo, ?*const anyopaque, *vk.ImageView) callconv(vk_cc) vk.Result;
+pub const PfnDestroyImageView = *const fn (vk.Device, vk.ImageView, ?*const anyopaque) callconv(vk_cc) void;
+pub const PfnAllocateMemory = *const fn (vk.Device, *const vk.MemoryAllocateInfo, ?*const anyopaque, *vk.DeviceMemory) callconv(vk_cc) vk.Result;
+pub const PfnFreeMemory = *const fn (vk.Device, vk.DeviceMemory, ?*const anyopaque) callconv(vk_cc) void;
+pub const PfnBindBufferMemory = *const fn (vk.Device, vk.Buffer, vk.DeviceMemory, u64) callconv(vk_cc) vk.Result;
+pub const PfnBindImageMemory = *const fn (vk.Device, vk.Image, vk.DeviceMemory, u64) callconv(vk_cc) vk.Result;
+pub const PfnMapMemory = *const fn (vk.Device, vk.DeviceMemory, u64, u64, u32, *?*anyopaque) callconv(vk_cc) vk.Result;
+pub const PfnUnmapMemory = *const fn (vk.Device, vk.DeviceMemory) callconv(vk_cc) void;
+pub const PfnCreateShaderModule = *const fn (vk.Device, *const vk.ShaderModuleCreateInfo, ?*const anyopaque, *vk.ShaderModule) callconv(vk_cc) vk.Result;
+pub const PfnDestroyShaderModule = *const fn (vk.Device, vk.ShaderModule, ?*const anyopaque) callconv(vk_cc) void;
+pub const PfnCreateDescriptorSetLayout = *const fn (vk.Device, *const vk.DescriptorSetLayoutCreateInfo, ?*const anyopaque, *vk.DescriptorSetLayout) callconv(vk_cc) vk.Result;
+pub const PfnDestroyDescriptorSetLayout = *const fn (vk.Device, vk.DescriptorSetLayout, ?*const anyopaque) callconv(vk_cc) void;
+pub const PfnCreateDescriptorPool = *const fn (vk.Device, *const vk.DescriptorPoolCreateInfo, ?*const anyopaque, *vk.DescriptorPool) callconv(vk_cc) vk.Result;
+pub const PfnDestroyDescriptorPool = *const fn (vk.Device, vk.DescriptorPool, ?*const anyopaque) callconv(vk_cc) void;
+pub const PfnAllocateDescriptorSets = *const fn (vk.Device, *const vk.DescriptorSetAllocateInfo, [*]vk.DescriptorSet) callconv(vk_cc) vk.Result;
+pub const PfnUpdateDescriptorSets = *const fn (vk.Device, u32, ?[*]const vk.WriteDescriptorSet, u32, ?*const anyopaque) callconv(vk_cc) void;
+pub const PfnCreatePipelineLayout = *const fn (vk.Device, *const vk.PipelineLayoutCreateInfo, ?*const anyopaque, *vk.PipelineLayout) callconv(vk_cc) vk.Result;
+pub const PfnDestroyPipelineLayout = *const fn (vk.Device, vk.PipelineLayout, ?*const anyopaque) callconv(vk_cc) void;
+pub const PfnCreateGraphicsPipelines = *const fn (vk.Device, vk.PipelineCache, u32, [*]const vk.GraphicsPipelineCreateInfo, ?*const anyopaque, [*]vk.Pipeline) callconv(vk_cc) vk.Result;
+pub const PfnDestroyPipeline = *const fn (vk.Device, vk.Pipeline, ?*const anyopaque) callconv(vk_cc) void;
+pub const PfnCreateCommandPool = *const fn (vk.Device, *const vk.CommandPoolCreateInfo, ?*const anyopaque, *vk.CommandPool) callconv(vk_cc) vk.Result;
+pub const PfnDestroyCommandPool = *const fn (vk.Device, vk.CommandPool, ?*const anyopaque) callconv(vk_cc) void;
+pub const PfnAllocateCommandBuffers = *const fn (vk.Device, *const vk.CommandBufferAllocateInfo, [*]vk.CommandBuffer) callconv(vk_cc) vk.Result;
+pub const PfnBeginCommandBuffer = *const fn (vk.CommandBuffer, *const vk.CommandBufferBeginInfo) callconv(vk_cc) vk.Result;
+pub const PfnEndCommandBuffer = *const fn (vk.CommandBuffer) callconv(vk_cc) vk.Result;
+pub const PfnCmdBeginRendering = *const fn (vk.CommandBuffer, *const vk.RenderingInfo) callconv(vk_cc) void;
+pub const PfnCmdEndRendering = *const fn (vk.CommandBuffer) callconv(vk_cc) void;
+pub const PfnCmdBindPipeline = *const fn (vk.CommandBuffer, u32, vk.Pipeline) callconv(vk_cc) void;
+pub const PfnCmdBindDescriptorSets = *const fn (vk.CommandBuffer, u32, vk.PipelineLayout, u32, u32, [*]const vk.DescriptorSet, u32, ?[*]const u32) callconv(vk_cc) void;
+pub const PfnCmdSetViewport = *const fn (vk.CommandBuffer, u32, u32, [*]const vk.Viewport) callconv(vk_cc) void;
+pub const PfnCmdSetScissor = *const fn (vk.CommandBuffer, u32, u32, [*]const vk.Rect2D) callconv(vk_cc) void;
+pub const PfnCmdBindVertexBuffers = *const fn (vk.CommandBuffer, u32, u32, [*]const vk.Buffer, [*]const u64) callconv(vk_cc) void;
+pub const PfnCmdBindIndexBuffer = *const fn (vk.CommandBuffer, vk.Buffer, u64, vk.IndexType) callconv(vk_cc) void;
+pub const PfnCmdDraw = *const fn (vk.CommandBuffer, u32, u32, u32, u32) callconv(vk_cc) void;
+pub const PfnCmdDrawIndexed = *const fn (vk.CommandBuffer, u32, u32, u32, i32, u32) callconv(vk_cc) void;
+pub const PfnCmdCopyImageToBuffer = *const fn (vk.CommandBuffer, vk.Image, vk.ImageLayout, vk.Buffer, u32, [*]const vk.BufferImageCopy) callconv(vk_cc) void;
+pub const PfnQueueSubmit = *const fn (vk.Queue, u32, [*]const vk.SubmitInfo, vk.Fence) callconv(vk_cc) vk.Result;
+pub const PfnCreateFence = *const fn (vk.Device, *const vk.FenceCreateInfo, ?*const anyopaque, *vk.Fence) callconv(vk_cc) vk.Result;
+pub const PfnDestroyFence = *const fn (vk.Device, vk.Fence, ?*const anyopaque) callconv(vk_cc) void;
+pub const PfnWaitForFences = *const fn (vk.Device, u32, [*]const vk.Fence, u32, u64) callconv(vk_cc) vk.Result;
+
+/// Negotiated Vulkan 1.3 baseline + Vulkan 1.4 opportunistic capability summary.
+pub const FeatureProfile = struct {
+    api_version: u32 = vk.API_VERSION_1_3,
+    has_vulkan_1_4: bool = false,
+    dynamic_rendering: bool = true,
+    synchronization2: bool = true,
+    timeline_semaphore: bool = true,
+    extended_dynamic_state: bool = true,
+    extended_dynamic_state3: bool = false,
+    graphics_pipeline_library: bool = false,
+    push_descriptor: bool = false,
+    win32_surface: bool = false,
+    swapchain: bool = false,
+
+    pub fn fromApiVersion(api_version: u32) FeatureProfile {
+        const is_1_4 = api_version >= vk.API_VERSION_1_4;
+        const is_1_3 = api_version >= vk.API_VERSION_1_3;
+        return .{
+            .api_version = api_version,
+            .has_vulkan_1_4 = is_1_4,
+            .dynamic_rendering = is_1_3,
+            .synchronization2 = is_1_3,
+            .timeline_semaphore = is_1_3,
+            .extended_dynamic_state = is_1_3,
+            .push_descriptor = is_1_4,
+        };
+    }
+};
+
+/// Dynamic Vulkan loader and resolved instance/device dispatch tables.
+pub const Loader = struct {
+    module: ?*anyopaque = null,
+    vkGetInstanceProcAddr: ?PfnGetInstanceProcAddr = null,
+    vkEnumerateInstanceVersion: ?PfnEnumerateInstanceVersion = null,
+    vkEnumerateInstanceExtensionProperties: ?PfnEnumerateInstanceExtensionProperties = null,
+    vkCreateInstance: ?PfnCreateInstance = null,
+    vkDestroyInstance: ?PfnDestroyInstance = null,
+    vkEnumeratePhysicalDevices: ?PfnEnumeratePhysicalDevices = null,
+    vkGetPhysicalDeviceProperties: ?PfnGetPhysicalDeviceProperties = null,
+    vkGetPhysicalDeviceMemoryProperties: ?PfnGetPhysicalDeviceMemoryProperties = null,
+    vkGetPhysicalDeviceQueueFamilyProperties: ?PfnGetPhysicalDeviceQueueFamilyProperties = null,
+    vkEnumerateDeviceExtensionProperties: ?PfnEnumerateDeviceExtensionProperties = null,
+    vkCreateDevice: ?PfnCreateDevice = null,
+    vkDestroyDevice: ?PfnDestroyDevice = null,
+    vkGetDeviceQueue: ?PfnGetDeviceQueue = null,
+    vkDeviceWaitIdle: ?PfnDeviceWaitIdle = null,
+    vkQueueWaitIdle: ?PfnQueueWaitIdle = null,
+    vkCreateWin32SurfaceKHR: ?PfnCreateWin32SurfaceKHR = null,
+    vkDestroySurfaceKHR: ?PfnDestroySurfaceKHR = null,
+    vkGetPhysicalDeviceSurfaceCapabilitiesKHR: ?PfnGetPhysicalDeviceSurfaceCapabilitiesKHR = null,
+    vkGetPhysicalDeviceSurfaceFormatsKHR: ?PfnGetPhysicalDeviceSurfaceFormatsKHR = null,
+    vkGetPhysicalDeviceSurfacePresentModesKHR: ?PfnGetPhysicalDeviceSurfacePresentModesKHR = null,
+    vkCreateSwapchainKHR: ?PfnCreateSwapchainKHR = null,
+    vkDestroySwapchainKHR: ?PfnDestroySwapchainKHR = null,
+    vkGetSwapchainImagesKHR: ?PfnGetSwapchainImagesKHR = null,
+    vkAcquireNextImageKHR: ?PfnAcquireNextImageKHR = null,
+    vkQueuePresentKHR: ?PfnQueuePresentKHR = null,
+    vkCmdPipelineBarrier2: ?PfnCmdPipelineBarrier2 = null,
+    vkCreateBuffer: ?PfnCreateBuffer = null,
+    vkDestroyBuffer: ?PfnDestroyBuffer = null,
+    vkGetBufferMemoryRequirements: ?PfnGetBufferMemoryRequirements = null,
+    vkCreateImage: ?PfnCreateImage = null,
+    vkDestroyImage: ?PfnDestroyImage = null,
+    vkGetImageMemoryRequirements: ?PfnGetImageMemoryRequirements = null,
+    vkCreateImageView: ?PfnCreateImageView = null,
+    vkDestroyImageView: ?PfnDestroyImageView = null,
+    vkAllocateMemory: ?PfnAllocateMemory = null,
+    vkFreeMemory: ?PfnFreeMemory = null,
+    vkBindBufferMemory: ?PfnBindBufferMemory = null,
+    vkBindImageMemory: ?PfnBindImageMemory = null,
+    vkMapMemory: ?PfnMapMemory = null,
+    vkUnmapMemory: ?PfnUnmapMemory = null,
+    vkCreateShaderModule: ?PfnCreateShaderModule = null,
+    vkDestroyShaderModule: ?PfnDestroyShaderModule = null,
+    vkCreateDescriptorSetLayout: ?PfnCreateDescriptorSetLayout = null,
+    vkDestroyDescriptorSetLayout: ?PfnDestroyDescriptorSetLayout = null,
+    vkCreateDescriptorPool: ?PfnCreateDescriptorPool = null,
+    vkDestroyDescriptorPool: ?PfnDestroyDescriptorPool = null,
+    vkAllocateDescriptorSets: ?PfnAllocateDescriptorSets = null,
+    vkUpdateDescriptorSets: ?PfnUpdateDescriptorSets = null,
+    vkCreatePipelineLayout: ?PfnCreatePipelineLayout = null,
+    vkDestroyPipelineLayout: ?PfnDestroyPipelineLayout = null,
+    vkCreateGraphicsPipelines: ?PfnCreateGraphicsPipelines = null,
+    vkDestroyPipeline: ?PfnDestroyPipeline = null,
+    vkCreateCommandPool: ?PfnCreateCommandPool = null,
+    vkDestroyCommandPool: ?PfnDestroyCommandPool = null,
+    vkAllocateCommandBuffers: ?PfnAllocateCommandBuffers = null,
+    vkBeginCommandBuffer: ?PfnBeginCommandBuffer = null,
+    vkEndCommandBuffer: ?PfnEndCommandBuffer = null,
+    vkCmdBeginRendering: ?PfnCmdBeginRendering = null,
+    vkCmdEndRendering: ?PfnCmdEndRendering = null,
+    vkCmdBindPipeline: ?PfnCmdBindPipeline = null,
+    vkCmdBindDescriptorSets: ?PfnCmdBindDescriptorSets = null,
+    vkCmdSetViewport: ?PfnCmdSetViewport = null,
+    vkCmdSetScissor: ?PfnCmdSetScissor = null,
+    vkCmdBindVertexBuffers: ?PfnCmdBindVertexBuffers = null,
+    vkCmdBindIndexBuffer: ?PfnCmdBindIndexBuffer = null,
+    vkCmdDraw: ?PfnCmdDraw = null,
+    vkCmdDrawIndexed: ?PfnCmdDrawIndexed = null,
+    vkCmdCopyImageToBuffer: ?PfnCmdCopyImageToBuffer = null,
+    vkQueueSubmit: ?PfnQueueSubmit = null,
+    vkCreateFence: ?PfnCreateFence = null,
+    vkDestroyFence: ?PfnDestroyFence = null,
+    vkWaitForFences: ?PfnWaitForFences = null,
+
+    pub fn loadSystem() ?Loader {
+        if (builtin.os.tag == .windows) {
+            return loadWindows();
+        }
+        return null;
+    }
+
+    fn loadWindows() ?Loader {
+        const k32 = struct {
+            extern "kernel32" fn LoadLibraryA(name: [*:0]const u8) callconv(.winapi) ?*anyopaque;
+            extern "kernel32" fn GetProcAddress(mod: *anyopaque, name: [*:0]const u8) callconv(.winapi) ?*anyopaque;
+        };
+
+        const mod = k32.LoadLibraryA("vulkan-1.dll") orelse return null;
+        var self = Loader{ .module = mod };
+
+        self.vkGetInstanceProcAddr = resolveMod(PfnGetInstanceProcAddr, k32.GetProcAddress, mod, "vkGetInstanceProcAddr");
+        self.vkEnumerateInstanceVersion = resolveMod(PfnEnumerateInstanceVersion, k32.GetProcAddress, mod, "vkEnumerateInstanceVersion");
+        self.vkEnumerateInstanceExtensionProperties = resolveMod(PfnEnumerateInstanceExtensionProperties, k32.GetProcAddress, mod, "vkEnumerateInstanceExtensionProperties");
+        self.vkCreateInstance = resolveMod(PfnCreateInstance, k32.GetProcAddress, mod, "vkCreateInstance");
+        self.vkDestroyInstance = resolveMod(PfnDestroyInstance, k32.GetProcAddress, mod, "vkDestroyInstance");
+        self.vkEnumeratePhysicalDevices = resolveMod(PfnEnumeratePhysicalDevices, k32.GetProcAddress, mod, "vkEnumeratePhysicalDevices");
+        self.vkGetPhysicalDeviceProperties = resolveMod(PfnGetPhysicalDeviceProperties, k32.GetProcAddress, mod, "vkGetPhysicalDeviceProperties");
+        self.vkGetPhysicalDeviceMemoryProperties = resolveMod(PfnGetPhysicalDeviceMemoryProperties, k32.GetProcAddress, mod, "vkGetPhysicalDeviceMemoryProperties");
+        self.vkGetPhysicalDeviceQueueFamilyProperties = resolveMod(PfnGetPhysicalDeviceQueueFamilyProperties, k32.GetProcAddress, mod, "vkGetPhysicalDeviceQueueFamilyProperties");
+        self.vkEnumerateDeviceExtensionProperties = resolveMod(PfnEnumerateDeviceExtensionProperties, k32.GetProcAddress, mod, "vkEnumerateDeviceExtensionProperties");
+        self.vkCreateDevice = resolveMod(PfnCreateDevice, k32.GetProcAddress, mod, "vkCreateDevice");
+        self.vkDestroyDevice = resolveMod(PfnDestroyDevice, k32.GetProcAddress, mod, "vkDestroyDevice");
+        self.vkGetDeviceQueue = resolveMod(PfnGetDeviceQueue, k32.GetProcAddress, mod, "vkGetDeviceQueue");
+        self.vkDeviceWaitIdle = resolveMod(PfnDeviceWaitIdle, k32.GetProcAddress, mod, "vkDeviceWaitIdle");
+        self.vkQueueWaitIdle = resolveMod(PfnQueueWaitIdle, k32.GetProcAddress, mod, "vkQueueWaitIdle");
+        self.vkCreateWin32SurfaceKHR = resolveMod(PfnCreateWin32SurfaceKHR, k32.GetProcAddress, mod, "vkCreateWin32SurfaceKHR");
+        self.vkDestroySurfaceKHR = resolveMod(PfnDestroySurfaceKHR, k32.GetProcAddress, mod, "vkDestroySurfaceKHR");
+        self.vkGetPhysicalDeviceSurfaceCapabilitiesKHR = resolveMod(PfnGetPhysicalDeviceSurfaceCapabilitiesKHR, k32.GetProcAddress, mod, "vkGetPhysicalDeviceSurfaceCapabilitiesKHR");
+        self.vkGetPhysicalDeviceSurfaceFormatsKHR = resolveMod(PfnGetPhysicalDeviceSurfaceFormatsKHR, k32.GetProcAddress, mod, "vkGetPhysicalDeviceSurfaceFormatsKHR");
+        self.vkGetPhysicalDeviceSurfacePresentModesKHR = resolveMod(PfnGetPhysicalDeviceSurfacePresentModesKHR, k32.GetProcAddress, mod, "vkGetPhysicalDeviceSurfacePresentModesKHR");
+        self.vkCreateSwapchainKHR = resolveMod(PfnCreateSwapchainKHR, k32.GetProcAddress, mod, "vkCreateSwapchainKHR");
+        self.vkDestroySwapchainKHR = resolveMod(PfnDestroySwapchainKHR, k32.GetProcAddress, mod, "vkDestroySwapchainKHR");
+        self.vkGetSwapchainImagesKHR = resolveMod(PfnGetSwapchainImagesKHR, k32.GetProcAddress, mod, "vkGetSwapchainImagesKHR");
+        self.vkAcquireNextImageKHR = resolveMod(PfnAcquireNextImageKHR, k32.GetProcAddress, mod, "vkAcquireNextImageKHR");
+        self.vkQueuePresentKHR = resolveMod(PfnQueuePresentKHR, k32.GetProcAddress, mod, "vkQueuePresentKHR");
+        self.vkCmdPipelineBarrier2 = resolveMod(PfnCmdPipelineBarrier2, k32.GetProcAddress, mod, "vkCmdPipelineBarrier2");
+        self.vkCreateBuffer = resolveMod(PfnCreateBuffer, k32.GetProcAddress, mod, "vkCreateBuffer");
+        self.vkDestroyBuffer = resolveMod(PfnDestroyBuffer, k32.GetProcAddress, mod, "vkDestroyBuffer");
+        self.vkGetBufferMemoryRequirements = resolveMod(PfnGetBufferMemoryRequirements, k32.GetProcAddress, mod, "vkGetBufferMemoryRequirements");
+        self.vkCreateImage = resolveMod(PfnCreateImage, k32.GetProcAddress, mod, "vkCreateImage");
+        self.vkDestroyImage = resolveMod(PfnDestroyImage, k32.GetProcAddress, mod, "vkDestroyImage");
+        self.vkGetImageMemoryRequirements = resolveMod(PfnGetImageMemoryRequirements, k32.GetProcAddress, mod, "vkGetImageMemoryRequirements");
+        self.vkCreateImageView = resolveMod(PfnCreateImageView, k32.GetProcAddress, mod, "vkCreateImageView");
+        self.vkDestroyImageView = resolveMod(PfnDestroyImageView, k32.GetProcAddress, mod, "vkDestroyImageView");
+        self.vkAllocateMemory = resolveMod(PfnAllocateMemory, k32.GetProcAddress, mod, "vkAllocateMemory");
+        self.vkFreeMemory = resolveMod(PfnFreeMemory, k32.GetProcAddress, mod, "vkFreeMemory");
+        self.vkBindBufferMemory = resolveMod(PfnBindBufferMemory, k32.GetProcAddress, mod, "vkBindBufferMemory");
+        self.vkBindImageMemory = resolveMod(PfnBindImageMemory, k32.GetProcAddress, mod, "vkBindImageMemory");
+        self.vkMapMemory = resolveMod(PfnMapMemory, k32.GetProcAddress, mod, "vkMapMemory");
+        self.vkUnmapMemory = resolveMod(PfnUnmapMemory, k32.GetProcAddress, mod, "vkUnmapMemory");
+        self.vkCreateShaderModule = resolveMod(PfnCreateShaderModule, k32.GetProcAddress, mod, "vkCreateShaderModule");
+        self.vkDestroyShaderModule = resolveMod(PfnDestroyShaderModule, k32.GetProcAddress, mod, "vkDestroyShaderModule");
+        self.vkCreateDescriptorSetLayout = resolveMod(PfnCreateDescriptorSetLayout, k32.GetProcAddress, mod, "vkCreateDescriptorSetLayout");
+        self.vkDestroyDescriptorSetLayout = resolveMod(PfnDestroyDescriptorSetLayout, k32.GetProcAddress, mod, "vkDestroyDescriptorSetLayout");
+        self.vkCreateDescriptorPool = resolveMod(PfnCreateDescriptorPool, k32.GetProcAddress, mod, "vkCreateDescriptorPool");
+        self.vkDestroyDescriptorPool = resolveMod(PfnDestroyDescriptorPool, k32.GetProcAddress, mod, "vkDestroyDescriptorPool");
+        self.vkAllocateDescriptorSets = resolveMod(PfnAllocateDescriptorSets, k32.GetProcAddress, mod, "vkAllocateDescriptorSets");
+        self.vkUpdateDescriptorSets = resolveMod(PfnUpdateDescriptorSets, k32.GetProcAddress, mod, "vkUpdateDescriptorSets");
+        self.vkCreatePipelineLayout = resolveMod(PfnCreatePipelineLayout, k32.GetProcAddress, mod, "vkCreatePipelineLayout");
+        self.vkDestroyPipelineLayout = resolveMod(PfnDestroyPipelineLayout, k32.GetProcAddress, mod, "vkDestroyPipelineLayout");
+        self.vkCreateGraphicsPipelines = resolveMod(PfnCreateGraphicsPipelines, k32.GetProcAddress, mod, "vkCreateGraphicsPipelines");
+        self.vkDestroyPipeline = resolveMod(PfnDestroyPipeline, k32.GetProcAddress, mod, "vkDestroyPipeline");
+        self.vkCreateCommandPool = resolveMod(PfnCreateCommandPool, k32.GetProcAddress, mod, "vkCreateCommandPool");
+        self.vkDestroyCommandPool = resolveMod(PfnDestroyCommandPool, k32.GetProcAddress, mod, "vkDestroyCommandPool");
+        self.vkAllocateCommandBuffers = resolveMod(PfnAllocateCommandBuffers, k32.GetProcAddress, mod, "vkAllocateCommandBuffers");
+        self.vkBeginCommandBuffer = resolveMod(PfnBeginCommandBuffer, k32.GetProcAddress, mod, "vkBeginCommandBuffer");
+        self.vkEndCommandBuffer = resolveMod(PfnEndCommandBuffer, k32.GetProcAddress, mod, "vkEndCommandBuffer");
+        self.vkCmdBeginRendering = resolveMod(PfnCmdBeginRendering, k32.GetProcAddress, mod, "vkCmdBeginRendering");
+        self.vkCmdEndRendering = resolveMod(PfnCmdEndRendering, k32.GetProcAddress, mod, "vkCmdEndRendering");
+        self.vkCmdBindPipeline = resolveMod(PfnCmdBindPipeline, k32.GetProcAddress, mod, "vkCmdBindPipeline");
+        self.vkCmdBindDescriptorSets = resolveMod(PfnCmdBindDescriptorSets, k32.GetProcAddress, mod, "vkCmdBindDescriptorSets");
+        self.vkCmdSetViewport = resolveMod(PfnCmdSetViewport, k32.GetProcAddress, mod, "vkCmdSetViewport");
+        self.vkCmdSetScissor = resolveMod(PfnCmdSetScissor, k32.GetProcAddress, mod, "vkCmdSetScissor");
+        self.vkCmdBindVertexBuffers = resolveMod(PfnCmdBindVertexBuffers, k32.GetProcAddress, mod, "vkCmdBindVertexBuffers");
+        self.vkCmdBindIndexBuffer = resolveMod(PfnCmdBindIndexBuffer, k32.GetProcAddress, mod, "vkCmdBindIndexBuffer");
+        self.vkCmdDraw = resolveMod(PfnCmdDraw, k32.GetProcAddress, mod, "vkCmdDraw");
+        self.vkCmdDrawIndexed = resolveMod(PfnCmdDrawIndexed, k32.GetProcAddress, mod, "vkCmdDrawIndexed");
+        self.vkCmdCopyImageToBuffer = resolveMod(PfnCmdCopyImageToBuffer, k32.GetProcAddress, mod, "vkCmdCopyImageToBuffer");
+        self.vkQueueSubmit = resolveMod(PfnQueueSubmit, k32.GetProcAddress, mod, "vkQueueSubmit");
+        self.vkCreateFence = resolveMod(PfnCreateFence, k32.GetProcAddress, mod, "vkCreateFence");
+        self.vkDestroyFence = resolveMod(PfnDestroyFence, k32.GetProcAddress, mod, "vkDestroyFence");
+        self.vkWaitForFences = resolveMod(PfnWaitForFences, k32.GetProcAddress, mod, "vkWaitForFences");
+
+        return self;
+    }
+
+    /// Resolves instance-scoped extension functions once a VkInstance has been created.
+    pub fn loadInstanceFns(self: *Loader, instance: vk.Instance) void {
+        const gipa = self.vkGetInstanceProcAddr orelse return;
+        if (self.vkCreateWin32SurfaceKHR == null) {
+            self.vkCreateWin32SurfaceKHR = castProc(PfnCreateWin32SurfaceKHR, gipa(instance, "vkCreateWin32SurfaceKHR"));
+        }
+        if (self.vkDestroySurfaceKHR == null) {
+            self.vkDestroySurfaceKHR = castProc(PfnDestroySurfaceKHR, gipa(instance, "vkDestroySurfaceKHR"));
+        }
+        if (self.vkGetPhysicalDeviceSurfaceCapabilitiesKHR == null) {
+            self.vkGetPhysicalDeviceSurfaceCapabilitiesKHR = castProc(PfnGetPhysicalDeviceSurfaceCapabilitiesKHR, gipa(instance, "vkGetPhysicalDeviceSurfaceCapabilitiesKHR"));
+        }
+        if (self.vkGetPhysicalDeviceSurfaceFormatsKHR == null) {
+            self.vkGetPhysicalDeviceSurfaceFormatsKHR = castProc(PfnGetPhysicalDeviceSurfaceFormatsKHR, gipa(instance, "vkGetPhysicalDeviceSurfaceFormatsKHR"));
+        }
+        if (self.vkGetPhysicalDeviceSurfacePresentModesKHR == null) {
+            self.vkGetPhysicalDeviceSurfacePresentModesKHR = castProc(PfnGetPhysicalDeviceSurfacePresentModesKHR, gipa(instance, "vkGetPhysicalDeviceSurfacePresentModesKHR"));
+        }
+        if (self.vkCreateSwapchainKHR == null) {
+            self.vkCreateSwapchainKHR = castProc(PfnCreateSwapchainKHR, gipa(instance, "vkCreateSwapchainKHR"));
+        }
+        if (self.vkDestroySwapchainKHR == null) {
+            self.vkDestroySwapchainKHR = castProc(PfnDestroySwapchainKHR, gipa(instance, "vkDestroySwapchainKHR"));
+        }
+        if (self.vkGetSwapchainImagesKHR == null) {
+            self.vkGetSwapchainImagesKHR = castProc(PfnGetSwapchainImagesKHR, gipa(instance, "vkGetSwapchainImagesKHR"));
+        }
+        if (self.vkAcquireNextImageKHR == null) {
+            self.vkAcquireNextImageKHR = castProc(PfnAcquireNextImageKHR, gipa(instance, "vkAcquireNextImageKHR"));
+        }
+        if (self.vkQueuePresentKHR == null) {
+            self.vkQueuePresentKHR = castProc(PfnQueuePresentKHR, gipa(instance, "vkQueuePresentKHR"));
+        }
+        if (self.vkCmdPipelineBarrier2 == null) {
+            self.vkCmdPipelineBarrier2 = castProc(PfnCmdPipelineBarrier2, gipa(instance, "vkCmdPipelineBarrier2"));
+        }
+    }
+
+    pub fn queryInstanceVersion(self: *const Loader) u32 {
+        if (self.vkEnumerateInstanceVersion) |f| {
+            var ver: u32 = vk.API_VERSION_1_0;
+            if (f(&ver) == .success and ver >= vk.API_VERSION_1_0) {
+                return ver;
+            }
+        }
+        return vk.API_VERSION_1_3;
+    }
+
+    fn resolveMod(
+        comptime Fn: type,
+        get_proc: *const fn (*anyopaque, [*:0]const u8) callconv(.winapi) ?*anyopaque,
+        mod: *anyopaque,
+        name: [*:0]const u8,
+    ) ?Fn {
+        const ptr = get_proc(mod, name) orelse return null;
+        return @ptrCast(@alignCast(ptr));
+    }
+
+    fn castProc(comptime Fn: type, proc: ?PfnVoidFunction) ?Fn {
+        const p = proc orelse return null;
+        return @ptrCast(p);
+    }
+};
+
+/// Selects the optimal present mode for a given DXGI SyncInterval.
+/// SyncInterval == 0 prefers MAILBOX, then IMMEDIATE, then FIFO.
+/// SyncInterval >= 1 always selects FIFO (vsync).
+pub fn choosePresentMode(available: []const vk.PresentModeKHR, sync_interval: u32, allow_tearing: bool) vk.PresentModeKHR {
+    if (sync_interval >= 1) return .fifo_khr;
+
+    if (allow_tearing) {
+        for (available) |m| {
+            if (m == .immediate_khr) return .immediate_khr;
+        }
+    }
+    for (available) |m| {
+        if (m == .mailbox_khr) return .mailbox_khr;
+    }
+    for (available) |m| {
+        if (m == .immediate_khr) return .immediate_khr;
+    }
+    return .fifo_khr;
+}
+
+test "Vulkan 1.3 baseline + 1.4 fast-path FeatureProfile and present mode negotiation" {
+    const p13 = FeatureProfile.fromApiVersion(vk.API_VERSION_1_3);
+    try std.testing.expect(!p13.has_vulkan_1_4);
+    try std.testing.expect(p13.dynamic_rendering);
+    try std.testing.expect(p13.synchronization2);
+    try std.testing.expect(p13.timeline_semaphore);
+    try std.testing.expect(!p13.push_descriptor);
+
+    const p14 = FeatureProfile.fromApiVersion(vk.API_VERSION_1_4);
+    try std.testing.expect(p14.has_vulkan_1_4);
+    try std.testing.expect(p14.push_descriptor);
+
+    const modes = [_]vk.PresentModeKHR{ .fifo_khr, .mailbox_khr, .immediate_khr };
+    try std.testing.expectEqual(vk.PresentModeKHR.fifo_khr, choosePresentMode(&modes, 1, false));
+    try std.testing.expectEqual(vk.PresentModeKHR.mailbox_khr, choosePresentMode(&modes, 0, false));
+    try std.testing.expectEqual(vk.PresentModeKHR.immediate_khr, choosePresentMode(&modes, 0, true));
+}

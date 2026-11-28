@@ -1,6 +1,6 @@
 # Bitters Shader Compiler Design
 
-Bitters includes a clean-room, zero-dependency shader compiler written in **Zig** that translates Direct3D binary shader formats directly into **SPIR-V 1.6**.
+Bitters includes a zero-dependency shader compiler built from scratch in **Zig** that translates Direct3D binary shader formats directly into **SPIR-V 1.6**.
 
 ---
 

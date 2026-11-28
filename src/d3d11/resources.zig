@@ -1,0 +1,573 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright (c) 2026 buntatoes
+//
+// Direct3D 11 COM resource, view, shader, input-layout, and state objects.
+
+const std = @import("std");
+const abi = @import("../com/abi.zig");
+const simd_hash = @import("../simd/hash.zig");
+const shader_compiler = @import("../shader/root.zig");
+const vk = @import("../vk/types.zig");
+const d3d = @import("types.zig");
+
+const win_cc = abi.win_cc;
+const HResult = abi.HResult;
+
+pub const ID3D11BufferVtbl = extern struct {
+    // IUnknown (0..2)
+    QueryInterface: *const fn (*anyopaque, *const abi.Guid, *?*anyopaque) callconv(win_cc) i32,
+    AddRef: *const fn (*anyopaque) callconv(win_cc) u32,
+    Release: *const fn (*anyopaque) callconv(win_cc) u32,
+    // ID3D11DeviceChild (3..6)
+    GetDevice: *const fn (*anyopaque, *?*anyopaque) callconv(win_cc) void,
+    GetPrivateData: *const fn (*anyopaque, *const abi.Guid, *u32, ?*anyopaque) callconv(win_cc) i32,
+    SetPrivateData: *const fn (*anyopaque, *const abi.Guid, u32, ?*const anyopaque) callconv(win_cc) i32,
+    SetPrivateDataInterface: *const fn (*anyopaque, *const abi.Guid, ?*const anyopaque) callconv(win_cc) i32,
+    // ID3D11Resource (7..9)
+    GetType: *const fn (*anyopaque, *d3d.D3D11_RESOURCE_DIMENSION) callconv(win_cc) void,
+    SetEvictionPriority: *const fn (*anyopaque, u32) callconv(win_cc) void,
+    GetEvictionPriority: *const fn (*anyopaque) callconv(win_cc) u32,
+    // ID3D11Buffer (10)
+    GetDesc: *const fn (*anyopaque, *d3d.D3D11_BUFFER_DESC) callconv(win_cc) void,
+};
+
+pub const ID3D11Texture2DVtbl = extern struct {
+    // IUnknown (0..2)
+    QueryInterface: *const fn (*anyopaque, *const abi.Guid, *?*anyopaque) callconv(win_cc) i32,
+    AddRef: *const fn (*anyopaque) callconv(win_cc) u32,
+    Release: *const fn (*anyopaque) callconv(win_cc) u32,
+    // ID3D11DeviceChild (3..6)
+    GetDevice: *const fn (*anyopaque, *?*anyopaque) callconv(win_cc) void,
+    GetPrivateData: *const fn (*anyopaque, *const abi.Guid, *u32, ?*anyopaque) callconv(win_cc) i32,
+    SetPrivateData: *const fn (*anyopaque, *const abi.Guid, u32, ?*const anyopaque) callconv(win_cc) i32,
+    SetPrivateDataInterface: *const fn (*anyopaque, *const abi.Guid, ?*const anyopaque) callconv(win_cc) i32,
+    // ID3D11Resource (7..9)
+    GetType: *const fn (*anyopaque, *d3d.D3D11_RESOURCE_DIMENSION) callconv(win_cc) void,
+    SetEvictionPriority: *const fn (*anyopaque, u32) callconv(win_cc) void,
+    GetEvictionPriority: *const fn (*anyopaque) callconv(win_cc) u32,
+    // ID3D11Texture2D (10)
+    GetDesc: *const fn (*anyopaque, *d3d.D3D11_TEXTURE2D_DESC) callconv(win_cc) void,
+};
+
+pub const ID3D11ViewVtbl = extern struct {
+    // IUnknown (0..2)
+    QueryInterface: *const fn (*anyopaque, *const abi.Guid, *?*anyopaque) callconv(win_cc) i32,
+    AddRef: *const fn (*anyopaque) callconv(win_cc) u32,
+    Release: *const fn (*anyopaque) callconv(win_cc) u32,
+    // ID3D11DeviceChild (3..6)
+    GetDevice: *const fn (*anyopaque, *?*anyopaque) callconv(win_cc) void,
+    GetPrivateData: *const fn (*anyopaque, *const abi.Guid, *u32, ?*anyopaque) callconv(win_cc) i32,
+    SetPrivateData: *const fn (*anyopaque, *const abi.Guid, u32, ?*const anyopaque) callconv(win_cc) i32,
+    SetPrivateDataInterface: *const fn (*anyopaque, *const abi.Guid, ?*const anyopaque) callconv(win_cc) i32,
+    // ID3D11View (7)
+    GetResource: *const fn (*anyopaque, *?*anyopaque) callconv(win_cc) void,
+};
+
+pub const ID3D11DeviceChildVtbl = extern struct {
+    // IUnknown (0..2)
+    QueryInterface: *const fn (*anyopaque, *const abi.Guid, *?*anyopaque) callconv(win_cc) i32,
+    AddRef: *const fn (*anyopaque) callconv(win_cc) u32,
+    Release: *const fn (*anyopaque) callconv(win_cc) u32,
+    // ID3D11DeviceChild (3..6)
+    GetDevice: *const fn (*anyopaque, *?*anyopaque) callconv(win_cc) void,
+    GetPrivateData: *const fn (*anyopaque, *const abi.Guid, *u32, ?*anyopaque) callconv(win_cc) i32,
+    SetPrivateData: *const fn (*anyopaque, *const abi.Guid, u32, ?*const anyopaque) callconv(win_cc) i32,
+    SetPrivateDataInterface: *const fn (*anyopaque, *const abi.Guid, ?*const anyopaque) callconv(win_cc) i32,
+};
+
+comptime {
+    abi.assertVtableCount(ID3D11BufferVtbl, 11);
+    abi.assertVtableSlot(ID3D11BufferVtbl, "GetType", 7);
+    abi.assertVtableSlot(ID3D11BufferVtbl, "GetDesc", 10);
+
+    abi.assertVtableCount(ID3D11Texture2DVtbl, 11);
+    abi.assertVtableSlot(ID3D11Texture2DVtbl, "GetDesc", 10);
+
+    abi.assertVtableCount(ID3D11ViewVtbl, 8);
+    abi.assertVtableSlot(ID3D11ViewVtbl, "GetResource", 7);
+}
+
+pub const ResourceTag = enum(u32) {
+    buffer = 1,
+    texture2d = 2,
+};
+
+pub const Buffer = extern struct {
+    lpVtbl: *const ID3D11BufferVtbl = &buffer_vtbl,
+    tag: ResourceTag = .buffer,
+    refs: abi.ComRefCount = .{},
+    desc: d3d.D3D11_BUFFER_DESC = .{},
+    eviction_priority: u32 = 0,
+    vk_buffer: vk.Buffer = vk.NULL_HANDLE,
+    data_ptr: ?[*]u8 = null,
+    data_len: usize = 0,
+
+    pub fn create(desc: d3d.D3D11_BUFFER_DESC, init_data: ?*const d3d.D3D11_SUBRESOURCE_DATA) ?*Buffer {
+        const self = std.heap.page_allocator.create(Buffer) catch return null;
+        const size: usize = @max(desc.ByteWidth, 1);
+        const mem = std.heap.page_allocator.alloc(u8, size) catch {
+            std.heap.page_allocator.destroy(self);
+            return null;
+        };
+        @memset(mem, 0);
+        if (init_data) |id| {
+            if (id.pSysMem) |src_ptr| {
+                const src: [*]const u8 = @ptrCast(src_ptr);
+                @memcpy(mem[0..desc.ByteWidth], src[0..desc.ByteWidth]);
+            }
+        }
+        self.* = .{
+            .desc = desc,
+            .data_ptr = mem.ptr,
+            .data_len = mem.len,
+        };
+        return self;
+    }
+
+    pub fn slice(self: *Buffer) []u8 {
+        if (self.data_ptr) |p| return p[0..self.data_len];
+        return &.{};
+    }
+
+    fn fromOpaque(p: *anyopaque) *Buffer {
+        return @ptrCast(@alignCast(p));
+    }
+
+    fn qi(self_raw: *anyopaque, riid: *const abi.Guid, ppv: *?*anyopaque) callconv(win_cc) i32 {
+        const self = fromOpaque(self_raw);
+        if (riid.eql(abi.IID.IUnknown) or riid.eql(abi.IID.ID3D11Resource) or riid.eql(abi.IID.ID3D11Buffer)) {
+            _ = self.refs.addRef();
+            ppv.* = self;
+            return HResult.S_OK;
+        }
+        ppv.* = null;
+        return HResult.E_NOINTERFACE;
+    }
+    fn addRef(self_raw: *anyopaque) callconv(win_cc) u32 {
+        return fromOpaque(self_raw).refs.addRef();
+    }
+    pub fn release(self_raw: *anyopaque) callconv(win_cc) u32 {
+        const self = fromOpaque(self_raw);
+        const rem = self.refs.release();
+        if (rem == 0) {
+            if (self.data_ptr) |p| std.heap.page_allocator.free(p[0..self.data_len]);
+            std.heap.page_allocator.destroy(self);
+        }
+        return rem;
+    }
+    fn getDevice(_: *anyopaque, out: *?*anyopaque) callconv(win_cc) void {
+        out.* = null;
+    }
+    fn getPriv(_: *anyopaque, _: *const abi.Guid, _: *u32, _: ?*anyopaque) callconv(win_cc) i32 {
+        return HResult.DXGI_ERROR_NOT_FOUND;
+    }
+    fn setPriv(_: *anyopaque, _: *const abi.Guid, _: u32, _: ?*const anyopaque) callconv(win_cc) i32 {
+        return HResult.S_OK;
+    }
+    fn setPrivIface(_: *anyopaque, _: *const abi.Guid, _: ?*const anyopaque) callconv(win_cc) i32 {
+        return HResult.S_OK;
+    }
+    fn getType(_: *anyopaque, out: *d3d.D3D11_RESOURCE_DIMENSION) callconv(win_cc) void {
+        out.* = .BUFFER;
+    }
+    fn setEvict(self_raw: *anyopaque, prio: u32) callconv(win_cc) void {
+        fromOpaque(self_raw).eviction_priority = prio;
+    }
+    fn getEvict(self_raw: *anyopaque) callconv(win_cc) u32 {
+        return fromOpaque(self_raw).eviction_priority;
+    }
+    fn getDesc(self_raw: *anyopaque, out: *d3d.D3D11_BUFFER_DESC) callconv(win_cc) void {
+        out.* = fromOpaque(self_raw).desc;
+    }
+};
+
+const buffer_vtbl = ID3D11BufferVtbl{
+    .QueryInterface = Buffer.qi,
+    .AddRef = Buffer.addRef,
+    .Release = Buffer.release,
+    .GetDevice = Buffer.getDevice,
+    .GetPrivateData = Buffer.getPriv,
+    .SetPrivateData = Buffer.setPriv,
+    .SetPrivateDataInterface = Buffer.setPrivIface,
+    .GetType = Buffer.getType,
+    .SetEvictionPriority = Buffer.setEvict,
+    .GetEvictionPriority = Buffer.getEvict,
+    .GetDesc = Buffer.getDesc,
+};
+
+pub const Texture2D = extern struct {
+    lpVtbl: *const ID3D11Texture2DVtbl = &tex2d_vtbl,
+    tag: ResourceTag = .texture2d,
+    refs: abi.ComRefCount = .{},
+    desc: d3d.D3D11_TEXTURE2D_DESC = .{},
+    eviction_priority: u32 = 0,
+    row_pitch: u32 = 0,
+    vk_image: vk.Image = vk.NULL_HANDLE,
+    data_ptr: ?[*]u8 = null,
+    data_len: usize = 0,
+
+    pub fn create(desc_in: d3d.D3D11_TEXTURE2D_DESC, init_data: ?*const d3d.D3D11_SUBRESOURCE_DATA) ?*Texture2D {
+        const self = std.heap.page_allocator.create(Texture2D) catch return null;
+        var desc = desc_in;
+        if (desc.Width == 0) desc.Width = 1;
+        if (desc.Height == 0) desc.Height = 1;
+        if (desc.MipLevels == 0) desc.MipLevels = 1;
+        if (desc.ArraySize == 0) desc.ArraySize = 1;
+
+        const bpp = d3d.formatBytesPerPixel(desc.Format);
+        const pitch: usize = @as(usize, desc.Width) * bpp;
+        const size: usize = pitch * desc.Height;
+        const mem = std.heap.page_allocator.alloc(u8, size) catch {
+            std.heap.page_allocator.destroy(self);
+            return null;
+        };
+        @memset(mem, 0);
+
+        if (init_data) |id| {
+            if (id.pSysMem) |src_ptr| {
+                const src: [*]const u8 = @ptrCast(src_ptr);
+                const src_pitch: usize = if (id.SysMemPitch > 0) id.SysMemPitch else pitch;
+                const copy_w = @min(pitch, src_pitch);
+                for (0..desc.Height) |y| {
+                    @memcpy(mem[y * pitch ..][0..copy_w], src[y * src_pitch ..][0..copy_w]);
+                }
+            }
+        }
+
+        self.* = .{
+            .desc = desc,
+            .row_pitch = @intCast(pitch),
+            .data_ptr = mem.ptr,
+            .data_len = mem.len,
+        };
+        return self;
+    }
+
+    pub fn slice(self: *Texture2D) []u8 {
+        if (self.data_ptr) |p| return p[0..self.data_len];
+        return &.{};
+    }
+
+    fn fromOpaque(p: *anyopaque) *Texture2D {
+        return @ptrCast(@alignCast(p));
+    }
+
+    fn qi(self_raw: *anyopaque, riid: *const abi.Guid, ppv: *?*anyopaque) callconv(win_cc) i32 {
+        const self = fromOpaque(self_raw);
+        if (riid.eql(abi.IID.IUnknown) or riid.eql(abi.IID.ID3D11Resource) or riid.eql(abi.IID.ID3D11Texture2D)) {
+            _ = self.refs.addRef();
+            ppv.* = self;
+            return HResult.S_OK;
+        }
+        ppv.* = null;
+        return HResult.E_NOINTERFACE;
+    }
+    fn addRef(self_raw: *anyopaque) callconv(win_cc) u32 {
+        return fromOpaque(self_raw).refs.addRef();
+    }
+    pub fn release(self_raw: *anyopaque) callconv(win_cc) u32 {
+        const self = fromOpaque(self_raw);
+        const rem = self.refs.release();
+        if (rem == 0) {
+            if (self.data_ptr) |p| std.heap.page_allocator.free(p[0..self.data_len]);
+            std.heap.page_allocator.destroy(self);
+        }
+        return rem;
+    }
+    fn getDevice(_: *anyopaque, out: *?*anyopaque) callconv(win_cc) void {
+        out.* = null;
+    }
+    fn getPriv(_: *anyopaque, _: *const abi.Guid, _: *u32, _: ?*anyopaque) callconv(win_cc) i32 {
+        return HResult.DXGI_ERROR_NOT_FOUND;
+    }
+    fn setPriv(_: *anyopaque, _: *const abi.Guid, _: u32, _: ?*const anyopaque) callconv(win_cc) i32 {
+        return HResult.S_OK;
+    }
+    fn setPrivIface(_: *anyopaque, _: *const abi.Guid, _: ?*const anyopaque) callconv(win_cc) i32 {
+        return HResult.S_OK;
+    }
+    fn getType(_: *anyopaque, out: *d3d.D3D11_RESOURCE_DIMENSION) callconv(win_cc) void {
+        out.* = .TEXTURE2D;
+    }
+    fn setEvict(self_raw: *anyopaque, prio: u32) callconv(win_cc) void {
+        fromOpaque(self_raw).eviction_priority = prio;
+    }
+    fn getEvict(self_raw: *anyopaque) callconv(win_cc) u32 {
+        return fromOpaque(self_raw).eviction_priority;
+    }
+    fn getDesc(self_raw: *anyopaque, out: *d3d.D3D11_TEXTURE2D_DESC) callconv(win_cc) void {
+        out.* = fromOpaque(self_raw).desc;
+    }
+};
+
+const tex2d_vtbl = ID3D11Texture2DVtbl{
+    .QueryInterface = Texture2D.qi,
+    .AddRef = Texture2D.addRef,
+    .Release = Texture2D.release,
+    .GetDevice = Texture2D.getDevice,
+    .GetPrivateData = Texture2D.getPriv,
+    .SetPrivateData = Texture2D.setPriv,
+    .SetPrivateDataInterface = Texture2D.setPrivIface,
+    .GetType = Texture2D.getType,
+    .SetEvictionPriority = Texture2D.setEvict,
+    .GetEvictionPriority = Texture2D.getEvict,
+    .GetDesc = Texture2D.getDesc,
+};
+
+pub const ViewKind = enum(u8) { rtv, dsv, srv, uav };
+
+pub const View = extern struct {
+    lpVtbl: *const ID3D11ViewVtbl = &view_vtbl,
+    refs: abi.ComRefCount = .{},
+    kind: ViewKind = .rtv,
+    resource: ?*abi.IUnknown = null,
+
+    pub fn create(kind: ViewKind, resource_raw: ?*anyopaque) ?*View {
+        const self = std.heap.page_allocator.create(View) catch return null;
+        const res: ?*abi.IUnknown = if (resource_raw) |r| @ptrCast(@alignCast(r)) else null;
+        if (res) |u| _ = u.lpVtbl.AddRef(u);
+        self.* = .{ .kind = kind, .resource = res };
+        return self;
+    }
+
+    fn fromOpaque(p: *anyopaque) *View {
+        return @ptrCast(@alignCast(p));
+    }
+
+    fn qi(self_raw: *anyopaque, riid: *const abi.Guid, ppv: *?*anyopaque) callconv(win_cc) i32 {
+        const self = fromOpaque(self_raw);
+        const match = riid.eql(abi.IID.IUnknown) or switch (self.kind) {
+            .rtv => riid.eql(abi.IID.ID3D11RenderTargetView),
+            .dsv => riid.eql(abi.IID.ID3D11DepthStencilView),
+            .srv => riid.eql(abi.IID.ID3D11ShaderResourceView),
+            .uav => riid.eql(abi.IID.ID3D11UnorderedAccessView),
+        };
+        if (match) {
+            _ = self.refs.addRef();
+            ppv.* = self;
+            return HResult.S_OK;
+        }
+        ppv.* = null;
+        return HResult.E_NOINTERFACE;
+    }
+    fn addRef(self_raw: *anyopaque) callconv(win_cc) u32 {
+        return fromOpaque(self_raw).refs.addRef();
+    }
+    pub fn release(self_raw: *anyopaque) callconv(win_cc) u32 {
+        const self = fromOpaque(self_raw);
+        const rem = self.refs.release();
+        if (rem == 0) {
+            if (self.resource) |u| _ = u.lpVtbl.Release(u);
+            std.heap.page_allocator.destroy(self);
+        }
+        return rem;
+    }
+    fn getDevice(_: *anyopaque, out: *?*anyopaque) callconv(win_cc) void {
+        out.* = null;
+    }
+    fn getPriv(_: *anyopaque, _: *const abi.Guid, _: *u32, _: ?*anyopaque) callconv(win_cc) i32 {
+        return HResult.DXGI_ERROR_NOT_FOUND;
+    }
+    fn setPriv(_: *anyopaque, _: *const abi.Guid, _: u32, _: ?*const anyopaque) callconv(win_cc) i32 {
+        return HResult.S_OK;
+    }
+    fn setPrivIface(_: *anyopaque, _: *const abi.Guid, _: ?*const anyopaque) callconv(win_cc) i32 {
+        return HResult.S_OK;
+    }
+    fn getResource(self_raw: *anyopaque, out: *?*anyopaque) callconv(win_cc) void {
+        const self = fromOpaque(self_raw);
+        if (self.resource) |u| {
+            _ = u.lpVtbl.AddRef(u);
+            out.* = u;
+        } else {
+            out.* = null;
+        }
+    }
+};
+
+const view_vtbl = ID3D11ViewVtbl{
+    .QueryInterface = View.qi,
+    .AddRef = View.addRef,
+    .Release = View.release,
+    .GetDevice = View.getDevice,
+    .GetPrivateData = View.getPriv,
+    .SetPrivateData = View.setPriv,
+    .SetPrivateDataInterface = View.setPrivIface,
+    .GetResource = View.getResource,
+};
+
+pub const ShaderKind = enum(u8) { vertex, pixel, compute };
+
+/// Compiled shader object storing the original DXBC bytecode, BLAKE3 key, compiled SPIR-V 1.6 words, and Vulkan handle.
+pub const Shader = extern struct {
+    lpVtbl: *const ID3D11DeviceChildVtbl = &shader_vtbl,
+    refs: abi.ComRefCount = .{},
+    kind: ShaderKind = .vertex,
+    blake3_key: [32]u8 = @splat(0),
+    bytecode_ptr: ?[*]u8 = null,
+    bytecode_len: usize = 0,
+    spirv_ptr: ?[*]u32 = null,
+    spirv_word_count: usize = 0,
+    vk_module: vk.ShaderModule = vk.NULL_HANDLE,
+
+    pub fn create(kind: ShaderKind, bytecode: []const u8) ?*Shader {
+        const self = std.heap.page_allocator.create(Shader) catch return null;
+        const copy = std.heap.page_allocator.alloc(u8, bytecode.len) catch {
+            std.heap.page_allocator.destroy(self);
+            return null;
+        };
+        @memcpy(copy, bytecode);
+
+        // Compile DXBC -> SSA IR -> SPIR-V 1.6 when valid DXBC container bytecode is supplied.
+        var spv_ptr: ?[*]u32 = null;
+        var spv_len: usize = 0;
+        if (bytecode.len >= 32 and std.mem.eql(u8, bytecode[0..4], "DXBC")) {
+            if (shader_compiler.compileDxbcToSpirv(std.heap.page_allocator, bytecode)) |words| {
+                spv_ptr = words.ptr;
+                spv_len = words.len;
+            } else |_| {}
+        }
+
+        self.* = .{
+            .kind = kind,
+            .blake3_key = simd_hash.hashBytecodeBlake3(bytecode),
+            .bytecode_ptr = copy.ptr,
+            .bytecode_len = copy.len,
+            .spirv_ptr = spv_ptr,
+            .spirv_word_count = spv_len,
+        };
+        return self;
+    }
+
+    pub fn spirvWords(self: *const Shader) []const u32 {
+        if (self.spirv_ptr) |p| return p[0..self.spirv_word_count];
+        return &.{};
+    }
+
+    fn fromOpaque(p: *anyopaque) *Shader {
+        return @ptrCast(@alignCast(p));
+    }
+    fn qi(self_raw: *anyopaque, riid: *const abi.Guid, ppv: *?*anyopaque) callconv(win_cc) i32 {
+        const self = fromOpaque(self_raw);
+        const match = riid.eql(abi.IID.IUnknown) or switch (self.kind) {
+            .vertex => riid.eql(abi.IID.ID3D11VertexShader),
+            .pixel => riid.eql(abi.IID.ID3D11PixelShader),
+            .compute => riid.eql(abi.IID.ID3D11ComputeShader),
+        };
+        if (match) {
+            _ = self.refs.addRef();
+            ppv.* = self;
+            return HResult.S_OK;
+        }
+        ppv.* = null;
+        return HResult.E_NOINTERFACE;
+    }
+    fn addRef(self_raw: *anyopaque) callconv(win_cc) u32 {
+        return fromOpaque(self_raw).refs.addRef();
+    }
+    pub fn release(self_raw: *anyopaque) callconv(win_cc) u32 {
+        const self = fromOpaque(self_raw);
+        const rem = self.refs.release();
+        if (rem == 0) {
+            if (self.spirv_ptr) |p| std.heap.page_allocator.free(p[0..self.spirv_word_count]);
+            if (self.bytecode_ptr) |p| std.heap.page_allocator.free(p[0..self.bytecode_len]);
+            std.heap.page_allocator.destroy(self);
+        }
+        return rem;
+    }
+    fn getDevice(_: *anyopaque, out: *?*anyopaque) callconv(win_cc) void {
+        out.* = null;
+    }
+    fn getPriv(_: *anyopaque, _: *const abi.Guid, _: *u32, _: ?*anyopaque) callconv(win_cc) i32 {
+        return HResult.DXGI_ERROR_NOT_FOUND;
+    }
+    fn setPriv(_: *anyopaque, _: *const abi.Guid, _: u32, _: ?*const anyopaque) callconv(win_cc) i32 {
+        return HResult.S_OK;
+    }
+    fn setPrivIface(_: *anyopaque, _: *const abi.Guid, _: ?*const anyopaque) callconv(win_cc) i32 {
+        return HResult.S_OK;
+    }
+};
+
+const shader_vtbl = ID3D11DeviceChildVtbl{
+    .QueryInterface = Shader.qi,
+    .AddRef = Shader.addRef,
+    .Release = Shader.release,
+    .GetDevice = Shader.getDevice,
+    .GetPrivateData = Shader.getPriv,
+    .SetPrivateData = Shader.setPriv,
+    .SetPrivateDataInterface = Shader.setPrivIface,
+};
+
+pub const StateKind = enum(u8) { blend, depth_stencil, rasterizer, sampler, input_layout };
+
+/// Immutable D3D11 pipeline state object with precomputed @Vector state-key hash.
+pub const StateObject = extern struct {
+    lpVtbl: *const ID3D11DeviceChildVtbl = &state_vtbl,
+    refs: abi.ComRefCount = .{},
+    kind: StateKind = .rasterizer,
+    state_hash: u64 = 0,
+    element_count: u32 = 0,
+
+    pub fn create(kind: StateKind, state_hash: u64, element_count: u32) ?*StateObject {
+        const self = std.heap.page_allocator.create(StateObject) catch return null;
+        self.* = .{
+            .kind = kind,
+            .state_hash = state_hash,
+            .element_count = element_count,
+        };
+        return self;
+    }
+
+    fn fromOpaque(p: *anyopaque) *StateObject {
+        return @ptrCast(@alignCast(p));
+    }
+    fn qi(self_raw: *anyopaque, riid: *const abi.Guid, ppv: *?*anyopaque) callconv(win_cc) i32 {
+        const self = fromOpaque(self_raw);
+        const match = riid.eql(abi.IID.IUnknown) or switch (self.kind) {
+            .blend => riid.eql(abi.IID.ID3D11BlendState),
+            .depth_stencil => riid.eql(abi.IID.ID3D11DepthStencilState),
+            .rasterizer => riid.eql(abi.IID.ID3D11RasterizerState),
+            .sampler => riid.eql(abi.IID.ID3D11SamplerState),
+            .input_layout => riid.eql(abi.IID.ID3D11InputLayout),
+        };
+        if (match) {
+            _ = self.refs.addRef();
+            ppv.* = self;
+            return HResult.S_OK;
+        }
+        ppv.* = null;
+        return HResult.E_NOINTERFACE;
+    }
+    fn addRef(self_raw: *anyopaque) callconv(win_cc) u32 {
+        return fromOpaque(self_raw).refs.addRef();
+    }
+    pub fn release(self_raw: *anyopaque) callconv(win_cc) u32 {
+        const self = fromOpaque(self_raw);
+        const rem = self.refs.release();
+        if (rem == 0) std.heap.page_allocator.destroy(self);
+        return rem;
+    }
+    fn getDevice(_: *anyopaque, out: *?*anyopaque) callconv(win_cc) void {
+        out.* = null;
+    }
+    fn getPriv(_: *anyopaque, _: *const abi.Guid, _: *u32, _: ?*anyopaque) callconv(win_cc) i32 {
+        return HResult.DXGI_ERROR_NOT_FOUND;
+    }
+    fn setPriv(_: *anyopaque, _: *const abi.Guid, _: u32, _: ?*const anyopaque) callconv(win_cc) i32 {
+        return HResult.S_OK;
+    }
+    fn setPrivIface(_: *anyopaque, _: *const abi.Guid, _: ?*const anyopaque) callconv(win_cc) i32 {
+        return HResult.S_OK;
+    }
+};
+
+const state_vtbl = ID3D11DeviceChildVtbl{
+    .QueryInterface = StateObject.qi,
+    .AddRef = StateObject.addRef,
+    .Release = StateObject.release,
+    .GetDevice = StateObject.getDevice,
+    .GetPrivateData = StateObject.getPriv,
+    .SetPrivateData = StateObject.setPriv,
+    .SetPrivateDataInterface = StateObject.setPrivIface,
+};

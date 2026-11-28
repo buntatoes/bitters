@@ -1,0 +1,613 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright (c) 2026 buntatoes
+//
+// GPU vendor classification, hardware architecture tiers, and Vulkan 1.3 / 1.4
+// capability heuristics for AMD (verified), NVIDIA RTX 2000+ (experimental),
+// and Intel Arc / Xe / Iris (experimental).
+
+const std = @import("std");
+
+/// PCI Vendor IDs (PCI-SIG assigned).
+pub const AMD: u32 = 0x1002;
+pub const NVIDIA: u32 = 0x10DE;
+pub const INTEL: u32 = 0x8086;
+
+/// Vulkan API version packing helper (matches Khronos VK_MAKE_API_VERSION).
+pub inline fn makeApiVersion(variant: u32, major: u32, minor: u32, patch: u32) u32 {
+    return (variant << 29) | (major << 22) | (minor << 12) | patch;
+}
+
+pub const API_VERSION_1_0: u32 = makeApiVersion(0, 1, 0, 0);
+pub const API_VERSION_1_3: u32 = makeApiVersion(0, 1, 3, 0);
+pub const API_VERSION_1_4: u32 = makeApiVersion(0, 1, 4, 0);
+
+/// Threshold above which a DEVICE_LOCAL | HOST_VISIBLE heap is treated as
+/// Resizable BAR (512 MiB). Classic 256 MiB BAR apertures on non-ReBAR GPUs
+/// must not be used for general staging to avoid rapid BAR exhaustion.
+pub const REBAR_MIN_HEAP_BYTES: u64 = 512 * 1024 * 1024;
+
+/// Minimum synthesized dedicated VRAM floor for unified-memory integrated GPUs
+/// when total available memory is at least 512 MiB.
+pub const IGPU_MIN_DEDICATED_VRAM_BYTES: u64 = 256 * 1024 * 1024;
+
+/// Upper cap for synthesized dedicated VRAM on unified-memory integrated GPUs
+/// so shared system memory remains plentiful for host allocations.
+pub const IGPU_MAX_DEDICATED_VRAM_BYTES: u64 = 8 * 1024 * 1024 * 1024;
+
+/// Standard Vulkan physical device types (matches VkPhysicalDeviceType).
+pub const PhysicalDeviceType = enum(u32) {
+    other = 0,
+    integrated_gpu = 1,
+    discrete_gpu = 2,
+    virtual_gpu = 3,
+    cpu = 4,
+    _,
+
+    pub fn fromRaw(raw: u32) PhysicalDeviceType {
+        return @enumFromInt(raw);
+    }
+};
+
+/// Standard Vulkan memory property flag bits (matches VkMemoryPropertyFlagBits).
+pub const MemoryPropertyFlags = struct {
+    pub const DEVICE_LOCAL: u32 = 0x0000_0001;
+    pub const HOST_VISIBLE: u32 = 0x0000_0002;
+    pub const HOST_COHERENT: u32 = 0x0000_0004;
+    pub const HOST_CACHED: u32 = 0x0000_0008;
+};
+
+/// ABI-compatible mirrors of Vulkan memory property structs for standalone use.
+/// `computeProfile` accepts either these structs or `vk/types.zig` structs.
+pub const MemoryType = extern struct {
+    propertyFlags: u32 = 0,
+    heapIndex: u32 = 0,
+};
+
+pub const MemoryHeap = extern struct {
+    size: u64 = 0,
+    flags: u32 = 0,
+};
+
+pub const PhysicalDeviceMemoryProperties = extern struct {
+    memoryTypeCount: u32 = 0,
+    memoryTypes: [32]MemoryType = @splat(.{}),
+    memoryHeapCount: u32 = 0,
+    memoryHeaps: [16]MemoryHeap = @splat(.{}),
+};
+
+pub const GpuVendor = enum(u8) {
+    amd,
+    nvidia,
+    intel,
+    other,
+
+    pub fn fromVendorId(vendor_id: u32) GpuVendor {
+        return switch (vendor_id) {
+            AMD => .amd,
+            NVIDIA => .nvidia,
+            INTEL => .intel,
+            else => .other,
+        };
+    }
+
+    pub fn displayName(self: GpuVendor) []const u8 {
+        return switch (self) {
+            .amd => "AMD",
+            .nvidia => "NVIDIA",
+            .intel => "Intel",
+            .other => "Other",
+        };
+    }
+};
+
+pub const SupportTier = enum(u8) {
+    verified,
+    experimental,
+    unsupported_legacy,
+};
+
+pub const NvidiaArchitecture = enum(u8) {
+    pre_turing_legacy,
+    turing,
+    ampere,
+    ada,
+    blackwell,
+    future_rtx,
+
+    pub fn supportTier(self: NvidiaArchitecture) SupportTier {
+        return switch (self) {
+            .pre_turing_legacy => .unsupported_legacy,
+            .turing, .ampere, .ada, .blackwell, .future_rtx => .experimental,
+        };
+    }
+};
+
+pub const IntelArchitecture = enum(u8) {
+    legacy_pre_gen12,
+    gen12_xe_lp,
+    arc_alchemist,
+    xe_lpg,
+    xe2_lpg,
+    arc_battlemage,
+
+    pub fn supportTier(self: IntelArchitecture) SupportTier {
+        return switch (self) {
+            .legacy_pre_gen12 => .unsupported_legacy,
+            .gen12_xe_lp, .arc_alchemist, .xe_lpg, .xe2_lpg, .arc_battlemage => .experimental,
+        };
+    }
+};
+
+pub const NvidiaClassification = struct {
+    architecture: NvidiaArchitecture,
+    tier: SupportTier,
+};
+
+pub const IntelClassification = struct {
+    architecture: IntelArchitecture,
+    tier: SupportTier,
+};
+
+/// Classifies an NVIDIA PCI device ID into its GPU generation and support tier.
+/// RTX 2000 (Turing) and newer are supported experimentally; pre-Turing GPUs
+/// (Pascal/Maxwell/Kepler, device ID < 0x1E00) are flagged as unsupported legacy.
+pub fn classifyNvidiaArchitecture(device_id: u32) NvidiaClassification {
+    const arch: NvidiaArchitecture = if (device_id < 0x1E00)
+        .pre_turing_legacy
+    else if (device_id <= 0x21FF)
+        .turing
+    else if (device_id <= 0x25FF)
+        .ampere
+    else if (device_id <= 0x28FF)
+        .ada
+    else if (device_id <= 0x2DFF)
+        .blackwell
+    else
+        .future_rtx;
+
+    return .{
+        .architecture = arch,
+        .tier = arch.supportTier(),
+    };
+}
+
+/// Classifies an Intel PCI device ID into its GPU generation and support tier.
+/// Intel Arc (Alchemist / Battlemage) and Gen12+ Xe / Iris Xe families are
+/// classified as experimental; pre-Gen12 GPUs are flagged as unsupported legacy.
+pub fn classifyIntelArchitecture(device_id: u32) IntelClassification {
+    const family = device_id & 0xFF00;
+    const arch: IntelArchitecture = switch (family) {
+        0x4600, 0x4900, 0x4C00, 0x9A00, 0xA700 => .gen12_xe_lp,
+        0x5600 => .arc_alchemist,
+        0x6400 => .xe2_lpg,
+        0x7D00 => .xe_lpg,
+        0xE200 => .arc_battlemage,
+        else => .legacy_pre_gen12,
+    };
+
+    return .{
+        .architecture = arch,
+        .tier = arch.supportTier(),
+    };
+}
+
+/// Returns true if an AMD PCI device ID belongs to RDNA (Wave32-capable) families.
+/// Older GCN parts default to Wave64 (64); RDNA families prefer Wave32 (32).
+pub fn isAmdRdna(device_id: u32) bool {
+    return device_id >= 0x7300;
+}
+
+pub const DxgiMemorySplit = struct {
+    dedicated_video_memory: u64,
+    shared_system_memory: u64,
+};
+
+/// Summarizes heap capacities and ReBAR availability from VkPhysicalDeviceMemoryProperties.
+pub const MemoryAnalysis = struct {
+    total_device_local_bytes: u64 = 0,
+    total_host_only_bytes: u64 = 0,
+    max_rebar_heap_bytes: u64 = 0,
+    has_rebar_heap: bool = false,
+};
+
+pub fn analyzeMemoryProperties(mem_props: anytype) MemoryAnalysis {
+    var result = MemoryAnalysis{};
+    const heap_count: usize = @min(@as(usize, mem_props.memoryHeapCount), mem_props.memoryHeaps.len);
+    const type_count: usize = @min(@as(usize, mem_props.memoryTypeCount), mem_props.memoryTypes.len);
+
+    var heap_is_device_local: [16]bool = @splat(false);
+    var heap_is_host_visible: [16]bool = @splat(false);
+
+    var i: usize = 0;
+    while (i < type_count) : (i += 1) {
+        const mt = mem_props.memoryTypes[i];
+        const heap_idx: usize = @intCast(mt.heapIndex);
+        if (heap_idx >= heap_count) continue;
+
+        const is_dev = (mt.propertyFlags & MemoryPropertyFlags.DEVICE_LOCAL) != 0;
+        const is_host = (mt.propertyFlags & MemoryPropertyFlags.HOST_VISIBLE) != 0;
+        if (is_dev) heap_is_device_local[heap_idx] = true;
+        if (is_host) heap_is_host_visible[heap_idx] = true;
+
+        if (is_dev and is_host) {
+            const heap_size = mem_props.memoryHeaps[heap_idx].size;
+            if (heap_size > result.max_rebar_heap_bytes) {
+                result.max_rebar_heap_bytes = heap_size;
+            }
+            if (heap_size >= REBAR_MIN_HEAP_BYTES) {
+                result.has_rebar_heap = true;
+            }
+        }
+    }
+
+    var h: usize = 0;
+    while (h < heap_count) : (h += 1) {
+        const heap = mem_props.memoryHeaps[h];
+        const heap_dev_flag = (heap.flags & MemoryPropertyFlags.DEVICE_LOCAL) != 0;
+        if (heap_dev_flag or heap_is_device_local[h]) {
+            result.total_device_local_bytes +|= heap.size;
+        } else if (heap_is_host_visible[h] or heap.size > 0) {
+            result.total_host_only_bytes +|= heap.size;
+        }
+    }
+
+    return result;
+}
+
+/// Computes a safe DXGI DedicatedVideoMemory / SharedSystemMemory split so
+/// unified-memory integrated GPUs never report 0 bytes of dedicated VRAM.
+pub fn computeDxgiMemorySplit(mem: MemoryAnalysis, unified_memory_igpu: bool) DxgiMemorySplit {
+    if (!unified_memory_igpu) {
+        return .{
+            .dedicated_video_memory = mem.total_device_local_bytes,
+            .shared_system_memory = mem.total_host_only_bytes,
+        };
+    }
+
+    const total_pool = if (mem.total_device_local_bytes > 0 and mem.total_host_only_bytes > 0)
+        mem.total_device_local_bytes +| mem.total_host_only_bytes
+    else
+        @max(mem.total_device_local_bytes, mem.total_host_only_bytes);
+
+    if (total_pool == 0) {
+        return .{
+            .dedicated_video_memory = 0,
+            .shared_system_memory = 0,
+        };
+    }
+
+    var dedicated = total_pool / 2;
+    if (total_pool >= IGPU_MIN_DEDICATED_VRAM_BYTES * 2) {
+        dedicated = std.math.clamp(dedicated, IGPU_MIN_DEDICATED_VRAM_BYTES, IGPU_MAX_DEDICATED_VRAM_BYTES);
+    }
+    if (dedicated == 0) dedicated = 1;
+    const shared = total_pool - dedicated;
+
+    return .{
+        .dedicated_video_memory = dedicated,
+        .shared_system_memory = shared,
+    };
+}
+
+/// Hardware-aware capability and tuning profile computed from Vulkan physical
+/// device properties and memory heaps.
+pub const VendorProfile = struct {
+    vendor_id: u32,
+    device_id: u32,
+    api_version: u32,
+    device_type: PhysicalDeviceType,
+    vendor: GpuVendor,
+    support_tier: SupportTier,
+    nvidia_arch: ?NvidiaArchitecture = null,
+    intel_arch: ?IntelArchitecture = null,
+
+    /// Preferred compute/shader subgroup width:
+    /// AMD Wave32 (32) / Wave64 (64), NVIDIA warp (32), Intel SIMD16 (16).
+    preferred_subgroup_size: u32,
+    /// Secondary supported subgroup width (e.g. Wave64 fallback on AMD RDNA).
+    fallback_subgroup_size: u32,
+
+    /// True only when a DEVICE_LOCAL | HOST_VISIBLE heap >= 512 MiB exists.
+    /// Prevents exhausting 256 MiB PCIe BARs on non-ReBAR NVIDIA RTX 2000/3000.
+    prefer_rebar_staging: bool,
+    /// True on NVIDIA proprietary/NVK drivers requiring explicit Wayland sync.
+    needs_explicit_sync_wayland: bool,
+    /// True on Intel integrated GPUs sharing unified system memory.
+    unified_memory_igpu: bool,
+
+    /// Safe DXGI memory budget split derived from Vulkan memory heaps.
+    dxgi_dedicated_video_memory: u64,
+    dxgi_shared_system_memory: u64,
+
+    /// Prefer VK_EXT_graphics_pipeline_library fast-link shader pipelines.
+    prefer_gpl_fast_link: bool,
+    /// Upper bound on swapchain images to balance pacing and memory usage.
+    max_swapchain_images: u32,
+    /// Minimum Vulkan baseline required (Vulkan 1.3).
+    min_vulkan_version: u32,
+    /// True when the physical device meets the Vulkan 1.3 baseline.
+    meets_min_vulkan_version: bool,
+    /// True when the physical device supports the Vulkan 1.4 fast path.
+    vulkan_1_4_fast_path: bool,
+
+    pub fn isSupported(self: VendorProfile) bool {
+        return self.support_tier != .unsupported_legacy and self.meets_min_vulkan_version;
+    }
+};
+
+/// Computes a `VendorProfile` from Vulkan physical device identity, API version,
+/// device type, and memory properties.
+pub fn computeProfile(
+    vendor_id: u32,
+    device_id: u32,
+    api_version: u32,
+    device_type: PhysicalDeviceType,
+    mem_props: anytype,
+) VendorProfile {
+    const vendor = GpuVendor.fromVendorId(vendor_id);
+    const mem = analyzeMemoryProperties(mem_props);
+
+    var tier: SupportTier = .experimental;
+    var nvidia_arch: ?NvidiaArchitecture = null;
+    var intel_arch: ?IntelArchitecture = null;
+    var preferred_subgroup: u32 = 32;
+    var fallback_subgroup: u32 = 32;
+    var needs_explicit_sync = false;
+    var unified_igpu = false;
+    var prefer_gpl = true;
+    var max_swapchain: u32 = 3;
+
+    switch (vendor) {
+        .amd => {
+            tier = .verified;
+            if (isAmdRdna(device_id)) {
+                preferred_subgroup = 32;
+                fallback_subgroup = 64;
+            } else {
+                preferred_subgroup = 64;
+                fallback_subgroup = 64;
+            }
+            needs_explicit_sync = false;
+            unified_igpu = false;
+            prefer_gpl = true;
+            max_swapchain = 4;
+        },
+        .nvidia => {
+            const cls = classifyNvidiaArchitecture(device_id);
+            nvidia_arch = cls.architecture;
+            tier = cls.tier;
+            preferred_subgroup = 32;
+            fallback_subgroup = 32;
+            needs_explicit_sync = true;
+            unified_igpu = false;
+            prefer_gpl = (tier != .unsupported_legacy);
+            max_swapchain = 3;
+        },
+        .intel => {
+            const cls = classifyIntelArchitecture(device_id);
+            intel_arch = cls.architecture;
+            tier = cls.tier;
+            preferred_subgroup = 16;
+            fallback_subgroup = 32;
+            needs_explicit_sync = false;
+            unified_igpu = (device_type == .integrated_gpu);
+            prefer_gpl = (tier != .unsupported_legacy);
+            max_swapchain = 3;
+        },
+        .other => {
+            tier = .experimental;
+            preferred_subgroup = 32;
+            fallback_subgroup = 32;
+            needs_explicit_sync = false;
+            unified_igpu = (device_type == .integrated_gpu);
+            prefer_gpl = false;
+            max_swapchain = 3;
+        },
+    }
+
+    const dxgi_mem = computeDxgiMemorySplit(mem, unified_igpu);
+    // On unified-memory iGPUs, staging already resides in unified RAM without
+    // a discrete PCIe BAR bottleneck; on discrete GPUs, require a >= 512 MiB
+    // DEVICE_LOCAL | HOST_VISIBLE heap before enabling direct ReBAR staging.
+    const prefer_rebar = if (unified_igpu) false else mem.has_rebar_heap;
+
+    return .{
+        .vendor_id = vendor_id,
+        .device_id = device_id,
+        .api_version = api_version,
+        .device_type = device_type,
+        .vendor = vendor,
+        .support_tier = tier,
+        .nvidia_arch = nvidia_arch,
+        .intel_arch = intel_arch,
+        .preferred_subgroup_size = preferred_subgroup,
+        .fallback_subgroup_size = fallback_subgroup,
+        .prefer_rebar_staging = prefer_rebar,
+        .needs_explicit_sync_wayland = needs_explicit_sync,
+        .unified_memory_igpu = unified_igpu,
+        .dxgi_dedicated_video_memory = dxgi_mem.dedicated_video_memory,
+        .dxgi_shared_system_memory = dxgi_mem.shared_system_memory,
+        .prefer_gpl_fast_link = prefer_gpl,
+        .max_swapchain_images = max_swapchain,
+        .min_vulkan_version = API_VERSION_1_3,
+        .meets_min_vulkan_version = api_version >= API_VERSION_1_3,
+        .vulkan_1_4_fast_path = api_version >= API_VERSION_1_4,
+    };
+}
+
+// -----------------------------------------------------------------------------
+// Unit tests
+// -----------------------------------------------------------------------------
+
+fn makeDiscreteMemory(vram_bytes: u64, rebar_bytes: u64, sys_ram_bytes: u64) PhysicalDeviceMemoryProperties {
+    var props = PhysicalDeviceMemoryProperties{};
+    props.memoryHeapCount = 3;
+    props.memoryHeaps[0] = .{ .size = vram_bytes, .flags = MemoryPropertyFlags.DEVICE_LOCAL };
+    props.memoryHeaps[1] = .{ .size = sys_ram_bytes, .flags = 0 };
+    props.memoryHeaps[2] = .{ .size = rebar_bytes, .flags = MemoryPropertyFlags.DEVICE_LOCAL };
+
+    props.memoryTypeCount = 3;
+    props.memoryTypes[0] = .{
+        .propertyFlags = MemoryPropertyFlags.DEVICE_LOCAL,
+        .heapIndex = 0,
+    };
+    props.memoryTypes[1] = .{
+        .propertyFlags = MemoryPropertyFlags.HOST_VISIBLE | MemoryPropertyFlags.HOST_COHERENT | MemoryPropertyFlags.HOST_CACHED,
+        .heapIndex = 1,
+    };
+    props.memoryTypes[2] = .{
+        .propertyFlags = MemoryPropertyFlags.DEVICE_LOCAL | MemoryPropertyFlags.HOST_VISIBLE | MemoryPropertyFlags.HOST_COHERENT,
+        .heapIndex = 2,
+    };
+    return props;
+}
+
+fn makeUnifiedIgpuMemory(shared_pool_bytes: u64) PhysicalDeviceMemoryProperties {
+    var props = PhysicalDeviceMemoryProperties{};
+    props.memoryHeapCount = 1;
+    props.memoryHeaps[0] = .{
+        .size = shared_pool_bytes,
+        .flags = MemoryPropertyFlags.DEVICE_LOCAL,
+    };
+    props.memoryTypeCount = 2;
+    props.memoryTypes[0] = .{
+        .propertyFlags = MemoryPropertyFlags.DEVICE_LOCAL | MemoryPropertyFlags.HOST_VISIBLE | MemoryPropertyFlags.HOST_COHERENT,
+        .heapIndex = 0,
+    };
+    props.memoryTypes[1] = .{
+        .propertyFlags = MemoryPropertyFlags.DEVICE_LOCAL | MemoryPropertyFlags.HOST_VISIBLE | MemoryPropertyFlags.HOST_CACHED,
+        .heapIndex = 0,
+    };
+    return props;
+}
+
+test "AMD RX 7900 XT is verified with RDNA Wave32, ReBAR staging, and Vulkan 1.4 fast path" {
+    const mem = makeDiscreteMemory(20 * 1024 * 1024 * 1024, 20 * 1024 * 1024 * 1024, 32 * 1024 * 1024 * 1024);
+    const p = computeProfile(AMD, 0x744C, API_VERSION_1_4, .discrete_gpu, mem);
+
+    try std.testing.expectEqual(GpuVendor.amd, p.vendor);
+    try std.testing.expectEqual(SupportTier.verified, p.support_tier);
+    try std.testing.expectEqual(@as(u32, 32), p.preferred_subgroup_size);
+    try std.testing.expectEqual(@as(u32, 64), p.fallback_subgroup_size);
+    try std.testing.expect(p.prefer_rebar_staging);
+    try std.testing.expect(!p.needs_explicit_sync_wayland);
+    try std.testing.expect(!p.unified_memory_igpu);
+    try std.testing.expect(p.prefer_gpl_fast_link);
+    try std.testing.expectEqual(API_VERSION_1_3, p.min_vulkan_version);
+    try std.testing.expect(p.meets_min_vulkan_version);
+    try std.testing.expect(p.vulkan_1_4_fast_path);
+    try std.testing.expect(p.isSupported());
+}
+
+test "AMD GCN GPU defaults to Wave64 subgroup size" {
+    const mem = makeDiscreteMemory(8 * 1024 * 1024 * 1024, 256 * 1024 * 1024, 16 * 1024 * 1024 * 1024);
+    const p = computeProfile(AMD, 0x67DF, API_VERSION_1_3, .discrete_gpu, mem);
+
+    try std.testing.expectEqual(SupportTier.verified, p.support_tier);
+    try std.testing.expectEqual(@as(u32, 64), p.preferred_subgroup_size);
+    try std.testing.expect(!p.prefer_rebar_staging);
+    try std.testing.expect(!p.vulkan_1_4_fast_path);
+}
+
+test "NVIDIA RTX 2080 / 3080 / 4090 / 5090 are experimental with explicit Wayland sync and warp 32" {
+    const rtx_cases = [_]struct {
+        device_id: u32,
+        arch: NvidiaArchitecture,
+        rebar_bytes: u64,
+        expect_rebar: bool,
+    }{
+        .{ .device_id = 0x1E87, .arch = .turing, .rebar_bytes = 256 * 1024 * 1024, .expect_rebar = false },
+        .{ .device_id = 0x2206, .arch = .ampere, .rebar_bytes = 256 * 1024 * 1024, .expect_rebar = false },
+        .{ .device_id = 0x2684, .arch = .ada, .rebar_bytes = 24 * 1024 * 1024 * 1024, .expect_rebar = true },
+        .{ .device_id = 0x2B85, .arch = .blackwell, .rebar_bytes = 32 * 1024 * 1024 * 1024, .expect_rebar = true },
+    };
+
+    for (rtx_cases) |tc| {
+        const mem = makeDiscreteMemory(12 * 1024 * 1024 * 1024, tc.rebar_bytes, 32 * 1024 * 1024 * 1024);
+        const p = computeProfile(NVIDIA, tc.device_id, API_VERSION_1_4, .discrete_gpu, mem);
+
+        try std.testing.expectEqual(GpuVendor.nvidia, p.vendor);
+        try std.testing.expectEqual(SupportTier.experimental, p.support_tier);
+        try std.testing.expectEqual(@as(?NvidiaArchitecture, tc.arch), p.nvidia_arch);
+        try std.testing.expectEqual(@as(u32, 32), p.preferred_subgroup_size);
+        try std.testing.expect(p.needs_explicit_sync_wayland);
+        try std.testing.expectEqual(tc.expect_rebar, p.prefer_rebar_staging);
+        try std.testing.expect(p.prefer_gpl_fast_link);
+        try std.testing.expectEqual(@as(u32, 3), p.max_swapchain_images);
+        try std.testing.expect(p.isSupported());
+    }
+}
+
+test "NVIDIA pre-RTX GTX 1080 is flagged unsupported_legacy" {
+    const cls = classifyNvidiaArchitecture(0x1B80);
+    try std.testing.expectEqual(NvidiaArchitecture.pre_turing_legacy, cls.architecture);
+    try std.testing.expectEqual(SupportTier.unsupported_legacy, cls.tier);
+
+    const mem = makeDiscreteMemory(8 * 1024 * 1024 * 1024, 256 * 1024 * 1024, 16 * 1024 * 1024 * 1024);
+    const p = computeProfile(NVIDIA, 0x1B80, API_VERSION_1_3, .discrete_gpu, mem);
+    try std.testing.expectEqual(SupportTier.unsupported_legacy, p.support_tier);
+    try std.testing.expect(!p.isSupported());
+    try std.testing.expect(!p.prefer_rebar_staging);
+}
+
+test "Intel Arc A770 / B580 discrete GPUs are experimental with SIMD16 and ReBAR" {
+    const a770_mem = makeDiscreteMemory(16 * 1024 * 1024 * 1024, 16 * 1024 * 1024 * 1024, 32 * 1024 * 1024 * 1024);
+    const a770 = computeProfile(INTEL, 0x56A0, API_VERSION_1_3, .discrete_gpu, a770_mem);
+    try std.testing.expectEqual(GpuVendor.intel, a770.vendor);
+    try std.testing.expectEqual(SupportTier.experimental, a770.support_tier);
+    try std.testing.expectEqual(@as(?IntelArchitecture, .arc_alchemist), a770.intel_arch);
+    try std.testing.expectEqual(@as(u32, 16), a770.preferred_subgroup_size);
+    try std.testing.expect(a770.prefer_rebar_staging);
+    try std.testing.expect(!a770.unified_memory_igpu);
+    try std.testing.expect(!a770.needs_explicit_sync_wayland);
+
+    const b580_mem = makeDiscreteMemory(12 * 1024 * 1024 * 1024, 12 * 1024 * 1024 * 1024, 32 * 1024 * 1024 * 1024);
+    const b580 = computeProfile(INTEL, 0xE20B, API_VERSION_1_4, .discrete_gpu, b580_mem);
+    try std.testing.expectEqual(SupportTier.experimental, b580.support_tier);
+    try std.testing.expectEqual(@as(?IntelArchitecture, .arc_battlemage), b580.intel_arch);
+    try std.testing.expectEqual(@as(u32, 16), b580.preferred_subgroup_size);
+    try std.testing.expect(b580.vulkan_1_4_fast_path);
+}
+
+test "Intel Xe integrated GPU synthesizes non-zero DXGI dedicated VRAM and shared split" {
+    const shared_pool: u64 = 12 * 1024 * 1024 * 1024;
+    const igpu_mem = makeUnifiedIgpuMemory(shared_pool);
+    const xe = computeProfile(INTEL, 0x7D55, API_VERSION_1_3, .integrated_gpu, igpu_mem);
+
+    try std.testing.expectEqual(GpuVendor.intel, xe.vendor);
+    try std.testing.expectEqual(SupportTier.experimental, xe.support_tier);
+    try std.testing.expectEqual(@as(?IntelArchitecture, .xe_lpg), xe.intel_arch);
+    try std.testing.expect(xe.unified_memory_igpu);
+    try std.testing.expect(!xe.prefer_rebar_staging);
+    try std.testing.expectEqual(@as(u64, 6 * 1024 * 1024 * 1024), xe.dxgi_dedicated_video_memory);
+    try std.testing.expectEqual(@as(u64, 6 * 1024 * 1024 * 1024), xe.dxgi_shared_system_memory);
+
+    const alder_cls = classifyIntelArchitecture(0x46A6);
+    try std.testing.expectEqual(IntelArchitecture.gen12_xe_lp, alder_cls.architecture);
+    try std.testing.expectEqual(SupportTier.experimental, alder_cls.tier);
+
+    const raptor_cls = classifyIntelArchitecture(0xA780);
+    try std.testing.expectEqual(IntelArchitecture.gen12_xe_lp, raptor_cls.architecture);
+    try std.testing.expectEqual(SupportTier.experimental, raptor_cls.tier);
+
+    const legacy_cls = classifyIntelArchitecture(0x3E92);
+    try std.testing.expectEqual(IntelArchitecture.legacy_pre_gen12, legacy_cls.architecture);
+    try std.testing.expectEqual(SupportTier.unsupported_legacy, legacy_cls.tier);
+}
+
+test "ReBAR threshold requires >= 512 MiB DEVICE_LOCAL | HOST_VISIBLE heap" {
+    // 256 MiB classic BAR must disable ReBAR staging
+    const bar_256 = makeDiscreteMemory(8 * 1024 * 1024 * 1024, 256 * 1024 * 1024, 16 * 1024 * 1024 * 1024);
+    const p_256 = computeProfile(NVIDIA, 0x2206, API_VERSION_1_3, .discrete_gpu, bar_256);
+    try std.testing.expect(!p_256.prefer_rebar_staging);
+
+    // Exactly 512 MiB enables ReBAR staging
+    const bar_512 = makeDiscreteMemory(8 * 1024 * 1024 * 1024, 512 * 1024 * 1024, 16 * 1024 * 1024 * 1024);
+    const p_512 = computeProfile(NVIDIA, 0x2206, API_VERSION_1_3, .discrete_gpu, bar_512);
+    try std.testing.expect(p_512.prefer_rebar_staging);
+
+    // Sub-1.3 Vulkan fails minimum baseline check
+    const p_old_vk = computeProfile(AMD, 0x744C, API_VERSION_1_0, .discrete_gpu, bar_512);
+    try std.testing.expect(!p_old_vk.meets_min_vulkan_version);
+    try std.testing.expect(!p_old_vk.isSupported());
+}

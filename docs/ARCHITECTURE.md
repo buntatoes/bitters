@@ -1,6 +1,6 @@
 # Bitters Architecture
 
-Bitters is structured as a modular, clean-room Direct3D-to-Vulkan translation stack written in **Zig**, cross-compiled into standard Windows PE DLLs (`dxgi.dll`, `d3d11.dll`, `d3d10core.dll`, `d3d9.dll`, `d3d8.dll`) that execute directly under **Vodka** and **Pisco**.
+Bitters is structured as a modular Direct3D-to-Vulkan translation stack built from scratch in **Zig**, cross-compiled into standard Windows PE DLLs (`dxgi.dll`, `d3d11.dll`, `d3d10core.dll`, `d3d9.dll`, `d3d8.dll`) that execute directly under **Vodka** and **Pisco**.
 
 ---
 

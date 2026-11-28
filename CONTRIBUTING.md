@@ -2,10 +2,10 @@
 
 Thank you for your interest in contributing to **Bitters**!
 
-## Clean-Room Engineering Rules
+## Engineering Guidelines
 
 1. **License (Apache-2.0)**: All contributions must be original code licensed under the Apache License, Version 2.0 (`SPDX-License-Identifier: Apache-2.0`).
-2. **Original Implementation Only**: Bitters is built from scratch in **Zig** against public specifications (Microsoft Direct3D 8/9/10/11 & DXGI documentation, Vulkan 1.4 specification, SPIR-V 1.6 specification, and clean-room conformance tests). Do **not** copy source code from upstream DXVK or any third-party translation layer.
+2. **Original Implementation Only**: Bitters is built from scratch in **Zig** against public specifications (Microsoft Direct3D 8/9/10/11 & DXGI documentation, Vulkan 1.4 specification, SPIR-V 1.6 specification, and conformance tests). Do **not** copy source code from upstream DXVK or any third-party translation layer.
 3. **Zero External Runtime Bloat**: Keep the shader compiler, COM frontends, and Vulkan backend self-contained in pure Zig with zero Python, C++, or LLVM runtime dependencies.
 
 ## Branch Workflow

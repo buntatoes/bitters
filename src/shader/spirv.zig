@@ -1,0 +1,1346 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright (c) 2026 buntatoes
+//
+// Spec-compliant Khronos SPIR-V 1.6 binary word emitter built from scratch in Zig.
+
+const std = @import("std");
+const ir = @import("ir.zig");
+
+pub const SPIRV_MAGIC: u32 = 0x0723_0203;
+pub const SPIRV_VERSION_1_6: u32 = 0x0001_0600;
+pub const SPIRV_GENERATOR: u32 = 0;
+
+/// Khronos SPIR-V 1.6 instruction opcodes.
+pub const SpvOp = enum(u16) {
+    nop = 0,
+    name = 5,
+    ext_inst_import = 11,
+    ext_inst = 12,
+    memory_model = 14,
+    entry_point = 15,
+    execution_mode = 16,
+    capability = 17,
+    type_void = 19,
+    type_bool = 20,
+    type_int = 21,
+    type_float = 22,
+    type_vector = 23,
+    type_image = 25,
+    type_sampler = 26,
+    type_sampled_image = 27,
+    type_array = 28,
+    type_runtime_array = 29,
+    type_struct = 30,
+    type_pointer = 32,
+    type_function = 33,
+    constant_true = 41,
+    constant_false = 42,
+    constant = 43,
+    constant_composite = 44,
+    function = 54,
+    function_end = 56,
+    variable = 59,
+    load = 61,
+    store = 62,
+    access_chain = 65,
+    decorate = 71,
+    member_decorate = 72,
+    vector_shuffle = 79,
+    composite_construct = 80,
+    composite_extract = 81,
+    sampled_image = 86,
+    image_sample_implicit_lod = 87,
+    image_sample_explicit_lod = 88,
+    bitcast = 124,
+    f_negate = 127,
+    i_add = 128,
+    f_add = 129,
+    i_mul = 132,
+    f_mul = 133,
+    dot = 148,
+    i_equal = 170,
+    i_not_equal = 171,
+    shift_right_logical = 194,
+    loop_merge = 246,
+    selection_merge = 247,
+    label = 248,
+    branch = 249,
+    branch_conditional = 250,
+    ret = 253,
+};
+
+pub const Capability = struct {
+    pub const shader: u32 = 1;
+};
+
+pub const AddressingModel = struct {
+    pub const logical: u32 = 0;
+};
+
+pub const MemoryModel = struct {
+    pub const glsl450: u32 = 1;
+};
+
+pub const ExecutionModel = struct {
+    pub const vertex: u32 = 0;
+    pub const fragment: u32 = 4;
+    pub const gl_compute: u32 = 5;
+};
+
+pub const ExecutionMode = struct {
+    pub const origin_upper_left: u32 = 7;
+    pub const local_size: u32 = 17;
+    pub const depth_replacing: u32 = 12;
+};
+
+pub const StorageClass = enum(u32) {
+    uniform_constant = 0,
+    input = 1,
+    uniform = 2,
+    output = 3,
+    function = 7,
+    storage_buffer = 12,
+};
+
+pub const Decoration = struct {
+    pub const block: u32 = 2;
+    pub const array_stride: u32 = 6;
+    pub const built_in: u32 = 11;
+    pub const flat: u32 = 14;
+    pub const non_writable: u32 = 24;
+    pub const location: u32 = 30;
+    pub const binding: u32 = 33;
+    pub const descriptor_set: u32 = 34;
+    pub const offset: u32 = 35;
+};
+
+pub const BuiltIn = struct {
+    pub const position: u32 = 0;
+    pub const frag_coord: u32 = 15;
+    pub const front_facing: u32 = 17;
+    pub const frag_depth: u32 = 22;
+    pub const global_invocation_id: u32 = 28;
+    pub const vertex_index: u32 = 42;
+    pub const instance_index: u32 = 43;
+};
+
+pub const GlslStd450 = struct {
+    pub const f_abs: u32 = 4;
+    pub const sqrt: u32 = 31;
+    pub const inverse_sqrt: u32 = 32;
+    pub const f_min: u32 = 37;
+    pub const f_max: u32 = 40;
+    pub const f_clamp: u32 = 43;
+    pub const fma: u32 = 50;
+};
+
+const PtrKey = struct {
+    sc: StorageClass,
+    pointee: u32,
+};
+
+const BindingResources = struct {
+    var_id: u32,
+    kind: ir.DescriptorKind,
+    stride_bytes: u32,
+};
+
+const Emitter = struct {
+    allocator: std.mem.Allocator,
+    next_id: u32 = 1,
+
+    // Strict Khronos SPIR-V 1.6 logical sections:
+    sec_caps: std.ArrayList(u32) = .empty,
+    sec_ext: std.ArrayList(u32) = .empty,
+    sec_mem: std.ArrayList(u32) = .empty,
+    sec_entry: std.ArrayList(u32) = .empty,
+    sec_modes: std.ArrayList(u32) = .empty,
+    sec_debug: std.ArrayList(u32) = .empty,
+    sec_decorations: std.ArrayList(u32) = .empty,
+    sec_types_globals: std.ArrayList(u32) = .empty,
+    sec_func: std.ArrayList(u32) = .empty,
+
+    // Canonical type IDs
+    glsl_ext_id: u32 = 0,
+    ty_void: u32 = 0,
+    ty_bool: u32 = 0,
+    ty_u32: u32 = 0,
+    ty_i32: u32 = 0,
+    ty_f32: u32 = 0,
+    ty_vec2f: u32 = 0,
+    ty_vec3f: u32 = 0,
+    ty_vec4f: u32 = 0,
+    ty_vec3u: u32 = 0,
+    ty_vec4u: u32 = 0,
+    ty_vec4i: u32 = 0,
+    ty_img_2d: u32 = 0,
+    ty_sampler: u32 = 0,
+    ty_sampled_img_2d: u32 = 0,
+    ty_fn_void: u32 = 0,
+
+    // Deduplication caches
+    ptr_types: std.AutoHashMapUnmanaged(PtrKey, u32) = .empty,
+    const_f32_map: std.AutoHashMapUnmanaged(u32, u32) = .empty,
+    const_u32_map: std.AutoHashMapUnmanaged(u32, u32) = .empty,
+    const_i32_map: std.AutoHashMapUnmanaged(u32, u32) = .empty,
+    const_vec4f_map: std.AutoHashMapUnmanaged([4]u32, u32) = .empty,
+    const_vec4u_map: std.AutoHashMapUnmanaged([4]u32, u32) = .empty,
+    const_true_id: u32 = 0,
+    const_false_id: u32 = 0,
+
+    fn deinit(self: *Emitter) void {
+        self.sec_caps.deinit(self.allocator);
+        self.sec_ext.deinit(self.allocator);
+        self.sec_mem.deinit(self.allocator);
+        self.sec_entry.deinit(self.allocator);
+        self.sec_modes.deinit(self.allocator);
+        self.sec_debug.deinit(self.allocator);
+        self.sec_decorations.deinit(self.allocator);
+        self.sec_types_globals.deinit(self.allocator);
+        self.sec_func.deinit(self.allocator);
+        self.ptr_types.deinit(self.allocator);
+        self.const_f32_map.deinit(self.allocator);
+        self.const_u32_map.deinit(self.allocator);
+        self.const_i32_map.deinit(self.allocator);
+        self.const_vec4f_map.deinit(self.allocator);
+        self.const_vec4u_map.deinit(self.allocator);
+    }
+
+    fn allocId(self: *Emitter) u32 {
+        const id = self.next_id;
+        self.next_id += 1;
+        return id;
+    }
+
+    fn emitInst(self: *Emitter, buf: *std.ArrayList(u32), op: SpvOp, operands: []const u32) !void {
+        const wc: u32 = @intCast(1 + operands.len);
+        try buf.append(self.allocator, (wc << 16) | @intFromEnum(op));
+        try buf.appendSlice(self.allocator, operands);
+    }
+
+    fn stringWordCount(s: []const u8) usize {
+        return (s.len + 1 + 3) / 4;
+    }
+
+    fn appendStringWords(self: *Emitter, buf: *std.ArrayList(u32), s: []const u8) !void {
+        const words = stringWordCount(s);
+        var w_idx: usize = 0;
+        while (w_idx < words) : (w_idx += 1) {
+            var word: u32 = 0;
+            var b: usize = 0;
+            while (b < 4) : (b += 1) {
+                const pos = w_idx * 4 + b;
+                const ch: u32 = if (pos < s.len) s[pos] else 0;
+                word |= ch << @intCast(b * 8);
+            }
+            try buf.append(self.allocator, word);
+        }
+    }
+
+    fn emitExtInstImport(self: *Emitter, name: []const u8) !u32 {
+        const id = self.allocId();
+        const wc: u32 = @intCast(2 + stringWordCount(name));
+        try self.sec_ext.append(self.allocator, (wc << 16) | @intFromEnum(SpvOp.ext_inst_import));
+        try self.sec_ext.append(self.allocator, id);
+        try self.appendStringWords(&self.sec_ext, name);
+        return id;
+    }
+
+    fn emitEntryPoint(self: *Emitter, exec_model: u32, fn_id: u32, name: []const u8, iface: []const u32) !void {
+        const wc: u32 = @intCast(3 + stringWordCount(name) + iface.len);
+        try self.sec_entry.append(self.allocator, (wc << 16) | @intFromEnum(SpvOp.entry_point));
+        try self.sec_entry.append(self.allocator, exec_model);
+        try self.sec_entry.append(self.allocator, fn_id);
+        try self.appendStringWords(&self.sec_entry, name);
+        try self.sec_entry.appendSlice(self.allocator, iface);
+    }
+
+    fn emitName(self: *Emitter, target: u32, name: []const u8) !void {
+        const wc: u32 = @intCast(2 + stringWordCount(name));
+        try self.sec_debug.append(self.allocator, (wc << 16) | @intFromEnum(SpvOp.name));
+        try self.sec_debug.append(self.allocator, target);
+        try self.appendStringWords(&self.sec_debug, name);
+    }
+
+    fn emitDecorate(self: *Emitter, target: u32, dec: u32, literals: []const u32) !void {
+        const wc: u32 = @intCast(3 + literals.len);
+        try self.sec_decorations.append(self.allocator, (wc << 16) | @intFromEnum(SpvOp.decorate));
+        try self.sec_decorations.append(self.allocator, target);
+        try self.sec_decorations.append(self.allocator, dec);
+        try self.sec_decorations.appendSlice(self.allocator, literals);
+    }
+
+    fn emitMemberDecorate(self: *Emitter, struct_ty: u32, member: u32, dec: u32, literals: []const u32) !void {
+        const wc: u32 = @intCast(4 + literals.len);
+        try self.sec_decorations.append(self.allocator, (wc << 16) | @intFromEnum(SpvOp.member_decorate));
+        try self.sec_decorations.append(self.allocator, struct_ty);
+        try self.sec_decorations.append(self.allocator, member);
+        try self.sec_decorations.append(self.allocator, dec);
+        try self.sec_decorations.appendSlice(self.allocator, literals);
+    }
+
+    fn initCoreTypes(self: *Emitter) !void {
+        self.ty_void = self.allocId();
+        try self.emitInst(&self.sec_types_globals, .type_void, &.{self.ty_void});
+
+        self.ty_bool = self.allocId();
+        try self.emitInst(&self.sec_types_globals, .type_bool, &.{self.ty_bool});
+
+        self.ty_u32 = self.allocId();
+        try self.emitInst(&self.sec_types_globals, .type_int, &.{ self.ty_u32, 32, 0 });
+
+        self.ty_i32 = self.allocId();
+        try self.emitInst(&self.sec_types_globals, .type_int, &.{ self.ty_i32, 32, 1 });
+
+        self.ty_f32 = self.allocId();
+        try self.emitInst(&self.sec_types_globals, .type_float, &.{ self.ty_f32, 32 });
+
+        self.ty_vec2f = self.allocId();
+        try self.emitInst(&self.sec_types_globals, .type_vector, &.{ self.ty_vec2f, self.ty_f32, 2 });
+
+        self.ty_vec3f = self.allocId();
+        try self.emitInst(&self.sec_types_globals, .type_vector, &.{ self.ty_vec3f, self.ty_f32, 3 });
+
+        self.ty_vec4f = self.allocId();
+        try self.emitInst(&self.sec_types_globals, .type_vector, &.{ self.ty_vec4f, self.ty_f32, 4 });
+
+        self.ty_vec3u = self.allocId();
+        try self.emitInst(&self.sec_types_globals, .type_vector, &.{ self.ty_vec3u, self.ty_u32, 3 });
+
+        self.ty_vec4u = self.allocId();
+        try self.emitInst(&self.sec_types_globals, .type_vector, &.{ self.ty_vec4u, self.ty_u32, 4 });
+
+        self.ty_vec4i = self.allocId();
+        try self.emitInst(&self.sec_types_globals, .type_vector, &.{ self.ty_vec4i, self.ty_i32, 4 });
+
+        self.ty_fn_void = self.allocId();
+        try self.emitInst(&self.sec_types_globals, .type_function, &.{ self.ty_fn_void, self.ty_void });
+    }
+
+    fn getImage2dType(self: *Emitter) !u32 {
+        if (self.ty_img_2d == 0) {
+            self.ty_img_2d = self.allocId();
+            // OpTypeImage %id %f32 Dim2D(1) Depth(0) Arrayed(0) MS(0) Sampled(1) FormatUnknown(0)
+            try self.emitInst(&self.sec_types_globals, .type_image, &.{
+                self.ty_img_2d, self.ty_f32, 1, 0, 0, 0, 1, 0,
+            });
+        }
+        return self.ty_img_2d;
+    }
+
+    fn getSamplerType(self: *Emitter) !u32 {
+        if (self.ty_sampler == 0) {
+            self.ty_sampler = self.allocId();
+            try self.emitInst(&self.sec_types_globals, .type_sampler, &.{self.ty_sampler});
+        }
+        return self.ty_sampler;
+    }
+
+    fn getSampledImage2dType(self: *Emitter) !u32 {
+        if (self.ty_sampled_img_2d == 0) {
+            const img = try self.getImage2dType();
+            self.ty_sampled_img_2d = self.allocId();
+            try self.emitInst(&self.sec_types_globals, .type_sampled_image, &.{ self.ty_sampled_img_2d, img });
+        }
+        return self.ty_sampled_img_2d;
+    }
+
+    fn mapIrType(self: *Emitter, ty: ir.Type) u32 {
+        return switch (ty) {
+            .scalar => |s| switch (s) {
+                .void => self.ty_void,
+                .bool => self.ty_bool,
+                .f32 => self.ty_f32,
+                .i32 => self.ty_i32,
+                .u32 => self.ty_u32,
+            },
+            .vector => |v| switch (v.elem) {
+                .f32 => switch (v.count) {
+                    2 => self.ty_vec2f,
+                    3 => self.ty_vec3f,
+                    else => self.ty_vec4f,
+                },
+                .u32 => if (v.count == 3) self.ty_vec3u else self.ty_vec4u,
+                .i32 => self.ty_vec4i,
+                else => self.ty_vec4f,
+            },
+        };
+    }
+
+    fn getPtrType(self: *Emitter, sc: StorageClass, pointee: u32) !u32 {
+        const key = PtrKey{ .sc = sc, .pointee = pointee };
+        if (self.ptr_types.get(key)) |existing| return existing;
+        const id = self.allocId();
+        try self.emitInst(&self.sec_types_globals, .type_pointer, &.{ id, @intFromEnum(sc), pointee });
+        try self.ptr_types.put(self.allocator, key, id);
+        return id;
+    }
+
+    fn getConstU32(self: *Emitter, val: u32) !u32 {
+        if (self.const_u32_map.get(val)) |id| return id;
+        const id = self.allocId();
+        try self.emitInst(&self.sec_types_globals, .constant, &.{ self.ty_u32, id, val });
+        try self.const_u32_map.put(self.allocator, val, id);
+        return id;
+    }
+
+    fn getConstI32(self: *Emitter, val: i32) !u32 {
+        const bits: u32 = @bitCast(val);
+        if (self.const_i32_map.get(bits)) |id| return id;
+        const id = self.allocId();
+        try self.emitInst(&self.sec_types_globals, .constant, &.{ self.ty_i32, id, bits });
+        try self.const_i32_map.put(self.allocator, bits, id);
+        return id;
+    }
+
+    fn getConstF32(self: *Emitter, val: f32) !u32 {
+        const bits: u32 = @bitCast(val);
+        if (self.const_f32_map.get(bits)) |id| return id;
+        const id = self.allocId();
+        try self.emitInst(&self.sec_types_globals, .constant, &.{ self.ty_f32, id, bits });
+        try self.const_f32_map.put(self.allocator, bits, id);
+        return id;
+    }
+
+    fn getConstBool(self: *Emitter, val: bool) !u32 {
+        if (val) {
+            if (self.const_true_id == 0) {
+                self.const_true_id = self.allocId();
+                try self.emitInst(&self.sec_types_globals, .constant_true, &.{ self.ty_bool, self.const_true_id });
+            }
+            return self.const_true_id;
+        } else {
+            if (self.const_false_id == 0) {
+                self.const_false_id = self.allocId();
+                try self.emitInst(&self.sec_types_globals, .constant_false, &.{ self.ty_bool, self.const_false_id });
+            }
+            return self.const_false_id;
+        }
+    }
+
+    fn getConstVec4f(self: *Emitter, vals: [4]f32) !u32 {
+        const key = [4]u32{
+            @bitCast(vals[0]),
+            @bitCast(vals[1]),
+            @bitCast(vals[2]),
+            @bitCast(vals[3]),
+        };
+        if (self.const_vec4f_map.get(key)) |id| return id;
+        const c0 = try self.getConstF32(vals[0]);
+        const c1 = try self.getConstF32(vals[1]);
+        const c2 = try self.getConstF32(vals[2]);
+        const c3 = try self.getConstF32(vals[3]);
+        const id = self.allocId();
+        try self.emitInst(&self.sec_types_globals, .constant_composite, &.{ self.ty_vec4f, id, c0, c1, c2, c3 });
+        try self.const_vec4f_map.put(self.allocator, key, id);
+        return id;
+    }
+
+    fn getConstVec4u(self: *Emitter, vals: [4]u32) !u32 {
+        if (self.const_vec4u_map.get(vals)) |id| return id;
+        const c0 = try self.getConstU32(vals[0]);
+        const c1 = try self.getConstU32(vals[1]);
+        const c2 = try self.getConstU32(vals[2]);
+        const c3 = try self.getConstU32(vals[3]);
+        const id = self.allocId();
+        try self.emitInst(&self.sec_types_globals, .constant_composite, &.{ self.ty_vec4u, id, c0, c1, c2, c3 });
+        try self.const_vec4u_map.put(self.allocator, vals, id);
+        return id;
+    }
+};
+
+/// Emits a spec-compliant SPIR-V 1.6 binary word stream from `ir_mod`.
+pub fn emitSpirv(allocator: std.mem.Allocator, ir_mod: *const ir.IrModule) ![]u32 {
+    var em = Emitter{ .allocator = allocator };
+    defer em.deinit();
+
+    // 1. Capabilities
+    try em.emitInst(&em.sec_caps, .capability, &.{Capability.shader});
+
+    // 2. Extended instruction imports
+    em.glsl_ext_id = try em.emitExtInstImport("GLSL.std.450");
+
+    // 3. Memory model
+    try em.emitInst(&em.sec_mem, .memory_model, &.{ AddressingModel.logical, MemoryModel.glsl450 });
+
+    // 4. Core types
+    try em.initCoreTypes();
+
+    // Entry point function ID
+    const main_fn_id = em.allocId();
+    try em.emitName(main_fn_id, "main");
+
+    // Track all global OpVariables for SPIR-V 1.4/1.6 OpEntryPoint interface list.
+    var interface_vars: std.ArrayList(u32) = .empty;
+    defer interface_vars.deinit(allocator);
+
+    // 5. Global I/O variables + decorations
+    const io_var_ids = try allocator.alloc(u32, ir_mod.io_vars.items.len);
+    defer allocator.free(io_var_ids);
+    var has_frag_depth = false;
+
+    for (ir_mod.io_vars.items, 0..) |io, idx| {
+        const sc: StorageClass = if (io.direction == .input) .input else .output;
+        const pointee_ty = em.mapIrType(io.ty);
+        const ptr_ty = try em.getPtrType(sc, pointee_ty);
+        const var_id = em.allocId();
+        try em.emitInst(&em.sec_types_globals, .variable, &.{ ptr_ty, var_id, @intFromEnum(sc) });
+        io_var_ids[idx] = var_id;
+        try interface_vars.append(allocator, var_id);
+
+        switch (io.builtin) {
+            .position => try em.emitDecorate(var_id, Decoration.built_in, &.{BuiltIn.position}),
+            .frag_coord => try em.emitDecorate(var_id, Decoration.built_in, &.{BuiltIn.frag_coord}),
+            .frag_depth => {
+                try em.emitDecorate(var_id, Decoration.built_in, &.{BuiltIn.frag_depth});
+                has_frag_depth = true;
+            },
+            .front_facing => try em.emitDecorate(var_id, Decoration.built_in, &.{BuiltIn.front_facing}),
+            .vertex_id => try em.emitDecorate(var_id, Decoration.built_in, &.{BuiltIn.vertex_index}),
+            .instance_id => try em.emitDecorate(var_id, Decoration.built_in, &.{BuiltIn.instance_index}),
+            .global_invocation_id => try em.emitDecorate(var_id, Decoration.built_in, &.{BuiltIn.global_invocation_id}),
+            .frag_color, .none => {
+                try em.emitDecorate(var_id, Decoration.location, &.{io.location});
+                if (ir_mod.stage == .fragment and io.direction == .input) {
+                    const is_int = switch (io.ty) {
+                        .scalar => |s| s == .i32 or s == .u32,
+                        .vector => |v| v.elem == .i32 or v.elem == .u32,
+                    };
+                    if (is_int) try em.emitDecorate(var_id, Decoration.flat, &.{});
+                }
+            },
+        }
+    }
+
+    // 6. Descriptor bindings (DescriptorSet 0)
+    const binding_res = try allocator.alloc(BindingResources, ir_mod.bindings.items.len);
+    defer allocator.free(binding_res);
+
+    for (ir_mod.bindings.items, 0..) |b, idx| {
+        const var_id: u32 = switch (b.kind) {
+            .uniform_buffer => blk: {
+                const count: u32 = if (b.cbuffer_vec4_count > 0) b.cbuffer_vec4_count else 1;
+                const len_const = try em.getConstU32(count);
+                const arr_ty = em.allocId();
+                try em.emitInst(&em.sec_types_globals, .type_array, &.{ arr_ty, em.ty_vec4f, len_const });
+                try em.emitDecorate(arr_ty, Decoration.array_stride, &.{16});
+
+                const struct_ty = em.allocId();
+                try em.emitInst(&em.sec_types_globals, .type_struct, &.{ struct_ty, arr_ty });
+                try em.emitDecorate(struct_ty, Decoration.block, &.{});
+                try em.emitMemberDecorate(struct_ty, 0, Decoration.offset, &.{0});
+
+                const ptr_ty = try em.getPtrType(.uniform, struct_ty);
+                const v = em.allocId();
+                try em.emitInst(&em.sec_types_globals, .variable, &.{ ptr_ty, v, @intFromEnum(StorageClass.uniform) });
+                break :blk v;
+            },
+            .sampled_image_2d => blk: {
+                const img_ty = try em.getImage2dType();
+                const ptr_ty = try em.getPtrType(.uniform_constant, img_ty);
+                const v = em.allocId();
+                try em.emitInst(&em.sec_types_globals, .variable, &.{ ptr_ty, v, @intFromEnum(StorageClass.uniform_constant) });
+                break :blk v;
+            },
+            .sampler => blk: {
+                const samp_ty = try em.getSamplerType();
+                const ptr_ty = try em.getPtrType(.uniform_constant, samp_ty);
+                const v = em.allocId();
+                try em.emitInst(&em.sec_types_globals, .variable, &.{ ptr_ty, v, @intFromEnum(StorageClass.uniform_constant) });
+                break :blk v;
+            },
+            .storage_buffer_ro, .storage_buffer_rw => blk: {
+                const rta_ty = em.allocId();
+                try em.emitInst(&em.sec_types_globals, .type_runtime_array, &.{ rta_ty, em.ty_u32 });
+                try em.emitDecorate(rta_ty, Decoration.array_stride, &.{4});
+
+                const struct_ty = em.allocId();
+                try em.emitInst(&em.sec_types_globals, .type_struct, &.{ struct_ty, rta_ty });
+                try em.emitDecorate(struct_ty, Decoration.block, &.{});
+                try em.emitMemberDecorate(struct_ty, 0, Decoration.offset, &.{0});
+                if (b.kind == .storage_buffer_ro) {
+                    try em.emitMemberDecorate(struct_ty, 0, Decoration.non_writable, &.{});
+                }
+
+                const ptr_ty = try em.getPtrType(.storage_buffer, struct_ty);
+                const v = em.allocId();
+                try em.emitInst(&em.sec_types_globals, .variable, &.{ ptr_ty, v, @intFromEnum(StorageClass.storage_buffer) });
+                break :blk v;
+            },
+        };
+
+        try em.emitDecorate(var_id, Decoration.descriptor_set, &.{b.set});
+        try em.emitDecorate(var_id, Decoration.binding, &.{b.binding});
+        try interface_vars.append(allocator, var_id);
+
+        binding_res[idx] = .{
+            .var_id = var_id,
+            .kind = b.kind,
+            .stride_bytes = if (b.stride_bytes >= 4) b.stride_bytes else 4,
+        };
+    }
+
+    // 7. EntryPoint + ExecutionModes
+    const exec_model: u32 = switch (ir_mod.stage) {
+        .vertex => ExecutionModel.vertex,
+        .fragment => ExecutionModel.fragment,
+        .compute => ExecutionModel.gl_compute,
+    };
+    try em.emitEntryPoint(exec_model, main_fn_id, "main", interface_vars.items);
+
+    switch (ir_mod.stage) {
+        .fragment => {
+            try em.emitInst(&em.sec_modes, .execution_mode, &.{ main_fn_id, ExecutionMode.origin_upper_left });
+            if (has_frag_depth) {
+                try em.emitInst(&em.sec_modes, .execution_mode, &.{ main_fn_id, ExecutionMode.depth_replacing });
+            }
+        },
+        .compute => {
+            try em.emitInst(&em.sec_modes, .execution_mode, &.{
+                main_fn_id,
+                ExecutionMode.local_size,
+                @max(ir_mod.workgroup_size[0], 1),
+                @max(ir_mod.workgroup_size[1], 1),
+                @max(ir_mod.workgroup_size[2], 1),
+            });
+        },
+        .vertex => {},
+    }
+
+    // 8. Function body emission
+    const block_labels = try allocator.alloc(u32, ir_mod.blocks.items.len);
+    defer allocator.free(block_labels);
+    for (block_labels) |*lbl| lbl.* = em.allocId();
+
+    const val_ids = try allocator.alloc(u32, ir_mod.values.items.len);
+    defer allocator.free(val_ids);
+    @memset(val_ids, 0);
+
+    const temp_var_ids = try allocator.alloc(u32, if (ir_mod.uses_temp_slots) ir_mod.temp_count else 0);
+    defer allocator.free(temp_var_ids);
+
+    try em.emitInst(&em.sec_func, .function, &.{ em.ty_void, main_fn_id, 0, em.ty_fn_void });
+
+    for (ir_mod.blocks.items, 0..) |blk, b_idx| {
+        try em.emitInst(&em.sec_func, .label, &.{block_labels[b_idx]});
+
+        // SPIR-V rule: all Function storage class OpVariables MUST appear first in entry block.
+        if (b_idx == 0 and temp_var_ids.len > 0) {
+            const ptr_fn_v4 = try em.getPtrType(.function, em.ty_vec4f);
+            const zero_v4 = try em.getConstVec4f(.{ 0.0, 0.0, 0.0, 0.0 });
+            for (temp_var_ids) |*tv| {
+                tv.* = em.allocId();
+                try em.emitInst(&em.sec_func, .variable, &.{
+                    ptr_fn_v4, tv.*, @intFromEnum(StorageClass.function), zero_v4,
+                });
+            }
+        }
+
+        for (blk.insts.items) |vid| {
+            const inst = ir_mod.values.items[vid];
+            switch (inst.op) {
+                .dead => {},
+                .const_f32 => |v| val_ids[vid] = try em.getConstF32(v),
+                .const_u32 => |v| val_ids[vid] = try em.getConstU32(v),
+                .const_i32 => |v| val_ids[vid] = try em.getConstI32(v),
+                .const_bool => |v| val_ids[vid] = try em.getConstBool(v),
+                .const_vec4f => |v| val_ids[vid] = try em.getConstVec4f(v),
+                .const_vec4u => |v| val_ids[vid] = try em.getConstVec4u(v),
+
+                .load_input => |li| {
+                    const res_ty = em.mapIrType(inst.ty);
+                    const res = em.allocId();
+                    try em.emitInst(&em.sec_func, .load, &.{ res_ty, res, io_var_ids[li.io_index] });
+                    val_ids[vid] = res;
+                },
+                .store_output => |so| {
+                    try em.emitInst(&em.sec_func, .store, &.{ io_var_ids[so.io_index], val_ids[so.value] });
+                },
+                .load_temp => |lt| {
+                    const res = em.allocId();
+                    try em.emitInst(&em.sec_func, .load, &.{ em.ty_vec4f, res, temp_var_ids[lt.temp_reg] });
+                    val_ids[vid] = res;
+                },
+                .store_temp => |st| {
+                    try em.emitInst(&em.sec_func, .store, &.{ temp_var_ids[st.temp_reg], val_ids[st.value] });
+                },
+                .load_cbuffer => |lc| {
+                    const c0 = try em.getConstU32(0);
+                    const c_idx = try em.getConstU32(lc.vec4_index);
+                    const ptr_ty = try em.getPtrType(.uniform, em.ty_vec4f);
+                    const ptr = em.allocId();
+                    try em.emitInst(&em.sec_func, .access_chain, &.{
+                        ptr_ty, ptr, binding_res[lc.binding_index].var_id, c0, c_idx,
+                    });
+                    const res = em.allocId();
+                    try em.emitInst(&em.sec_func, .load, &.{ em.ty_vec4f, res, ptr });
+                    val_ids[vid] = res;
+                },
+                .sample_2d => |s| {
+                    const img_ty = try em.getImage2dType();
+                    const samp_ty = try em.getSamplerType();
+                    const si_ty = try em.getSampledImage2dType();
+
+                    const img_val = em.allocId();
+                    try em.emitInst(&em.sec_func, .load, &.{ img_ty, img_val, binding_res[s.texture_binding].var_id });
+
+                    const samp_val = em.allocId();
+                    try em.emitInst(&em.sec_func, .load, &.{ samp_ty, samp_val, binding_res[s.sampler_binding].var_id });
+
+                    const si_val = em.allocId();
+                    try em.emitInst(&em.sec_func, .sampled_image, &.{ si_ty, si_val, img_val, samp_val });
+
+                    const res = em.allocId();
+                    if (ir_mod.stage == .fragment) {
+                        try em.emitInst(&em.sec_func, .image_sample_implicit_lod, &.{
+                            em.ty_vec4f, res, si_val, val_ids[s.coord],
+                        });
+                    } else {
+                        const lod0 = try em.getConstF32(0.0);
+                        // ImageOperands::Lod = 0x02
+                        try em.emitInst(&em.sec_func, .image_sample_explicit_lod, &.{
+                            em.ty_vec4f, res, si_val, val_ids[s.coord], 2, lod0,
+                        });
+                    }
+                    val_ids[vid] = res;
+                },
+                .load_structured => |ls| {
+                    const br = binding_res[ls.binding_index];
+                    const stride_words = @max(br.stride_bytes / 4, 1);
+                    const c0 = try em.getConstU32(0);
+                    const c_shift2 = try em.getConstU32(2);
+                    const c_stride = try em.getConstU32(stride_words);
+                    const ptr_ssbo_u32 = try em.getPtrType(.storage_buffer, em.ty_u32);
+
+                    const base_elem = em.allocId();
+                    try em.emitInst(&em.sec_func, .i_mul, &.{ em.ty_u32, base_elem, val_ids[ls.elem_index], c_stride });
+
+                    const word_off = em.allocId();
+                    try em.emitInst(&em.sec_func, .shift_right_logical, &.{ em.ty_u32, word_off, val_ids[ls.byte_offset], c_shift2 });
+
+                    const base_word = em.allocId();
+                    try em.emitInst(&em.sec_func, .i_add, &.{ em.ty_u32, base_word, base_elem, word_off });
+
+                    var lanes: [4]u32 = undefined;
+                    var lane: u32 = 0;
+                    while (lane < 4) : (lane += 1) {
+                        const word_idx = if (lane == 0) base_word else blk_idx: {
+                            const c_lane = try em.getConstU32(lane);
+                            const id = em.allocId();
+                            try em.emitInst(&em.sec_func, .i_add, &.{ em.ty_u32, id, base_word, c_lane });
+                            break :blk_idx id;
+                        };
+                        const ptr = em.allocId();
+                        try em.emitInst(&em.sec_func, .access_chain, &.{ ptr_ssbo_u32, ptr, br.var_id, c0, word_idx });
+                        const u_val = em.allocId();
+                        try em.emitInst(&em.sec_func, .load, &.{ em.ty_u32, u_val, ptr });
+                        const f_val = em.allocId();
+                        try em.emitInst(&em.sec_func, .bitcast, &.{ em.ty_f32, f_val, u_val });
+                        lanes[lane] = f_val;
+                    }
+
+                    const res = em.allocId();
+                    try em.emitInst(&em.sec_func, .composite_construct, &.{
+                        em.ty_vec4f, res, lanes[0], lanes[1], lanes[2], lanes[3],
+                    });
+                    val_ids[vid] = res;
+                },
+                .store_structured => |ss| {
+                    const br = binding_res[ss.binding_index];
+                    const stride_words = @max(br.stride_bytes / 4, 1);
+                    const c0 = try em.getConstU32(0);
+                    const c_shift2 = try em.getConstU32(2);
+                    const c_stride = try em.getConstU32(stride_words);
+                    const ptr_ssbo_u32 = try em.getPtrType(.storage_buffer, em.ty_u32);
+
+                    const base_elem = em.allocId();
+                    try em.emitInst(&em.sec_func, .i_mul, &.{ em.ty_u32, base_elem, val_ids[ss.elem_index], c_stride });
+
+                    const word_off = em.allocId();
+                    try em.emitInst(&em.sec_func, .shift_right_logical, &.{ em.ty_u32, word_off, val_ids[ss.byte_offset], c_shift2 });
+
+                    const base_word = em.allocId();
+                    try em.emitInst(&em.sec_func, .i_add, &.{ em.ty_u32, base_word, base_elem, word_off });
+
+                    var lane: u32 = 0;
+                    var out_offset: u32 = 0;
+                    while (lane < 4) : (lane += 1) {
+                        if ((ss.write_mask & (@as(u4, 1) << @intCast(lane))) == 0) continue;
+                        const word_idx = if (out_offset == 0) base_word else blk_idx: {
+                            const c_off = try em.getConstU32(out_offset);
+                            const id = em.allocId();
+                            try em.emitInst(&em.sec_func, .i_add, &.{ em.ty_u32, id, base_word, c_off });
+                            break :blk_idx id;
+                        };
+                        const f_val = em.allocId();
+                        try em.emitInst(&em.sec_func, .composite_extract, &.{ em.ty_f32, f_val, val_ids[ss.value], lane });
+                        const u_val = em.allocId();
+                        try em.emitInst(&em.sec_func, .bitcast, &.{ em.ty_u32, u_val, f_val });
+                        const ptr = em.allocId();
+                        try em.emitInst(&em.sec_func, .access_chain, &.{ ptr_ssbo_u32, ptr, br.var_id, c0, word_idx });
+                        try em.emitInst(&em.sec_func, .store, &.{ ptr, u_val });
+                        out_offset += 1;
+                    }
+                },
+                .swizzle => |sw| {
+                    const src = val_ids[sw.src];
+                    const res = em.allocId();
+                    switch (sw.out_count) {
+                        2 => try em.emitInst(&em.sec_func, .vector_shuffle, &.{
+                            em.ty_vec2f, res, src, src, sw.swizzle[0], sw.swizzle[1],
+                        }),
+                        3 => try em.emitInst(&em.sec_func, .vector_shuffle, &.{
+                            em.ty_vec3f, res, src, src, sw.swizzle[0], sw.swizzle[1], sw.swizzle[2],
+                        }),
+                        else => try em.emitInst(&em.sec_func, .vector_shuffle, &.{
+                            em.ty_vec4f, res, src, src, sw.swizzle[0], sw.swizzle[1], sw.swizzle[2], sw.swizzle[3],
+                        }),
+                    }
+                    val_ids[vid] = res;
+                },
+                .write_mask_merge => |m| {
+                    const dst = val_ids[m.dst];
+                    const src = val_ids[m.src];
+                    const res = em.allocId();
+                    try em.emitInst(&em.sec_func, .vector_shuffle, &.{
+                        em.ty_vec4f,
+                        res,
+                        dst,
+                        src,
+                        if ((m.mask & 1) != 0) @as(u32, 4) else 0,
+                        if ((m.mask & 2) != 0) @as(u32, 5) else 1,
+                        if ((m.mask & 4) != 0) @as(u32, 6) else 2,
+                        if ((m.mask & 8) != 0) @as(u32, 7) else 3,
+                    });
+                    val_ids[vid] = res;
+                },
+                .extract => |e| {
+                    const res_ty = em.mapIrType(inst.ty);
+                    const res = em.allocId();
+                    try em.emitInst(&em.sec_func, .composite_extract, &.{ res_ty, res, val_ids[e.src], e.index });
+                    val_ids[vid] = res;
+                },
+                .splat_f32_to_vec4 => |v| {
+                    const s = val_ids[v];
+                    const res = em.allocId();
+                    try em.emitInst(&em.sec_func, .composite_construct, &.{ em.ty_vec4f, res, s, s, s, s });
+                    val_ids[vid] = res;
+                },
+                .vec3u_to_vec4f_bits => |v| {
+                    const tid = val_ids[v];
+                    var f_lanes: [3]u32 = undefined;
+                    var i: u32 = 0;
+                    while (i < 3) : (i += 1) {
+                        const u_lane = em.allocId();
+                        try em.emitInst(&em.sec_func, .composite_extract, &.{ em.ty_u32, u_lane, tid, i });
+                        const f_lane = em.allocId();
+                        try em.emitInst(&em.sec_func, .bitcast, &.{ em.ty_f32, f_lane, u_lane });
+                        f_lanes[i] = f_lane;
+                    }
+                    const zero = try em.getConstF32(0.0);
+                    const res = em.allocId();
+                    try em.emitInst(&em.sec_func, .composite_construct, &.{
+                        em.ty_vec4f, res, f_lanes[0], f_lanes[1], f_lanes[2], zero,
+                    });
+                    val_ids[vid] = res;
+                },
+                .bitcast_f32_to_u32 => |v| {
+                    const res = em.allocId();
+                    try em.emitInst(&em.sec_func, .bitcast, &.{ em.ty_u32, res, val_ids[v] });
+                    val_ids[vid] = res;
+                },
+                .bitcast_u32_to_f32 => |v| {
+                    const res = em.allocId();
+                    try em.emitInst(&em.sec_func, .bitcast, &.{ em.ty_f32, res, val_ids[v] });
+                    val_ids[vid] = res;
+                },
+                .fadd => |b| {
+                    const res = em.allocId();
+                    try em.emitInst(&em.sec_func, .f_add, &.{ em.ty_vec4f, res, val_ids[b.lhs], val_ids[b.rhs] });
+                    val_ids[vid] = res;
+                },
+                .fmul => |b| {
+                    const res = em.allocId();
+                    try em.emitInst(&em.sec_func, .f_mul, &.{ em.ty_vec4f, res, val_ids[b.lhs], val_ids[b.rhs] });
+                    val_ids[vid] = res;
+                },
+                .fmad => |m| {
+                    const res = em.allocId();
+                    try em.emitInst(&em.sec_func, .ext_inst, &.{
+                        em.ty_vec4f, res, em.glsl_ext_id, GlslStd450.fma, val_ids[m.a], val_ids[m.b], val_ids[m.c],
+                    });
+                    val_ids[vid] = res;
+                },
+                .fmin => |b| {
+                    const res = em.allocId();
+                    try em.emitInst(&em.sec_func, .ext_inst, &.{
+                        em.ty_vec4f, res, em.glsl_ext_id, GlslStd450.f_min, val_ids[b.lhs], val_ids[b.rhs],
+                    });
+                    val_ids[vid] = res;
+                },
+                .fmax => |b| {
+                    const res = em.allocId();
+                    try em.emitInst(&em.sec_func, .ext_inst, &.{
+                        em.ty_vec4f, res, em.glsl_ext_id, GlslStd450.f_max, val_ids[b.lhs], val_ids[b.rhs],
+                    });
+                    val_ids[vid] = res;
+                },
+                .fneg => |v| {
+                    const res = em.allocId();
+                    try em.emitInst(&em.sec_func, .f_negate, &.{ em.ty_vec4f, res, val_ids[v] });
+                    val_ids[vid] = res;
+                },
+                .fabs => |v| {
+                    const res = em.allocId();
+                    try em.emitInst(&em.sec_func, .ext_inst, &.{
+                        em.ty_vec4f, res, em.glsl_ext_id, GlslStd450.f_abs, val_ids[v],
+                    });
+                    val_ids[vid] = res;
+                },
+                .fsat => |v| {
+                    const c0 = try em.getConstVec4f(.{ 0.0, 0.0, 0.0, 0.0 });
+                    const c1 = try em.getConstVec4f(.{ 1.0, 1.0, 1.0, 1.0 });
+                    const res = em.allocId();
+                    try em.emitInst(&em.sec_func, .ext_inst, &.{
+                        em.ty_vec4f, res, em.glsl_ext_id, GlslStd450.f_clamp, val_ids[v], c0, c1,
+                    });
+                    val_ids[vid] = res;
+                },
+                .fsqrt => |v| {
+                    const res = em.allocId();
+                    try em.emitInst(&em.sec_func, .ext_inst, &.{
+                        em.ty_vec4f, res, em.glsl_ext_id, GlslStd450.sqrt, val_ids[v],
+                    });
+                    val_ids[vid] = res;
+                },
+                .frsq => |v| {
+                    const res = em.allocId();
+                    try em.emitInst(&em.sec_func, .ext_inst, &.{
+                        em.ty_vec4f, res, em.glsl_ext_id, GlslStd450.inverse_sqrt, val_ids[v],
+                    });
+                    val_ids[vid] = res;
+                },
+                .dp2 => |b| {
+                    const a2 = em.allocId();
+                    try em.emitInst(&em.sec_func, .vector_shuffle, &.{ em.ty_vec2f, a2, val_ids[b.lhs], val_ids[b.lhs], 0, 1 });
+                    const b2 = em.allocId();
+                    try em.emitInst(&em.sec_func, .vector_shuffle, &.{ em.ty_vec2f, b2, val_ids[b.rhs], val_ids[b.rhs], 0, 1 });
+                    const res = em.allocId();
+                    try em.emitInst(&em.sec_func, .dot, &.{ em.ty_f32, res, a2, b2 });
+                    val_ids[vid] = res;
+                },
+                .dp3 => |b| {
+                    const a3 = em.allocId();
+                    try em.emitInst(&em.sec_func, .vector_shuffle, &.{ em.ty_vec3f, a3, val_ids[b.lhs], val_ids[b.lhs], 0, 1, 2 });
+                    const b3 = em.allocId();
+                    try em.emitInst(&em.sec_func, .vector_shuffle, &.{ em.ty_vec3f, b3, val_ids[b.rhs], val_ids[b.rhs], 0, 1, 2 });
+                    const res = em.allocId();
+                    try em.emitInst(&em.sec_func, .dot, &.{ em.ty_f32, res, a3, b3 });
+                    val_ids[vid] = res;
+                },
+                .dp4 => |b| {
+                    const res = em.allocId();
+                    try em.emitInst(&em.sec_func, .dot, &.{ em.ty_f32, res, val_ids[b.lhs], val_ids[b.rhs] });
+                    val_ids[vid] = res;
+                },
+                .uadd => |b| {
+                    const res = em.allocId();
+                    try em.emitInst(&em.sec_func, .i_add, &.{ em.ty_u32, res, val_ids[b.lhs], val_ids[b.rhs] });
+                    val_ids[vid] = res;
+                },
+                .umul => |b| {
+                    const res = em.allocId();
+                    try em.emitInst(&em.sec_func, .i_mul, &.{ em.ty_u32, res, val_ids[b.lhs], val_ids[b.rhs] });
+                    val_ids[vid] = res;
+                },
+                .test_nonzero => |v| {
+                    const src_ty = ir_mod.values.items[v].ty;
+                    const u_val = if (src_ty.eql(ir.Type.u32_ty)) val_ids[v] else blk_cast: {
+                        const c = em.allocId();
+                        try em.emitInst(&em.sec_func, .bitcast, &.{ em.ty_u32, c, val_ids[v] });
+                        break :blk_cast c;
+                    };
+                    const c0 = try em.getConstU32(0);
+                    const res = em.allocId();
+                    try em.emitInst(&em.sec_func, .i_not_equal, &.{ em.ty_bool, res, u_val, c0 });
+                    val_ids[vid] = res;
+                },
+                .test_zero => |v| {
+                    const src_ty = ir_mod.values.items[v].ty;
+                    const u_val = if (src_ty.eql(ir.Type.u32_ty)) val_ids[v] else blk_cast: {
+                        const c = em.allocId();
+                        try em.emitInst(&em.sec_func, .bitcast, &.{ em.ty_u32, c, val_ids[v] });
+                        break :blk_cast c;
+                    };
+                    const c0 = try em.getConstU32(0);
+                    const res = em.allocId();
+                    try em.emitInst(&em.sec_func, .i_equal, &.{ em.ty_bool, res, u_val, c0 });
+                    val_ids[vid] = res;
+                },
+            }
+        }
+
+        // Structured merge instruction immediately precedes branch terminator.
+        switch (blk.merge) {
+            .none => {},
+            .selection => |s| {
+                try em.emitInst(&em.sec_func, .selection_merge, &.{ block_labels[s.merge_block], 0 });
+            },
+            .loop => |l| {
+                try em.emitInst(&em.sec_func, .loop_merge, &.{ block_labels[l.merge_block], block_labels[l.continue_block], 0 });
+            },
+        }
+
+        // Block terminator
+        switch (blk.terminator) {
+            .ret, .none => try em.emitInst(&em.sec_func, .ret, &.{}),
+            .branch => |target| try em.emitInst(&em.sec_func, .branch, &.{block_labels[target]}),
+            .cond_branch => |cb| try em.emitInst(&em.sec_func, .branch_conditional, &.{
+                val_ids[cb.cond], block_labels[cb.true_block], block_labels[cb.false_block],
+            }),
+        }
+    }
+
+    try em.emitInst(&em.sec_func, .function_end, &.{});
+
+    // 9. Assemble final SPIR-V 1.6 word stream in strict Khronos section order.
+    const total_words = 5 +
+        em.sec_caps.items.len +
+        em.sec_ext.items.len +
+        em.sec_mem.items.len +
+        em.sec_entry.items.len +
+        em.sec_modes.items.len +
+        em.sec_debug.items.len +
+        em.sec_decorations.items.len +
+        em.sec_types_globals.items.len +
+        em.sec_func.items.len;
+
+    var out = try std.ArrayList(u32).initCapacity(allocator, total_words);
+    errdefer out.deinit(allocator);
+
+    // 5-word SPIR-V 1.6 header
+    out.appendSliceAssumeCapacity(&.{
+        SPIRV_MAGIC,
+        SPIRV_VERSION_1_6,
+        SPIRV_GENERATOR,
+        em.next_id, // bound (strictly greater than max ID)
+        0, // schema
+    });
+    out.appendSliceAssumeCapacity(em.sec_caps.items);
+    out.appendSliceAssumeCapacity(em.sec_ext.items);
+    out.appendSliceAssumeCapacity(em.sec_mem.items);
+    out.appendSliceAssumeCapacity(em.sec_entry.items);
+    out.appendSliceAssumeCapacity(em.sec_modes.items);
+    out.appendSliceAssumeCapacity(em.sec_debug.items);
+    out.appendSliceAssumeCapacity(em.sec_decorations.items);
+    out.appendSliceAssumeCapacity(em.sec_types_globals.items);
+    out.appendSliceAssumeCapacity(em.sec_func.items);
+
+    return out.toOwnedSlice(allocator);
+}
+
+// ============================================================================
+// Validation Helper & Unit Tests (with /usr/bin/spirv-val when installed)
+// ============================================================================
+
+/// Validates a SPIR-V 1.6 binary with `/usr/bin/spirv-val` under Vulkan 1.3 and SPIR-V 1.6
+/// semantics when `/usr/bin/spirv-val` is installed on the host.
+pub fn validateWithSpirvVal(allocator: std.mem.Allocator, words: []const u32, tag: []const u8) !void {
+    try std.testing.expect(words.len >= 5);
+    try std.testing.expectEqual(SPIRV_MAGIC, words[0]);
+    try std.testing.expectEqual(SPIRV_VERSION_1_6, words[1]);
+    try std.testing.expect(words[3] > 1);
+
+    const io = std.testing.io;
+    var tmp_dir = std.testing.tmpDir(.{});
+    defer tmp_dir.cleanup();
+
+    const filename = try std.fmt.allocPrint(allocator, "{s}.spv", .{tag});
+    defer allocator.free(filename);
+
+    const byte_slice: []const u8 = std.mem.sliceAsBytes(words);
+    try tmp_dir.dir.writeFile(io, .{ .sub_path = filename, .data = byte_slice });
+
+    const target_envs = [_][]const u8{ "spv1.6", "vulkan1.3", "vulkan1.4" };
+    for (target_envs) |env| {
+        const res = std.process.run(allocator, io, .{
+            .argv = &.{ "/usr/bin/spirv-val", "--target-env", env, filename },
+            .cwd = .{ .dir = tmp_dir.dir },
+        }) catch |err| switch (err) {
+            error.FileNotFound => return, // spirv-val not installed on this host
+            else => return err,
+        };
+        defer allocator.free(res.stdout);
+        defer allocator.free(res.stderr);
+
+        switch (res.term) {
+            .exited => |code| {
+                if (code != 0) {
+                    std.debug.print("spirv-val ({s}, {s}) failed (exit {d}):\n{s}\n", .{ tag, env, code, res.stderr });
+                    return error.SpirvValidationFailed;
+                }
+            },
+            else => return error.SpirvValidationFailed,
+        }
+    }
+}
+
+test "Emit & spirv-val validate Vertex Shader (MVP matrix + DP4 + cbuffer)" {
+    const dxbc = @import("dxbc.zig");
+    const allocator = std.testing.allocator;
+    var words: std.ArrayList(u32) = .empty;
+    defer words.deinit(allocator);
+
+    try words.append(allocator, dxbc.encodeOpcodeToken(.dcl_temps, 2, 0));
+    try words.append(allocator, 1);
+
+    // dcl_constantbuffer cb0[4]
+    try words.append(allocator, dxbc.encodeOpcodeToken(.dcl_constantbuffer, 4, 0));
+    try dxbc.appendCbufferSrc(&words, allocator, 0, 4, dxbc.SWIZZLE_XYZW);
+
+    // dp4 o0.x, v0, cb0[0] .. o0.w, v0, cb0[3]
+    var row: u32 = 0;
+    while (row < 4) : (row += 1) {
+        const s = words.items.len;
+        try words.append(allocator, 0);
+        try dxbc.appendDstReg(&words, allocator, .output, 0, @as(u4, 1) << @intCast(row));
+        try dxbc.appendSrcReg(&words, allocator, .input, 0, dxbc.SWIZZLE_XYZW, false, false);
+        try dxbc.appendCbufferSrc(&words, allocator, 0, row, dxbc.SWIZZLE_XYZW);
+        words.items[s] = dxbc.encodeOpcodeToken(.dp4, @intCast(words.items.len - s), 0);
+    }
+
+    // mov o1.xyzw, v1.xyzw (pass-through UV/color)
+    {
+        const s = words.items.len;
+        try words.append(allocator, 0);
+        try dxbc.appendDstReg(&words, allocator, .output, 1, 0xF);
+        try dxbc.appendSrcReg(&words, allocator, .input, 1, dxbc.SWIZZLE_XYZW, false, false);
+        words.items[s] = dxbc.encodeOpcodeToken(.mov, @intCast(words.items.len - s), 0);
+    }
+
+    try words.append(allocator, dxbc.encodeOpcodeToken(.ret, 1, 0));
+
+    const bin = try dxbc.buildTestDxbc(
+        allocator,
+        .vertex,
+        5,
+        0,
+        &.{
+            .{ .semantic_name = "POSITION", .register = 0 },
+            .{ .semantic_name = "TEXCOORD", .register = 1 },
+        },
+        &.{
+            .{ .semantic_name = "SV_Position", .system_value_type = .position, .register = 0 },
+            .{ .semantic_name = "TEXCOORD", .register = 1 },
+        },
+        words.items,
+    );
+    defer allocator.free(bin);
+
+    var mod = try dxbc.decodeModule(allocator, bin);
+    defer mod.deinit(allocator);
+
+    var ir_mod = try ir.lowerDxbcToIr(allocator, &mod);
+    defer ir_mod.deinit(allocator);
+
+    _ = try ir.optimize(allocator, &ir_mod);
+
+    const spv = try emitSpirv(allocator, &ir_mod);
+    defer allocator.free(spv);
+
+    try validateWithSpirvVal(allocator, spv, "vs_mvp");
+}
+
+test "Emit & spirv-val validate Pixel Shader (texture sample + ALU + if/else)" {
+    const dxbc = @import("dxbc.zig");
+    const allocator = std.testing.allocator;
+    var words: std.ArrayList(u32) = .empty;
+    defer words.deinit(allocator);
+
+    // dcl_temps 2
+    try words.append(allocator, dxbc.encodeOpcodeToken(.dcl_temps, 2, 0));
+    try words.append(allocator, 2);
+
+    // dcl_resource_texture2d t0
+    {
+        const s = words.items.len;
+        try words.append(allocator, 0);
+        try dxbc.appendSlotOperand(&words, allocator, .resource, 0);
+        try words.append(allocator, 0x5555); // float4 return type
+        words.items[s] = dxbc.encodeOpcodeToken(.dcl_resource, @intCast(words.items.len - s), @intFromEnum(dxbc.ResourceDim.texture2d));
+    }
+
+    // dcl_sampler s0
+    {
+        const s = words.items.len;
+        try words.append(allocator, 0);
+        try dxbc.appendSlotOperand(&words, allocator, .sampler, 0);
+        words.items[s] = dxbc.encodeOpcodeToken(.dcl_sampler, @intCast(words.items.len - s), 0);
+    }
+
+    // sample r0.xyzw, v0.xyzw, t0, s0
+    {
+        const s = words.items.len;
+        try words.append(allocator, 0);
+        try dxbc.appendDstReg(&words, allocator, .temp, 0, 0xF);
+        try dxbc.appendSrcReg(&words, allocator, .input, 0, dxbc.SWIZZLE_XYZW, false, false);
+        try dxbc.appendSlotOperand(&words, allocator, .resource, 0);
+        try dxbc.appendSlotOperand(&words, allocator, .sampler, 0);
+        words.items[s] = dxbc.encodeOpcodeToken(.sample, @intCast(words.items.len - s), 0);
+    }
+
+    // if_nz r0.x
+    {
+        const s = words.items.len;
+        try words.append(allocator, 0);
+        try dxbc.appendSrcReg(&words, allocator, .temp, 0, dxbc.packSwizzle(0, 0, 0, 0), false, false);
+        words.items[s] = dxbc.encodeOpcodeToken(.if_op, @intCast(words.items.len - s), 1 << 7);
+    }
+    // sqrt r1.xyzw, |r0.xyzw|
+    {
+        const s = words.items.len;
+        try words.append(allocator, 0);
+        try dxbc.appendDstReg(&words, allocator, .temp, 1, 0xF);
+        try dxbc.appendSrcReg(&words, allocator, .temp, 0, dxbc.SWIZZLE_XYZW, false, true);
+        words.items[s] = dxbc.encodeOpcodeToken(.sqrt, @intCast(words.items.len - s), 0);
+    }
+    // else
+    try words.append(allocator, dxbc.encodeOpcodeToken(.else_op, 1, 0));
+    // mad_sat r1.xyzw, r0.xyzw, l(0.5, 0.5, 0.5, 1.0), l(0.1, 0.1, 0.1, 0.0)
+    {
+        const s = words.items.len;
+        try words.append(allocator, 0);
+        try dxbc.appendDstReg(&words, allocator, .temp, 1, 0xF);
+        try dxbc.appendSrcReg(&words, allocator, .temp, 0, dxbc.SWIZZLE_XYZW, false, false);
+        try dxbc.appendImm4f(&words, allocator, .{ 0.5, 0.5, 0.5, 1.0 });
+        try dxbc.appendImm4f(&words, allocator, .{ 0.1, 0.1, 0.1, 0.0 });
+        words.items[s] = dxbc.encodeOpcodeToken(.mad, @intCast(words.items.len - s), 1 << 2);
+    }
+    // endif
+    try words.append(allocator, dxbc.encodeOpcodeToken(.endif, 1, 0));
+
+    // mov o0.xyzw, r1.xyzw
+    {
+        const s = words.items.len;
+        try words.append(allocator, 0);
+        try dxbc.appendDstReg(&words, allocator, .output, 0, 0xF);
+        try dxbc.appendSrcReg(&words, allocator, .temp, 1, dxbc.SWIZZLE_XYZW, false, false);
+        words.items[s] = dxbc.encodeOpcodeToken(.mov, @intCast(words.items.len - s), 0);
+    }
+    try words.append(allocator, dxbc.encodeOpcodeToken(.ret, 1, 0));
+
+    const bin = try dxbc.buildTestDxbc(
+        allocator,
+        .pixel,
+        5,
+        0,
+        &.{.{ .semantic_name = "TEXCOORD", .register = 0 }},
+        &.{.{ .semantic_name = "SV_Target", .system_value_type = .target, .register = 0 }},
+        words.items,
+    );
+    defer allocator.free(bin);
+
+    var mod = try dxbc.decodeModule(allocator, bin);
+    defer mod.deinit(allocator);
+
+    var ir_mod = try ir.lowerDxbcToIr(allocator, &mod);
+    defer ir_mod.deinit(allocator);
+
+    _ = try ir.optimize(allocator, &ir_mod);
+
+    const spv = try emitSpirv(allocator, &ir_mod);
+    defer allocator.free(spv);
+
+    try validateWithSpirvVal(allocator, spv, "ps_sample_if");
+}
+
+test "Emit & spirv-val validate Compute Shader (thread group + structured SRV/UAV + loop/breakc)" {
+    const dxbc = @import("dxbc.zig");
+    const allocator = std.testing.allocator;
+    var words: std.ArrayList(u32) = .empty;
+    defer words.deinit(allocator);
+
+    // dcl_thread_group 64, 1, 1
+    try words.append(allocator, dxbc.encodeOpcodeToken(.dcl_thread_group, 4, 0));
+    try words.appendSlice(allocator, &.{ 64, 1, 1 });
+
+    // dcl_temps 2
+    try words.append(allocator, dxbc.encodeOpcodeToken(.dcl_temps, 2, 0));
+    try words.append(allocator, 2);
+
+    // dcl_resource_structured t0, 16
+    {
+        const s = words.items.len;
+        try words.append(allocator, 0);
+        try dxbc.appendSlotOperand(&words, allocator, .resource, 0);
+        try words.append(allocator, 16);
+        words.items[s] = dxbc.encodeOpcodeToken(.dcl_resource_structured, @intCast(words.items.len - s), 0);
+    }
+
+    // dcl_uav_structured u0, 16
+    {
+        const s = words.items.len;
+        try words.append(allocator, 0);
+        try dxbc.appendSlotOperand(&words, allocator, .unordered_access_view, 0);
+        try words.append(allocator, 16);
+        words.items[s] = dxbc.encodeOpcodeToken(.dcl_uav_structured, @intCast(words.items.len - s), 0);
+    }
+
+    // ld_structured r0.xyzw, vThreadID.x, l(0), t0
+    {
+        const s = words.items.len;
+        try words.append(allocator, 0);
+        try dxbc.appendDstReg(&words, allocator, .temp, 0, 0xF);
+        try dxbc.appendSpecialSrc(&words, allocator, .input_thread_id, dxbc.packSwizzle(0, 0, 0, 0));
+        try dxbc.appendImm1u(&words, allocator, 0);
+        try dxbc.appendSlotOperand(&words, allocator, .resource, 0);
+        words.items[s] = dxbc.encodeOpcodeToken(.ld_structured, @intCast(words.items.len - s), 0);
+    }
+
+    // loop / rsq / breakc_nz / endloop
+    try words.append(allocator, dxbc.encodeOpcodeToken(.loop, 1, 0));
+    {
+        const s = words.items.len;
+        try words.append(allocator, 0);
+        try dxbc.appendDstReg(&words, allocator, .temp, 1, 0xF);
+        try dxbc.appendSrcReg(&words, allocator, .temp, 0, dxbc.SWIZZLE_XYZW, false, true);
+        words.items[s] = dxbc.encodeOpcodeToken(.rsq, @intCast(words.items.len - s), 0);
+    }
+    {
+        const s = words.items.len;
+        try words.append(allocator, 0);
+        try dxbc.appendSrcReg(&words, allocator, .temp, 1, dxbc.packSwizzle(0, 0, 0, 0), false, false);
+        words.items[s] = dxbc.encodeOpcodeToken(.breakc, @intCast(words.items.len - s), 1 << 7);
+    }
+    try words.append(allocator, dxbc.encodeOpcodeToken(.break_op, 1, 0));
+    try words.append(allocator, dxbc.encodeOpcodeToken(.endloop, 1, 0));
+
+    // store_structured u0.xyzw, vThreadID.x, l(0), r1.xyzw
+    {
+        const s = words.items.len;
+        try words.append(allocator, 0);
+        try dxbc.appendDstReg(&words, allocator, .unordered_access_view, 0, 0xF);
+        try dxbc.appendSpecialSrc(&words, allocator, .input_thread_id, dxbc.packSwizzle(0, 0, 0, 0));
+        try dxbc.appendImm1u(&words, allocator, 0);
+        try dxbc.appendSrcReg(&words, allocator, .temp, 1, dxbc.SWIZZLE_XYZW, false, false);
+        words.items[s] = dxbc.encodeOpcodeToken(.store_structured, @intCast(words.items.len - s), 0);
+    }
+
+    try words.append(allocator, dxbc.encodeOpcodeToken(.ret, 1, 0));
+
+    const bin = try dxbc.buildTestDxbc(allocator, .compute, 5, 0, &.{}, &.{}, words.items);
+    defer allocator.free(bin);
+
+    var mod = try dxbc.decodeModule(allocator, bin);
+    defer mod.deinit(allocator);
+
+    var ir_mod = try ir.lowerDxbcToIr(allocator, &mod);
+    defer ir_mod.deinit(allocator);
+
+    _ = try ir.optimize(allocator, &ir_mod);
+
+    const spv = try emitSpirv(allocator, &ir_mod);
+    defer allocator.free(spv);
+
+    try validateWithSpirvVal(allocator, spv, "cs_structured_loop");
+}
