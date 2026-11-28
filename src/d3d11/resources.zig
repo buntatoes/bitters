@@ -203,8 +203,15 @@ pub const Texture2D = extern struct {
     eviction_priority: u32 = 0,
     row_pitch: u32 = 0,
     vk_image: vk.Image = vk.NULL_HANDLE,
+    vk_mem: vk.DeviceMemory = vk.NULL_HANDLE,
+    vk_view: vk.ImageView = vk.NULL_HANDLE,
+    vk_layout: vk.ImageLayout = .undefined,
     data_ptr: ?[*]u8 = null,
     data_len: usize = 0,
+    pending_clear: bool = false,
+    clear_color: [4]f32 = .{ 0, 0, 0, 1 },
+    clear_depth: f32 = 1.0,
+    has_contents: bool = false,
 
     pub fn create(desc_in: d3d.D3D11_TEXTURE2D_DESC, init_data: ?*const d3d.D3D11_SUBRESOURCE_DATA) ?*Texture2D {
         const self = std.heap.page_allocator.create(Texture2D) catch return null;
@@ -239,6 +246,7 @@ pub const Texture2D = extern struct {
             .row_pitch = @intCast(pitch),
             .data_ptr = mem.ptr,
             .data_len = mem.len,
+            .has_contents = init_data != null,
         };
         return self;
     }
@@ -501,13 +509,26 @@ const shader_vtbl = ID3D11DeviceChildVtbl{
 
 pub const StateKind = enum(u8) { blend, depth_stencil, rasterizer, sampler, input_layout };
 
-/// Immutable D3D11 pipeline state object with precomputed @Vector state-key hash.
+pub const ResolvedInputElement = extern struct {
+    location: u32 = 0,
+    input_slot: u32 = 0,
+    format: @import("../dxgi/types.zig").DXGI_FORMAT = .R32G32B32A32_FLOAT,
+    byte_offset: u32 = 0,
+    instance_step: u32 = 0,
+};
+
+/// Immutable D3D11 pipeline state object with precomputed @Vector state-key hash and full descriptor payload.
 pub const StateObject = extern struct {
     lpVtbl: *const ID3D11DeviceChildVtbl = &state_vtbl,
     refs: abi.ComRefCount = .{},
     kind: StateKind = .rasterizer,
     state_hash: u64 = 0,
     element_count: u32 = 0,
+    input_elements: [16]ResolvedInputElement = @splat(.{}),
+    blend_desc: d3d.D3D11_BLEND_DESC = .{},
+    depth_stencil_desc: d3d.D3D11_DEPTH_STENCIL_DESC = .{},
+    rasterizer_desc: d3d.D3D11_RASTERIZER_DESC = .{},
+    sampler_desc: d3d.D3D11_SAMPLER_DESC = .{},
 
     pub fn create(kind: StateKind, state_hash: u64, element_count: u32) ?*StateObject {
         const self = std.heap.page_allocator.create(StateObject) catch return null;
@@ -516,6 +537,32 @@ pub const StateObject = extern struct {
             .state_hash = state_hash,
             .element_count = element_count,
         };
+        return self;
+    }
+
+    pub fn createInputLayout(state_hash: u64, elems: ?[*]const d3d.D3D11_INPUT_ELEMENT_DESC, count: u32) ?*StateObject {
+        const self = create(.input_layout, state_hash, @min(count, 16)) orelse return null;
+        var slot_offsets: [16]u32 = @splat(0);
+        if (elems) |arr| {
+            const n = @min(count, 16);
+            for (0..n) |i| {
+                const e = arr[i];
+                const slot = @min(e.InputSlot, 15);
+                const off: u32 = if (e.AlignedByteOffset == d3d.D3D11_APPEND_ALIGNED_ELEMENT)
+                    slot_offsets[slot]
+                else
+                    e.AlignedByteOffset;
+                const elem_size = d3d.formatBytesPerPixel(e.Format);
+                slot_offsets[slot] = off + elem_size;
+                self.input_elements[i] = .{
+                    .location = @intCast(i),
+                    .input_slot = slot,
+                    .format = e.Format,
+                    .byte_offset = off,
+                    .instance_step = e.InputSlotClass,
+                };
+            }
+        }
         return self;
     }
 

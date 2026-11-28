@@ -80,6 +80,15 @@ pub const D3D11_VIEWPORT = extern struct {
     MaxDepth: f32 = 1,
 };
 
+pub const D3D11_RECT = extern struct {
+    left: i32 = 0,
+    top: i32 = 0,
+    right: i32 = 0,
+    bottom: i32 = 0,
+};
+
+pub const D3D11_APPEND_ALIGNED_ELEMENT: u32 = 0xFFFF_FFFF;
+
 pub const D3D11_BOX = extern struct {
     left: u32 = 0,
     top: u32 = 0,

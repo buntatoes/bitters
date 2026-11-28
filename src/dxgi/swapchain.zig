@@ -8,6 +8,8 @@ const std = @import("std");
 const abi = @import("../com/abi.zig");
 const vk = @import("../vk/types.zig");
 const vk_loader = @import("../vk/loader.zig");
+const barriers = @import("../vk/barriers.zig");
+const simd_pixel = @import("../simd/pixel.zig");
 const dxgi = @import("types.zig");
 const adapter_mod = @import("adapter.zig");
 
@@ -88,8 +90,36 @@ pub const SwapChain = extern struct {
     vk_queue: vk.Queue = null,
     vk_surface: vk.SurfaceKHR = vk.NULL_HANDLE,
     vk_swapchain: vk.SwapchainKHR = vk.NULL_HANDLE,
+    vk_swapchain_fmt: vk.Format = .b8g8r8a8_unorm,
     vk_images: [8]vk.Image = @splat(vk.NULL_HANDLE),
+    vk_cmd_pool: vk.CommandPool = vk.NULL_HANDLE,
+    vk_fence: vk.Fence = vk.NULL_HANDLE,
+    vk_acquire_sem: vk.Semaphore = vk.NULL_HANDLE,
+    vk_present_sem: vk.Semaphore = vk.NULL_HANDLE,
+    vk_mem_props: vk.PhysicalDeviceMemoryProperties = .{},
+    backbuffer_unk: ?*abi.IUnknown = null,
+    backbuffer_pixels_ptr: ?[*]const u8 = null,
+    backbuffer_pixels_len: usize = 0,
+    backbuffer_row_pitch: u32 = 0,
+    backbuffer_is_rgba: bool = false,
     owns_vk_device: bool = false,
+
+    pub fn attachBackbuffer(
+        self: *SwapChain,
+        tex_unk: *abi.IUnknown,
+        pixels: [*]const u8,
+        len: usize,
+        row_pitch: u32,
+        is_rgba: bool,
+    ) void {
+        if (self.backbuffer_unk) |old| _ = old.lpVtbl.Release(old);
+        _ = tex_unk.lpVtbl.AddRef(tex_unk);
+        self.backbuffer_unk = tex_unk;
+        self.backbuffer_pixels_ptr = pixels;
+        self.backbuffer_pixels_len = len;
+        self.backbuffer_row_pitch = row_pitch;
+        self.backbuffer_is_rgba = is_rgba;
+    }
 
     pub fn create(
         parent_factory: ?*anyopaque,
@@ -167,6 +197,10 @@ pub const SwapChain = extern struct {
         const inst = self.vk_instance orelse return;
         const phys = self.vk_phys_dev orelse return;
 
+        if (loader.vkGetPhysicalDeviceMemoryProperties) |get_mp| {
+            get_mp(phys, &self.vk_mem_props);
+        }
+
         // 1. Create logical VkDevice + graphics queue if we don't already share one from D3D11.
         if (self.vk_device == null) {
             if (loader.vkCreateDevice) |create_dev| {
@@ -177,7 +211,12 @@ pub const SwapChain = extern struct {
                     .pQueuePriorities = &prio,
                 }};
                 const exts = [_][*:0]const u8{"VK_KHR_swapchain"};
+                var vk13 = vk.PhysicalDeviceVulkan13Features{
+                    .synchronization2 = vk.TRUE,
+                    .dynamicRendering = vk.TRUE,
+                };
                 const dci = vk.DeviceCreateInfo{
+                    .pNext = &vk13,
                     .queueCreateInfoCount = 1,
                     .pQueueCreateInfos = &qci,
                     .enabledExtensionCount = exts.len,
@@ -191,6 +230,19 @@ pub const SwapChain = extern struct {
                         var q: vk.Queue = null;
                         get_q(dev, queue_family, 0, &q);
                         self.vk_queue = q;
+                    }
+                    if (loader.vkCreateCommandPool) |ccp| {
+                        const cpci = vk.CommandPoolCreateInfo{ .flags = 2, .queueFamilyIndex = queue_family };
+                        _ = ccp(dev, &cpci, null, &self.vk_cmd_pool);
+                    }
+                    if (loader.vkCreateFence) |cf| {
+                        const fci = vk.FenceCreateInfo{};
+                        _ = cf(dev, &fci, null, &self.vk_fence);
+                    }
+                    if (loader.vkCreateSemaphore) |cs| {
+                        const sci = vk.SemaphoreCreateInfo{};
+                        _ = cs(dev, &sci, null, &self.vk_acquire_sem);
+                        _ = cs(dev, &sci, null, &self.vk_present_sem);
                     }
                 }
             }
@@ -235,10 +287,12 @@ pub const SwapChain = extern struct {
         const present_mode = vk_loader.choosePresentMode(available_modes[0..mode_count], sync_interval, allow_tearing);
 
         const vk_fmt = dxgi.toVkFormat(self.desc1.Format);
+        const chosen_fmt: vk.Format = if (vk_fmt == .undefined) .b8g8r8a8_unorm else vk_fmt;
+        self.vk_swapchain_fmt = chosen_fmt;
         const sci = vk.SwapchainCreateInfoKHR{
             .surface = self.vk_surface,
             .minImageCount = @max(self.desc1.BufferCount, 2),
-            .imageFormat = if (vk_fmt == .undefined) .b8g8r8a8_unorm else vk_fmt,
+            .imageFormat = chosen_fmt,
             .imageColorSpace = .srgb_nonlinear_khr,
             .imageExtent = .{ .width = self.desc1.Width, .height = self.desc1.Height },
             .imageArrayLayers = 1,
@@ -300,6 +354,18 @@ pub const SwapChain = extern struct {
                     if (self.vk_swapchain != vk.NULL_HANDLE) {
                         if (loader.vkDestroySwapchainKHR) |d| d(dev, self.vk_swapchain, null);
                     }
+                    if (self.vk_acquire_sem != vk.NULL_HANDLE) {
+                        if (loader.vkDestroySemaphore) |d| d(dev, self.vk_acquire_sem, null);
+                    }
+                    if (self.vk_present_sem != vk.NULL_HANDLE) {
+                        if (loader.vkDestroySemaphore) |d| d(dev, self.vk_present_sem, null);
+                    }
+                    if (self.vk_fence != vk.NULL_HANDLE) {
+                        if (loader.vkDestroyFence) |d| d(dev, self.vk_fence, null);
+                    }
+                    if (self.vk_cmd_pool != vk.NULL_HANDLE) {
+                        if (loader.vkDestroyCommandPool) |d| d(dev, self.vk_cmd_pool, null);
+                    }
                     if (self.owns_vk_device) {
                         if (loader.vkDestroyDevice) |d| d(dev, null);
                     }
@@ -308,6 +374,7 @@ pub const SwapChain = extern struct {
                     if (loader.vkDestroySurfaceKHR) |d| d(self.vk_instance, self.vk_surface, null);
                 }
             }
+            if (self.backbuffer_unk) |bb| _ = bb.lpVtbl.Release(bb);
             if (self.device_unk) |du| _ = du.lpVtbl.Release(du);
             if (self.parent_factory) |pf| {
                 if (self.parent_release) |rel| _ = rel(pf);
@@ -345,6 +412,117 @@ pub const SwapChain = extern struct {
         return HResult.E_NOINTERFACE;
     }
 
+    fn findHostMemType(props: *const vk.PhysicalDeviceMemoryProperties, type_bits: u32) ?u32 {
+        const req = vk.MemoryPropertyFlags.HOST_VISIBLE | vk.MemoryPropertyFlags.HOST_COHERENT;
+        const count = @min(props.memoryTypeCount, vk.MAX_MEMORY_TYPES);
+        for (0..count) |i| {
+            const bit = @as(u32, 1) << @intCast(i);
+            if ((type_bits & bit) != 0 and (props.memoryTypes[i].propertyFlags & req) == req) {
+                return @intCast(i);
+            }
+        }
+        return null;
+    }
+
+    fn uploadBackbufferToSwapchainImage(self: *SwapChain, loader: *const vk_loader.Loader, img: vk.Image) bool {
+        const dev = self.vk_device orelse return false;
+        const queue = self.vk_queue orelse return false;
+        const px_ptr = self.backbuffer_pixels_ptr orelse return false;
+        if (self.backbuffer_pixels_len == 0 or self.vk_cmd_pool == vk.NULL_HANDLE or self.vk_fence == vk.NULL_HANDLE) return false;
+
+        const create_buf = loader.vkCreateBuffer orelse return false;
+        const destroy_buf = loader.vkDestroyBuffer orelse return false;
+        const get_req = loader.vkGetBufferMemoryRequirements orelse return false;
+        const alloc_mem = loader.vkAllocateMemory orelse return false;
+        const free_mem = loader.vkFreeMemory orelse return false;
+        const bind_buf = loader.vkBindBufferMemory orelse return false;
+        const map_mem = loader.vkMapMemory orelse return false;
+        const unmap_mem = loader.vkUnmapMemory orelse return false;
+        const alloc_cb = loader.vkAllocateCommandBuffers orelse return false;
+        const begin_cb = loader.vkBeginCommandBuffer orelse return false;
+        const end_cb = loader.vkEndCommandBuffer orelse return false;
+        const cmd_b2i = loader.vkCmdCopyBufferToImage orelse return false;
+        const cmd_bar = loader.vkCmdPipelineBarrier2 orelse return false;
+        const q_submit = loader.vkQueueSubmit orelse return false;
+        const wait_fences = loader.vkWaitForFences orelse return false;
+
+        const fb_bytes: u64 = @as(u64, self.desc1.Width) * self.desc1.Height * 4;
+        if (fb_bytes == 0 or fb_bytes > self.backbuffer_pixels_len) return false;
+
+        var stg_buf: vk.Buffer = vk.NULL_HANDLE;
+        const bci = vk.BufferCreateInfo{ .size = fb_bytes, .usage = vk.BufferUsageFlags.TRANSFER_SRC };
+        if (create_buf(dev, &bci, null, &stg_buf) != .success) return false;
+        defer destroy_buf(dev, stg_buf, null);
+
+        var req = vk.MemoryRequirements{};
+        get_req(dev, stg_buf, &req);
+        const mt = findHostMemType(&self.vk_mem_props, req.memoryTypeBits) orelse return false;
+        var stg_mem: vk.DeviceMemory = vk.NULL_HANDLE;
+        const mai = vk.MemoryAllocateInfo{ .allocationSize = req.size, .memoryTypeIndex = mt };
+        if (alloc_mem(dev, &mai, null, &stg_mem) != .success) return false;
+        defer free_mem(dev, stg_mem, null);
+        if (bind_buf(dev, stg_buf, stg_mem, 0) != .success) return false;
+
+        var mapped: ?*anyopaque = null;
+        if (map_mem(dev, stg_mem, 0, fb_bytes, 0, &mapped) != .success or mapped == null) return false;
+        const dst_slice = @as([*]u8, @ptrCast(mapped.?))[0..@intCast(fb_bytes)];
+        const src_slice = px_ptr[0..@intCast(fb_bytes)];
+        const sc_is_rgba = (self.vk_swapchain_fmt == .r8g8b8a8_unorm or self.vk_swapchain_fmt == .r8g8b8a8_srgb);
+        if (self.backbuffer_is_rgba != sc_is_rgba) {
+            simd_pixel.swizzleBgraRgba(dst_slice, src_slice);
+        } else {
+            @memcpy(dst_slice, src_slice);
+        }
+        unmap_mem(dev, stg_mem);
+
+        const cbai = vk.CommandBufferAllocateInfo{ .commandPool = self.vk_cmd_pool, .commandBufferCount = 1 };
+        var cmd_buf: vk.CommandBuffer = null;
+        if (alloc_cb(dev, &cbai, @ptrCast(&cmd_buf)) != .success or cmd_buf == null) return false;
+        defer if (loader.vkFreeCommandBuffers) |free_cb| free_cb(dev, self.vk_cmd_pool, 1, @ptrCast(&cmd_buf));
+
+        const cbbi = vk.CommandBufferBeginInfo{};
+        if (begin_cb(cmd_buf, &cbbi) != .success) return false;
+
+        var tracker = barriers.BarrierTracker.init(std.heap.page_allocator);
+        defer tracker.deinit();
+        _ = tracker.transitionImage(img, vk.ImageAspectFlags.COLOR, .{
+            .layout = .transfer_dst_optimal,
+            .stage = vk.PipelineStageFlags2.COPY,
+            .access = vk.AccessFlags2.TRANSFER_WRITE,
+            .is_write = true,
+        }) catch return false;
+        tracker.flush(cmd_buf, cmd_bar);
+
+        const region = [_]vk.BufferImageCopy{.{
+            .imageExtent = .{ .width = self.desc1.Width, .height = self.desc1.Height, .depth = 1 },
+        }};
+        cmd_b2i(cmd_buf, stg_buf, img, .transfer_dst_optimal, 1, &region);
+
+        _ = tracker.transitionImage(img, vk.ImageAspectFlags.COLOR, .{
+            .layout = .present_src_khr,
+            .stage = vk.PipelineStageFlags2.BOTTOM_OF_PIPE,
+            .access = vk.AccessFlags2.NONE,
+            .is_write = false,
+        }) catch return false;
+        tracker.flush(cmd_buf, cmd_bar);
+        _ = end_cb(cmd_buf);
+
+        if (loader.vkResetFences) |rf| _ = rf(dev, 1, @ptrCast(&self.vk_fence));
+        const wait_stage = [_]u32{0x0000_1000}; // TRANSFER
+        const submit = [_]vk.SubmitInfo{.{
+            .waitSemaphoreCount = if (self.vk_acquire_sem != vk.NULL_HANDLE) 1 else 0,
+            .pWaitSemaphores = if (self.vk_acquire_sem != vk.NULL_HANDLE) @ptrCast(&self.vk_acquire_sem) else null,
+            .pWaitDstStageMask = if (self.vk_acquire_sem != vk.NULL_HANDLE) &wait_stage else null,
+            .commandBufferCount = 1,
+            .pCommandBuffers = @ptrCast(&cmd_buf),
+            .signalSemaphoreCount = if (self.vk_present_sem != vk.NULL_HANDLE) 1 else 0,
+            .pSignalSemaphores = if (self.vk_present_sem != vk.NULL_HANDLE) @ptrCast(&self.vk_present_sem) else null,
+        }};
+        if (q_submit(queue, 1, &submit, self.vk_fence) != .success) return false;
+        _ = wait_fences(dev, 1, @ptrCast(&self.vk_fence), vk.TRUE, std.math.maxInt(u64));
+        return true;
+    }
+
     fn present(self_raw: *anyopaque, sync_interval: u32, flags: u32) callconv(win_cc) i32 {
         const self = fromOpaque(self_raw);
         _ = flags;
@@ -353,12 +531,23 @@ pub const SwapChain = extern struct {
             if (self.vk_device != null and self.vk_queue != null and self.vk_swapchain != vk.NULL_HANDLE) {
                 var img_idx: u32 = self.current_image_index;
                 if (loader.vkAcquireNextImageKHR) |acq| {
-                    _ = acq(self.vk_device, self.vk_swapchain, std.math.maxInt(u64), vk.NULL_HANDLE, vk.NULL_HANDLE, &img_idx);
+                    const acq_res = acq(self.vk_device, self.vk_swapchain, std.math.maxInt(u64), self.vk_acquire_sem, vk.NULL_HANDLE, &img_idx);
+                    if (acq_res == .error_out_of_date_khr) {
+                        self.recreateVkSwapchain(sync_interval);
+                        self.present_count +%= 1;
+                        return HResult.S_OK;
+                    }
+                }
+                var uploaded = false;
+                if (img_idx < self.vk_images.len and self.vk_images[img_idx] != vk.NULL_HANDLE) {
+                    uploaded = self.uploadBackbufferToSwapchainImage(loader, self.vk_images[img_idx]);
                 }
                 if (loader.vkQueuePresentKHR) |qp| {
                     const scs = [_]vk.SwapchainKHR{self.vk_swapchain};
                     const idxs = [_]u32{img_idx};
                     const pi = vk.PresentInfoKHR{
+                        .waitSemaphoreCount = if (uploaded and self.vk_present_sem != vk.NULL_HANDLE) 1 else 0,
+                        .pWaitSemaphores = if (uploaded and self.vk_present_sem != vk.NULL_HANDLE) @ptrCast(&self.vk_present_sem) else null,
                         .swapchainCount = 1,
                         .pSwapchains = &scs,
                         .pImageIndices = &idxs,
@@ -376,13 +565,15 @@ pub const SwapChain = extern struct {
         return HResult.S_OK;
     }
 
-    fn getBuffer(self_raw: *anyopaque, buffer_idx: u32, _: *const abi.Guid, pp_surface: *?*anyopaque) callconv(win_cc) i32 {
+    fn getBuffer(self_raw: *anyopaque, buffer_idx: u32, riid: *const abi.Guid, pp_surface: *?*anyopaque) callconv(win_cc) i32 {
         const self = fromOpaque(self_raw);
         if (buffer_idx >= self.desc1.BufferCount) {
             pp_surface.* = null;
             return HResult.DXGI_ERROR_INVALID_CALL;
         }
-        // Phase 2 wires ID3D11Texture2D backbuffer wrapper via IID_IBittersVulkanBridge.
+        if (self.backbuffer_unk) |bb| {
+            return bb.lpVtbl.QueryInterface(bb, riid, pp_surface);
+        }
         pp_surface.* = null;
         return HResult.E_NOINTERFACE;
     }

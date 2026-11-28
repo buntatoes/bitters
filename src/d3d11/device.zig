@@ -9,8 +9,10 @@ const abi = @import("../com/abi.zig");
 const simd_hash = @import("../simd/hash.zig");
 const dxgi = @import("../dxgi/types.zig");
 const dxgi_factory = @import("../dxgi/factory.zig");
+const dxgi_swapchain = @import("../dxgi/swapchain.zig");
 const d3d = @import("types.zig");
 const res = @import("resources.zig");
+const executor = @import("executor.zig");
 
 const win_cc = abi.win_cc;
 const HResult = abi.HResult;
@@ -87,13 +89,29 @@ pub const Context = extern struct {
     topology: d3d.D3D_PRIMITIVE_TOPOLOGY = .TRIANGLELIST,
     viewport_count: u32 = 0,
     viewports: [16]d3d.D3D11_VIEWPORT = @splat(.{}),
+    scissor_count: u32 = 0,
+    scissors: [16]d3d.D3D11_RECT = @splat(.{}),
     bound_rtvs: [8]?*res.View = @splat(null),
     bound_dsv: ?*res.View = null,
     bound_vs: ?*res.Shader = null,
     bound_ps: ?*res.Shader = null,
     bound_cs: ?*res.Shader = null,
     bound_il: ?*res.StateObject = null,
+    bound_blend: ?*res.StateObject = null,
+    bound_ds: ?*res.StateObject = null,
+    bound_rs: ?*res.StateObject = null,
+    bound_vbs: [executor.MAX_BOUND_VBS]?*res.Buffer = @splat(null),
+    vb_strides: [executor.MAX_BOUND_VBS]u32 = @splat(0),
+    vb_offsets: [executor.MAX_BOUND_VBS]u32 = @splat(0),
+    bound_ib: ?*res.Buffer = null,
+    ib_format: dxgi.DXGI_FORMAT = .R16_UINT,
+    ib_offset: u32 = 0,
+    bound_vs_cbs: [executor.MAX_BOUND_CBS]?*res.Buffer = @splat(null),
+    bound_ps_cbs: [executor.MAX_BOUND_CBS]?*res.Buffer = @splat(null),
+    bound_ps_srvs: [executor.MAX_BOUND_SRVS]?*res.View = @splat(null),
+    bound_ps_samplers: [executor.MAX_BOUND_SRVS]?*res.StateObject = @splat(null),
     draw_calls: u64 = 0,
+    gpu_draws_executed: u64 = 0,
     dispatch_calls: u64 = 0,
     clear_calls: u64 = 0,
 
@@ -145,20 +163,98 @@ pub const Context = extern struct {
         return HResult.S_OK;
     }
 
-    fn vsSetConstantBuffers(_: *anyopaque, _: u32, _: u32, _: ?[*]const ?*anyopaque) callconv(win_cc) void {}
-    fn psSetShaderResources(_: *anyopaque, _: u32, _: u32, _: ?[*]const ?*anyopaque) callconv(win_cc) void {}
+    fn vsSetConstantBuffers(self_raw: *anyopaque, start_slot: u32, num_buffers: u32, buffers: ?[*]const ?*anyopaque) callconv(win_cc) void {
+        const self = fromOpaque(self_raw);
+        for (0..num_buffers) |i| {
+            const slot = start_slot + i;
+            if (slot >= executor.MAX_BOUND_CBS) break;
+            self.bound_vs_cbs[slot] = if (buffers) |arr| (if (arr[i]) |p| @ptrCast(@alignCast(p)) else null) else null;
+        }
+    }
+    fn psSetShaderResources(self_raw: *anyopaque, start_slot: u32, num_views: u32, views: ?[*]const ?*anyopaque) callconv(win_cc) void {
+        const self = fromOpaque(self_raw);
+        for (0..num_views) |i| {
+            const slot = start_slot + i;
+            if (slot >= executor.MAX_BOUND_SRVS) break;
+            self.bound_ps_srvs[slot] = if (views) |arr| (if (arr[i]) |p| @ptrCast(@alignCast(p)) else null) else null;
+        }
+    }
     fn psSetShader(self_raw: *anyopaque, ps: ?*anyopaque, _: ?*const anyopaque, _: u32) callconv(win_cc) void {
         fromOpaque(self_raw).bound_ps = if (ps) |p| @ptrCast(@alignCast(p)) else null;
     }
-    fn psSetSamplers(_: *anyopaque, _: u32, _: u32, _: ?[*]const ?*anyopaque) callconv(win_cc) void {}
+    fn psSetSamplers(self_raw: *anyopaque, start_slot: u32, num_samplers: u32, samplers: ?[*]const ?*anyopaque) callconv(win_cc) void {
+        const self = fromOpaque(self_raw);
+        for (0..num_samplers) |i| {
+            const slot = start_slot + i;
+            if (slot >= executor.MAX_BOUND_SRVS) break;
+            self.bound_ps_samplers[slot] = if (samplers) |arr| (if (arr[i]) |p| @ptrCast(@alignCast(p)) else null) else null;
+        }
+    }
     fn vsSetShader(self_raw: *anyopaque, vs: ?*anyopaque, _: ?*const anyopaque, _: u32) callconv(win_cc) void {
         fromOpaque(self_raw).bound_vs = if (vs) |p| @ptrCast(@alignCast(p)) else null;
     }
-    fn drawIndexed(self_raw: *anyopaque, _: u32, _: u32, _: i32) callconv(win_cc) void {
-        fromOpaque(self_raw).draw_calls += 1;
+
+    fn executeDrawCommon(self: *Context, indexed: bool, count: u32, start: u32, base_vertex: i32) void {
+        self.draw_calls += 1;
+        const vs = self.bound_vs orelse return;
+        const ps = self.bound_ps orelse return;
+        if (vs.spirvWords().len == 0 or ps.spirvWords().len == 0) return;
+
+        const rtv = self.bound_rtvs[0] orelse return;
+        const rtv_res = rtv.resource orelse return;
+        const Header = extern struct { lpVtbl: usize, tag: res.ResourceTag };
+        const rhdr: *const Header = @ptrCast(@alignCast(rtv_res));
+        if (rhdr.tag != .texture2d) return;
+        const rtv_tex: *res.Texture2D = @ptrCast(@alignCast(rtv_res));
+
+        var dsv_tex: ?*res.Texture2D = null;
+        if (self.bound_dsv) |dsv| {
+            if (dsv.resource) |dres| {
+                const dhdr: *const Header = @ptrCast(@alignCast(dres));
+                if (dhdr.tag == .texture2d) dsv_tex = @ptrCast(@alignCast(dres));
+            }
+        }
+
+        const dev = self.parent_device orelse return;
+        const gpu = dev.ensureGpuDevice() orelse return;
+
+        const draw_state = executor.DrawState{
+            .indexed = indexed,
+            .count = count,
+            .start = start,
+            .base_vertex = base_vertex,
+            .topology = self.topology,
+            .vs = vs,
+            .ps = ps,
+            .il = self.bound_il,
+            .vbs = self.bound_vbs,
+            .vb_strides = self.vb_strides,
+            .vb_offsets = self.vb_offsets,
+            .ib = self.bound_ib,
+            .ib_format = self.ib_format,
+            .ib_offset = self.ib_offset,
+            .vs_cbs = self.bound_vs_cbs,
+            .ps_cbs = self.bound_ps_cbs,
+            .ps_srvs = self.bound_ps_srvs,
+            .ps_samplers = self.bound_ps_samplers,
+            .rtv_tex = rtv_tex,
+            .dsv_tex = dsv_tex,
+            .rasterizer = self.bound_rs,
+            .depth_stencil = self.bound_ds,
+            .blend = self.bound_blend,
+            .viewport = if (self.viewport_count > 0) self.viewports[0] else null,
+            .scissor = if (self.scissor_count > 0) self.scissors[0] else null,
+        };
+        if (gpu.executeDraw(&draw_state)) {
+            self.gpu_draws_executed += 1;
+        } else |_| {}
     }
-    fn draw(self_raw: *anyopaque, _: u32, _: u32) callconv(win_cc) void {
-        fromOpaque(self_raw).draw_calls += 1;
+
+    fn drawIndexed(self_raw: *anyopaque, index_count: u32, start_index: u32, base_vertex: i32) callconv(win_cc) void {
+        fromOpaque(self_raw).executeDrawCommon(true, index_count, start_index, base_vertex);
+    }
+    fn draw(self_raw: *anyopaque, vertex_count: u32, start_vertex: u32) callconv(win_cc) void {
+        fromOpaque(self_raw).executeDrawCommon(false, vertex_count, start_vertex, 0);
     }
     fn map(_: *anyopaque, resource_raw: ?*anyopaque, _: u32, _: d3d.D3D11_MAP, _: u32, mapped: ?*d3d.D3D11_MAPPED_SUBRESOURCE) callconv(win_cc) i32 {
         const r = resource_raw orelse return HResult.E_INVALIDARG;
@@ -179,13 +275,42 @@ pub const Context = extern struct {
             },
         }
     }
-    fn unmap(_: *anyopaque, _: ?*anyopaque, _: u32) callconv(win_cc) void {}
-    fn psSetConstantBuffers(_: *anyopaque, _: u32, _: u32, _: ?[*]const ?*anyopaque) callconv(win_cc) void {}
+    fn unmap(_: *anyopaque, resource_raw: ?*anyopaque, _: u32) callconv(win_cc) void {
+        const r = resource_raw orelse return;
+        const Header = extern struct { lpVtbl: usize, tag: res.ResourceTag };
+        const hdr: *const Header = @ptrCast(@alignCast(r));
+        if (hdr.tag == .texture2d) {
+            const t: *res.Texture2D = @ptrCast(@alignCast(r));
+            t.has_contents = true;
+        }
+    }
+    fn psSetConstantBuffers(self_raw: *anyopaque, start_slot: u32, num_buffers: u32, buffers: ?[*]const ?*anyopaque) callconv(win_cc) void {
+        const self = fromOpaque(self_raw);
+        for (0..num_buffers) |i| {
+            const slot = start_slot + i;
+            if (slot >= executor.MAX_BOUND_CBS) break;
+            self.bound_ps_cbs[slot] = if (buffers) |arr| (if (arr[i]) |p| @ptrCast(@alignCast(p)) else null) else null;
+        }
+    }
     fn iaSetInputLayout(self_raw: *anyopaque, il: ?*anyopaque) callconv(win_cc) void {
         fromOpaque(self_raw).bound_il = if (il) |p| @ptrCast(@alignCast(p)) else null;
     }
-    fn iaSetVertexBuffers(_: *anyopaque, _: u32, _: u32, _: ?[*]const ?*anyopaque, _: ?[*]const u32, _: ?[*]const u32) callconv(win_cc) void {}
-    fn iaSetIndexBuffer(_: *anyopaque, _: ?*anyopaque, _: dxgi.DXGI_FORMAT, _: u32) callconv(win_cc) void {}
+    fn iaSetVertexBuffers(self_raw: *anyopaque, start_slot: u32, num_buffers: u32, buffers: ?[*]const ?*anyopaque, strides: ?[*]const u32, offsets: ?[*]const u32) callconv(win_cc) void {
+        const self = fromOpaque(self_raw);
+        for (0..num_buffers) |i| {
+            const slot = start_slot + i;
+            if (slot >= executor.MAX_BOUND_VBS) break;
+            self.bound_vbs[slot] = if (buffers) |arr| (if (arr[i]) |p| @ptrCast(@alignCast(p)) else null) else null;
+            self.vb_strides[slot] = if (strides) |s| s[i] else 0;
+            self.vb_offsets[slot] = if (offsets) |o| o[i] else 0;
+        }
+    }
+    fn iaSetIndexBuffer(self_raw: *anyopaque, buffer: ?*anyopaque, format: dxgi.DXGI_FORMAT, offset: u32) callconv(win_cc) void {
+        const self = fromOpaque(self_raw);
+        self.bound_ib = if (buffer) |p| @ptrCast(@alignCast(p)) else null;
+        self.ib_format = format;
+        self.ib_offset = offset;
+    }
     fn iaSetPrimitiveTopology(self_raw: *anyopaque, topo: d3d.D3D_PRIMITIVE_TOPOLOGY) callconv(win_cc) void {
         fromOpaque(self_raw).topology = topo;
     }
@@ -200,12 +325,29 @@ pub const Context = extern struct {
         }
         self.bound_dsv = if (dsv) |p| @ptrCast(@alignCast(p)) else null;
     }
+    fn omSetBlendState(self_raw: *anyopaque, state_raw: ?*anyopaque, _: ?*const [4]f32, _: u32) callconv(win_cc) void {
+        fromOpaque(self_raw).bound_blend = if (state_raw) |p| @ptrCast(@alignCast(p)) else null;
+    }
+    fn omSetDepthStencilState(self_raw: *anyopaque, state_raw: ?*anyopaque, _: u32) callconv(win_cc) void {
+        fromOpaque(self_raw).bound_ds = if (state_raw) |p| @ptrCast(@alignCast(p)) else null;
+    }
+    fn rsSetState(self_raw: *anyopaque, state_raw: ?*anyopaque) callconv(win_cc) void {
+        fromOpaque(self_raw).bound_rs = if (state_raw) |p| @ptrCast(@alignCast(p)) else null;
+    }
     fn rsSetViewports(self_raw: *anyopaque, num: u32, vps: ?[*]const d3d.D3D11_VIEWPORT) callconv(win_cc) void {
         const self = fromOpaque(self_raw);
         const count = @min(num, 16);
         self.viewport_count = count;
         if (vps) |arr| {
             for (0..count) |i| self.viewports[i] = arr[i];
+        }
+    }
+    fn rsSetScissorRects(self_raw: *anyopaque, num: u32, rects: ?[*]const d3d.D3D11_RECT) callconv(win_cc) void {
+        const self = fromOpaque(self_raw);
+        const count = @min(num, 16);
+        self.scissor_count = count;
+        if (rects) |arr| {
+            for (0..count) |i| self.scissors[i] = arr[i];
         }
     }
     fn clearRenderTargetView(self_raw: *anyopaque, rtv_raw: ?*anyopaque, color: *const [4]f32) callconv(win_cc) void {
@@ -218,6 +360,9 @@ pub const Context = extern struct {
         const hdr: *const Header = @ptrCast(@alignCast(res_unk));
         if (hdr.tag == .texture2d) {
             const tex: *res.Texture2D = @ptrCast(@alignCast(res_unk));
+            tex.pending_clear = true;
+            tex.clear_color = color.*;
+            tex.has_contents = true;
             if (tex.desc.Format == .R8G8B8A8_UNORM or tex.desc.Format == .B8G8R8A8_UNORM) {
                 const r: u8 = @intFromFloat(std.math.clamp(color[0], 0.0, 1.0) * 255.0);
                 const g: u8 = @intFromFloat(std.math.clamp(color[1], 0.0, 1.0) * 255.0);
@@ -232,13 +377,24 @@ pub const Context = extern struct {
             }
         }
     }
-    fn clearDepthStencilView(self_raw: *anyopaque, _: ?*anyopaque, _: u32, _: f32, _: u8) callconv(win_cc) void {
+    fn clearDepthStencilView(self_raw: *anyopaque, dsv_raw: ?*anyopaque, _: u32, depth: f32, _: u8) callconv(win_cc) void {
         fromOpaque(self_raw).clear_calls += 1;
+        const dsv_p = dsv_raw orelse return;
+        const view: *res.View = @ptrCast(@alignCast(dsv_p));
+        const res_unk = view.resource orelse return;
+        const Header = extern struct { lpVtbl: usize, tag: res.ResourceTag };
+        const hdr: *const Header = @ptrCast(@alignCast(res_unk));
+        if (hdr.tag == .texture2d) {
+            const tex: *res.Texture2D = @ptrCast(@alignCast(res_unk));
+            tex.pending_clear = true;
+            tex.clear_depth = depth;
+            tex.has_contents = true;
+        }
     }
     fn dispatch(self_raw: *anyopaque, _: u32, _: u32, _: u32) callconv(win_cc) void {
         fromOpaque(self_raw).dispatch_calls += 1;
     }
-    fn updateSubresource(_: *anyopaque, dst_raw: ?*anyopaque, _: u32, _: ?*const d3d.D3D11_BOX, src_data: ?*const anyopaque, _: u32, _: u32) callconv(win_cc) void {
+    fn updateSubresource(_: *anyopaque, dst_raw: ?*anyopaque, _: u32, _: ?*const d3d.D3D11_BOX, src_data: ?*const anyopaque, src_row_pitch: u32, _: u32) callconv(win_cc) void {
         const d = dst_raw orelse return;
         const s = src_data orelse return;
         const Header = extern struct { lpVtbl: usize, tag: res.ResourceTag };
@@ -247,6 +403,17 @@ pub const Context = extern struct {
             const b: *res.Buffer = @ptrCast(@alignCast(d));
             const src: [*]const u8 = @ptrCast(s);
             @memcpy(b.slice()[0..b.desc.ByteWidth], src[0..b.desc.ByteWidth]);
+        } else if (hdr.tag == .texture2d) {
+            const t: *res.Texture2D = @ptrCast(@alignCast(d));
+            const src: [*]const u8 = @ptrCast(s);
+            const dst = t.slice();
+            const pitch: usize = t.row_pitch;
+            const sp: usize = if (src_row_pitch > 0) src_row_pitch else pitch;
+            const copy_w = @min(pitch, sp);
+            for (0..t.desc.Height) |y| {
+                @memcpy(dst[y * pitch ..][0..copy_w], src[y * sp ..][0..copy_w]);
+            }
+            t.has_contents = true;
         }
     }
     fn copyResource(_: *anyopaque, dst_raw: ?*anyopaque, src_raw: ?*anyopaque) callconv(win_cc) void {
@@ -334,8 +501,8 @@ pub const ContextVtbl = extern struct {
     GSSetSamplers: *const fn (*anyopaque, usize, usize, usize) callconv(win_cc) void,
     OMSetRenderTargets: *const fn (*anyopaque, u32, ?[*]const ?*anyopaque, ?*anyopaque) callconv(win_cc) void,
     OMSetRenderTargetsAndUnorderedAccessViews: *const fn (*anyopaque, usize, usize, usize, usize, usize, usize, usize, usize) callconv(win_cc) void,
-    OMSetBlendState: *const fn (*anyopaque, usize, usize, usize) callconv(win_cc) void,
-    OMSetDepthStencilState: *const fn (*anyopaque, usize, usize) callconv(win_cc) void,
+    OMSetBlendState: *const fn (*anyopaque, ?*anyopaque, ?*const [4]f32, u32) callconv(win_cc) void,
+    OMSetDepthStencilState: *const fn (*anyopaque, ?*anyopaque, u32) callconv(win_cc) void,
     SOSetTargets: *const fn (*anyopaque, usize, usize, usize) callconv(win_cc) void,
     DrawAuto: *const fn (*anyopaque) callconv(win_cc) void,
     DrawIndexedInstancedIndirect: *const fn (*anyopaque, usize, usize) callconv(win_cc) void,
@@ -343,9 +510,9 @@ pub const ContextVtbl = extern struct {
     // 41..55
     Dispatch: *const fn (*anyopaque, u32, u32, u32) callconv(win_cc) void,
     DispatchIndirect: *const fn (*anyopaque, usize, usize) callconv(win_cc) void,
-    RSSetState: *const fn (*anyopaque, usize) callconv(win_cc) void,
+    RSSetState: *const fn (*anyopaque, ?*anyopaque) callconv(win_cc) void,
     RSSetViewports: *const fn (*anyopaque, u32, ?[*]const d3d.D3D11_VIEWPORT) callconv(win_cc) void,
-    RSSetScissorRects: *const fn (*anyopaque, usize, usize) callconv(win_cc) void,
+    RSSetScissorRects: *const fn (*anyopaque, u32, ?[*]const d3d.D3D11_RECT) callconv(win_cc) void,
     CopySubresourceRegion: *const fn (*anyopaque, usize, usize, usize, usize, usize, usize, usize, usize) callconv(win_cc) void,
     CopyResource: *const fn (*anyopaque, ?*anyopaque, ?*anyopaque) callconv(win_cc) void,
     UpdateSubresource: *const fn (*anyopaque, ?*anyopaque, u32, ?*const d3d.D3D11_BOX, ?*const anyopaque, u32, u32) callconv(win_cc) void,
@@ -473,17 +640,17 @@ const context_vtbl = ContextVtbl{
     .GSSetSamplers = Context.noopArgs3,
     .OMSetRenderTargets = Context.omSetRenderTargets,
     .OMSetRenderTargetsAndUnorderedAccessViews = Context.noopArgs8,
-    .OMSetBlendState = Context.noopArgs3,
-    .OMSetDepthStencilState = Context.noopArgs2,
+    .OMSetBlendState = Context.omSetBlendState,
+    .OMSetDepthStencilState = Context.omSetDepthStencilState,
     .SOSetTargets = Context.noopArgs3,
     .DrawAuto = Context.noopVoid,
     .DrawIndexedInstancedIndirect = Context.noopArgs2,
     .DrawInstancedIndirect = Context.noopArgs2,
     .Dispatch = Context.dispatch,
     .DispatchIndirect = Context.noopArgs2,
-    .RSSetState = Context.noopArgs1,
+    .RSSetState = Context.rsSetState,
     .RSSetViewports = Context.rsSetViewports,
-    .RSSetScissorRects = Context.noopArgs2,
+    .RSSetScissorRects = Context.rsSetScissorRects,
     .CopySubresourceRegion = Context.noopArgs8,
     .CopyResource = Context.copyResource,
     .UpdateSubresource = Context.updateSubresource,
@@ -562,6 +729,19 @@ pub const Device = extern struct {
     creation_flags: u32 = 0,
     exception_mode: u32 = 0,
     immediate_ctx: ?*Context = null,
+    gpu_dev: ?*anyopaque = null,
+    gpu_init_attempted: bool = false,
+
+    pub fn ensureGpuDevice(self: *Device) ?*executor.GpuDevice {
+        if (self.gpu_dev) |p| return @ptrCast(@alignCast(p));
+        if (self.gpu_init_attempted) return null;
+        self.gpu_init_attempted = true;
+        if (executor.GpuDevice.create()) |gpu| {
+            self.gpu_dev = gpu;
+            return gpu;
+        }
+        return null;
+    }
 
     pub fn create(feature_level: u32, creation_flags: u32) ?*Device {
         const self = std.heap.page_allocator.create(Device) catch return null;
@@ -597,6 +777,10 @@ pub const Device = extern struct {
         const self = fromOpaque(self_raw);
         const rem = self.refs.release();
         if (rem == 0) {
+            if (self.gpu_dev) |gp| {
+                const gpu: *executor.GpuDevice = @ptrCast(@alignCast(gp));
+                gpu.destroy();
+            }
             if (self.immediate_ctx) |c| _ = Context.release(c);
             std.heap.page_allocator.destroy(self);
         }
@@ -655,7 +839,7 @@ pub const Device = extern struct {
                 h ^= simd_hash.hashStateStruct(d3d.D3D11_INPUT_ELEMENT_DESC, &arr[i]);
             }
         }
-        const il = res.StateObject.create(.input_layout, h, count) orelse return HResult.E_OUTOFMEMORY;
+        const il = res.StateObject.createInputLayout(h, elems, count) orelse return HResult.E_OUTOFMEMORY;
         out.?.* = il;
         return HResult.S_OK;
     }
@@ -692,24 +876,28 @@ pub const Device = extern struct {
     fn createBlendState(_: *anyopaque, desc: *const d3d.D3D11_BLEND_DESC, out: ?*?*anyopaque) callconv(win_cc) i32 {
         if (out == null) return HResult.S_FALSE;
         const s = res.StateObject.create(.blend, simd_hash.hashStateStruct(d3d.D3D11_BLEND_DESC, desc), 0) orelse return HResult.E_OUTOFMEMORY;
+        s.blend_desc = desc.*;
         out.?.* = s;
         return HResult.S_OK;
     }
     fn createDepthStencilState(_: *anyopaque, desc: *const d3d.D3D11_DEPTH_STENCIL_DESC, out: ?*?*anyopaque) callconv(win_cc) i32 {
         if (out == null) return HResult.S_FALSE;
         const s = res.StateObject.create(.depth_stencil, simd_hash.hashStateStruct(d3d.D3D11_DEPTH_STENCIL_DESC, desc), 0) orelse return HResult.E_OUTOFMEMORY;
+        s.depth_stencil_desc = desc.*;
         out.?.* = s;
         return HResult.S_OK;
     }
     fn createRasterizerState(_: *anyopaque, desc: *const d3d.D3D11_RASTERIZER_DESC, out: ?*?*anyopaque) callconv(win_cc) i32 {
         if (out == null) return HResult.S_FALSE;
         const s = res.StateObject.create(.rasterizer, simd_hash.hashStateStruct(d3d.D3D11_RASTERIZER_DESC, desc), 0) orelse return HResult.E_OUTOFMEMORY;
+        s.rasterizer_desc = desc.*;
         out.?.* = s;
         return HResult.S_OK;
     }
     fn createSamplerState(_: *anyopaque, desc: *const d3d.D3D11_SAMPLER_DESC, out: ?*?*anyopaque) callconv(win_cc) i32 {
         if (out == null) return HResult.S_FALSE;
         const s = res.StateObject.create(.sampler, simd_hash.hashStateStruct(d3d.D3D11_SAMPLER_DESC, desc), 0) orelse return HResult.E_OUTOFMEMORY;
+        s.sampler_desc = desc.*;
         out.?.* = s;
         return HResult.S_OK;
     }
@@ -868,7 +1056,34 @@ pub fn createDeviceAndSwapChainCommon(
             if (HResult.succeeded(fhr) and fac_raw != null) {
                 const fac: *dxgi_factory.Factory = @ptrCast(@alignCast(fac_raw.?));
                 var desc_copy = scd.*;
-                _ = fac.lpVtbl.CreateSwapChain(fac, dev_raw, &desc_copy, sc_out);
+                var sc_raw: ?*anyopaque = null;
+                const schr = fac.lpVtbl.CreateSwapChain(fac, dev_raw, &desc_copy, &sc_raw);
+                if (HResult.succeeded(schr) and sc_raw != null) {
+                    const sc: *dxgi_swapchain.SwapChain = @ptrCast(@alignCast(sc_raw.?));
+                    const bb_desc = d3d.D3D11_TEXTURE2D_DESC{
+                        .Width = sc.desc1.Width,
+                        .Height = sc.desc1.Height,
+                        .MipLevels = 1,
+                        .ArraySize = 1,
+                        .Format = sc.desc1.Format,
+                        .SampleDesc = sc.desc1.SampleDesc,
+                        .Usage = .DEFAULT,
+                        .BindFlags = d3d.D3D11_BIND_FLAG.RENDER_TARGET,
+                    };
+                    if (res.Texture2D.create(bb_desc, null)) |bb| {
+                        sc.attachBackbuffer(
+                            @ptrCast(bb),
+                            bb.slice().ptr,
+                            bb.slice().len,
+                            bb.row_pitch,
+                            bb.desc.Format == .R8G8B8A8_UNORM or bb.desc.Format == .R8G8B8A8_UNORM_SRGB,
+                        );
+                        _ = res.Texture2D.release(bb);
+                    }
+                    sc_out.* = sc_raw;
+                } else {
+                    sc_out.* = null;
+                }
                 _ = fac.lpVtbl.Release(fac);
             } else {
                 sc_out.* = null;

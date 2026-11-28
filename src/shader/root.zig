@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (c) 2026 buntatoes
 //
-// Bitters Layer 3 Shader Compiler (DXBC -> Typed SSA/CFG IR -> SPIR-V 1.6)
+// Bitters Shader Compiler (DXBC -> Typed SSA/CFG IR -> SPIR-V 1.6)
 // built from scratch in Zig.
 
 const std = @import("std");

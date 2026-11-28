@@ -109,6 +109,7 @@ pub const StructureType = enum(u32) {
     pipeline_dynamic_state_create_info = 27,
     graphics_pipeline_create_info = 28,
     pipeline_layout_create_info = 30,
+    sampler_create_info = 31,
     descriptor_set_layout_create_info = 32,
     descriptor_pool_create_info = 33,
     descriptor_set_allocate_info = 34,
@@ -874,10 +875,43 @@ pub const DescriptorSetAllocateInfo = extern struct {
     pSetLayouts: [*]const DescriptorSetLayout,
 };
 
+pub const DescriptorImageInfo = extern struct {
+    sampler: Sampler = NULL_HANDLE,
+    imageView: ImageView = NULL_HANDLE,
+    imageLayout: ImageLayout = .shader_read_only_optimal,
+};
+
 pub const DescriptorBufferInfo = extern struct {
     buffer: Buffer = NULL_HANDLE,
     offset: u64 = 0,
     range: u64 = WHOLE_SIZE,
+};
+
+pub const SamplerCreateInfo = extern struct {
+    sType: StructureType = .sampler_create_info,
+    pNext: ?*const anyopaque = null,
+    flags: u32 = 0,
+    magFilter: u32 = 1, // LINEAR
+    minFilter: u32 = 1, // LINEAR
+    mipmapMode: u32 = 1, // LINEAR
+    addressModeU: u32 = 0, // REPEAT
+    addressModeV: u32 = 0, // REPEAT
+    addressModeW: u32 = 0, // REPEAT
+    mipLodBias: f32 = 0.0,
+    anisotropyEnable: u32 = FALSE,
+    maxAnisotropy: f32 = 1.0,
+    compareEnable: u32 = FALSE,
+    compareOp: u32 = 0,
+    minLod: f32 = 0.0,
+    maxLod: f32 = 1000.0,
+    borderColor: u32 = 0,
+    unnormalizedCoordinates: u32 = FALSE,
+};
+
+pub const SemaphoreCreateInfo = extern struct {
+    sType: StructureType = .semaphore_create_info,
+    pNext: ?*const anyopaque = null,
+    flags: u32 = 0,
 };
 
 pub const WriteDescriptorSet = extern struct {
@@ -888,7 +922,7 @@ pub const WriteDescriptorSet = extern struct {
     dstArrayElement: u32 = 0,
     descriptorCount: u32 = 1,
     descriptorType: DescriptorType = .uniform_buffer,
-    pImageInfo: ?*const anyopaque = null,
+    pImageInfo: ?[*]const DescriptorImageInfo = null,
     pBufferInfo: ?[*]const DescriptorBufferInfo = null,
     pTexelBufferView: ?*const anyopaque = null,
 };

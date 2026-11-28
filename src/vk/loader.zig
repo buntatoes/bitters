@@ -81,10 +81,17 @@ pub const PfnCmdBindIndexBuffer = *const fn (vk.CommandBuffer, vk.Buffer, u64, v
 pub const PfnCmdDraw = *const fn (vk.CommandBuffer, u32, u32, u32, u32) callconv(vk_cc) void;
 pub const PfnCmdDrawIndexed = *const fn (vk.CommandBuffer, u32, u32, u32, i32, u32) callconv(vk_cc) void;
 pub const PfnCmdCopyImageToBuffer = *const fn (vk.CommandBuffer, vk.Image, vk.ImageLayout, vk.Buffer, u32, [*]const vk.BufferImageCopy) callconv(vk_cc) void;
+pub const PfnCmdCopyBufferToImage = *const fn (vk.CommandBuffer, vk.Buffer, vk.Image, vk.ImageLayout, u32, [*]const vk.BufferImageCopy) callconv(vk_cc) void;
+pub const PfnFreeCommandBuffers = *const fn (vk.Device, vk.CommandPool, u32, [*]const vk.CommandBuffer) callconv(vk_cc) void;
+pub const PfnCreateSampler = *const fn (vk.Device, *const vk.SamplerCreateInfo, ?*const anyopaque, *vk.Sampler) callconv(vk_cc) vk.Result;
+pub const PfnDestroySampler = *const fn (vk.Device, vk.Sampler, ?*const anyopaque) callconv(vk_cc) void;
+pub const PfnCreateSemaphore = *const fn (vk.Device, *const vk.SemaphoreCreateInfo, ?*const anyopaque, *vk.Semaphore) callconv(vk_cc) vk.Result;
+pub const PfnDestroySemaphore = *const fn (vk.Device, vk.Semaphore, ?*const anyopaque) callconv(vk_cc) void;
 pub const PfnQueueSubmit = *const fn (vk.Queue, u32, [*]const vk.SubmitInfo, vk.Fence) callconv(vk_cc) vk.Result;
 pub const PfnCreateFence = *const fn (vk.Device, *const vk.FenceCreateInfo, ?*const anyopaque, *vk.Fence) callconv(vk_cc) vk.Result;
 pub const PfnDestroyFence = *const fn (vk.Device, vk.Fence, ?*const anyopaque) callconv(vk_cc) void;
 pub const PfnWaitForFences = *const fn (vk.Device, u32, [*]const vk.Fence, u32, u64) callconv(vk_cc) vk.Result;
+pub const PfnResetFences = *const fn (vk.Device, u32, [*]const vk.Fence) callconv(vk_cc) vk.Result;
 
 /// Negotiated Vulkan 1.3 baseline + Vulkan 1.4 opportunistic capability summary.
 pub const FeatureProfile = struct {
@@ -186,10 +193,17 @@ pub const Loader = struct {
     vkCmdDraw: ?PfnCmdDraw = null,
     vkCmdDrawIndexed: ?PfnCmdDrawIndexed = null,
     vkCmdCopyImageToBuffer: ?PfnCmdCopyImageToBuffer = null,
+    vkCmdCopyBufferToImage: ?PfnCmdCopyBufferToImage = null,
+    vkFreeCommandBuffers: ?PfnFreeCommandBuffers = null,
+    vkCreateSampler: ?PfnCreateSampler = null,
+    vkDestroySampler: ?PfnDestroySampler = null,
+    vkCreateSemaphore: ?PfnCreateSemaphore = null,
+    vkDestroySemaphore: ?PfnDestroySemaphore = null,
     vkQueueSubmit: ?PfnQueueSubmit = null,
     vkCreateFence: ?PfnCreateFence = null,
     vkDestroyFence: ?PfnDestroyFence = null,
     vkWaitForFences: ?PfnWaitForFences = null,
+    vkResetFences: ?PfnResetFences = null,
 
     pub fn loadSystem() ?Loader {
         if (builtin.os.tag == .windows) {
@@ -275,10 +289,17 @@ pub const Loader = struct {
         self.vkCmdDraw = resolveMod(PfnCmdDraw, k32.GetProcAddress, mod, "vkCmdDraw");
         self.vkCmdDrawIndexed = resolveMod(PfnCmdDrawIndexed, k32.GetProcAddress, mod, "vkCmdDrawIndexed");
         self.vkCmdCopyImageToBuffer = resolveMod(PfnCmdCopyImageToBuffer, k32.GetProcAddress, mod, "vkCmdCopyImageToBuffer");
+        self.vkCmdCopyBufferToImage = resolveMod(PfnCmdCopyBufferToImage, k32.GetProcAddress, mod, "vkCmdCopyBufferToImage");
+        self.vkFreeCommandBuffers = resolveMod(PfnFreeCommandBuffers, k32.GetProcAddress, mod, "vkFreeCommandBuffers");
+        self.vkCreateSampler = resolveMod(PfnCreateSampler, k32.GetProcAddress, mod, "vkCreateSampler");
+        self.vkDestroySampler = resolveMod(PfnDestroySampler, k32.GetProcAddress, mod, "vkDestroySampler");
+        self.vkCreateSemaphore = resolveMod(PfnCreateSemaphore, k32.GetProcAddress, mod, "vkCreateSemaphore");
+        self.vkDestroySemaphore = resolveMod(PfnDestroySemaphore, k32.GetProcAddress, mod, "vkDestroySemaphore");
         self.vkQueueSubmit = resolveMod(PfnQueueSubmit, k32.GetProcAddress, mod, "vkQueueSubmit");
         self.vkCreateFence = resolveMod(PfnCreateFence, k32.GetProcAddress, mod, "vkCreateFence");
         self.vkDestroyFence = resolveMod(PfnDestroyFence, k32.GetProcAddress, mod, "vkDestroyFence");
         self.vkWaitForFences = resolveMod(PfnWaitForFences, k32.GetProcAddress, mod, "vkWaitForFences");
+        self.vkResetFences = resolveMod(PfnResetFences, k32.GetProcAddress, mod, "vkResetFences");
 
         return self;
     }

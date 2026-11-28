@@ -68,7 +68,7 @@ zig build test
 
 - [Architecture Overview](docs/ARCHITECTURE.md) — Layer stack, COM ABI layout, Vulkan 1.4 backend, memory allocator, and Vodka WSI integration.
 - [Shader Compiler Design](docs/SHADERS.md) — From-scratch DXBC (SM4/5) and DXSO (SM1–3) to SPIR-V 1.6 compiler pipeline.
-- [Engineering Roadmap](docs/ROADMAP.md) — Phased delivery milestones from DXGI swapchains to full D3D11/D3D9 game rendering.
+- [Engineering Roadmap](docs/ROADMAP.md) — Development milestones from DXGI swapchains to full D3D11/D3D9 game rendering.
 - [Contributing Guidelines](CONTRIBUTING.md) — Engineering guidelines, coding conventions, and PR process.
 - [Security Policy](SECURITY.md) — Responsible vulnerability reporting.
 

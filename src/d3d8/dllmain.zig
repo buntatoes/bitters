@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (c) 2026 buntatoes
 //
-// Windows PE d3d8.dll entry points (Phase 1 PE export scaffold -> Phase 3 D3D8 frontend).
+// Windows PE d3d8.dll entry points (PE export scaffold; D3D8 frontend pending).
 
 const std = @import("std");
 const builtin = @import("builtin");
