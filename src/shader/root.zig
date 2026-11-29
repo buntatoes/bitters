@@ -397,3 +397,57 @@ test "End-to-end compileDxbcToSpirv preserves SPIR-V RPO dominance for nested lo
     defer allocator.free(spv);
     try spirv.validateWithSpirvVal(allocator, spv, "e2e_rpo_loop_breakc_if_discard");
 }
+
+test "End-to-end compileDxbcToSpirv bitcasts integer vertex shader outputs cleanly" {
+    const allocator = std.testing.allocator;
+    var words: std.ArrayList(u32) = .empty;
+    defer words.deinit(allocator);
+
+    // mov o0, v0
+    {
+        const s = words.items.len;
+        try words.append(allocator, 0);
+        try dxbc.appendDstReg(&words, allocator, .output, 0, 0xF);
+        try dxbc.appendSrcReg(&words, allocator, .input, 0, dxbc.SWIZZLE_XYZW, false, false);
+        words.items[s] = dxbc.encodeOpcodeToken(.mov, @intCast(words.items.len - s), 0);
+    }
+    // mov o1.x, v1.x (uint output from SV_InstanceID)
+    {
+        const s = words.items.len;
+        try words.append(allocator, 0);
+        try dxbc.appendDstReg(&words, allocator, .output, 1, 0x1);
+        try dxbc.appendSrcReg(&words, allocator, .input, 1, dxbc.packSwizzle(0, 0, 0, 0), false, false);
+        words.items[s] = dxbc.encodeOpcodeToken(.mov, @intCast(words.items.len - s), 0);
+    }
+    // mov o2, l(1, 2, 3, 4) (sint output)
+    {
+        const s = words.items.len;
+        try words.append(allocator, 0);
+        try dxbc.appendDstReg(&words, allocator, .output, 2, 0xF);
+        try dxbc.appendImm4f(&words, allocator, .{ 1.0, 2.0, 3.0, 4.0 });
+        words.items[s] = dxbc.encodeOpcodeToken(.mov, @intCast(words.items.len - s), 0);
+    }
+    try words.append(allocator, dxbc.encodeOpcodeToken(.ret, 1, 0));
+
+    const bin = try dxbc.buildTestDxbc(
+        allocator,
+        .vertex,
+        5,
+        0,
+        &.{
+            .{ .semantic_name = "POSITION", .register = 0 },
+            .{ .semantic_name = "SV_InstanceID", .system_value_type = .instance_id, .component_type = .uint32, .register = 1 },
+        },
+        &.{
+            .{ .semantic_name = "SV_Position", .system_value_type = .position, .register = 0 },
+            .{ .semantic_name = "TEXCOORD", .semantic_index = 6, .component_type = .uint32, .register = 1 },
+            .{ .semantic_name = "TEXCOORD", .semantic_index = 7, .component_type = .sint32, .register = 2 },
+        },
+        words.items,
+    );
+    defer allocator.free(bin);
+
+    const spv = try compileDxbcToSpirv(allocator, bin);
+    defer allocator.free(spv);
+    try spirv.validateWithSpirvVal(allocator, spv, "e2e_vs_int_outputs");
+}

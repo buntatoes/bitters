@@ -946,7 +946,16 @@ pub fn emitSpirv(allocator: std.mem.Allocator, ir_mod: *const ir.IrModule) ![]u3
                     val_ids[vid] = res;
                 },
                 .store_output => |so| {
-                    try em.emitInst(&em.sec_func, .store, &.{ io_var_ids[so.io_index], val_ids[so.value] });
+                    const io_ty = ir_mod.io_vars.items[so.io_index].ty;
+                    const val_ty = ir_mod.values.items[so.value].ty;
+                    var store_id = val_ids[so.value];
+                    if (!io_ty.eql(val_ty)) {
+                        const target_spv_ty = em.mapIrType(io_ty);
+                        const cast_id = em.allocId();
+                        try em.emitInst(&em.sec_func, .bitcast, &.{ target_spv_ty, cast_id, store_id });
+                        store_id = cast_id;
+                    }
+                    try em.emitInst(&em.sec_func, .store, &.{ io_var_ids[so.io_index], store_id });
                 },
                 .load_temp => |lt| {
                     const res = em.allocId();

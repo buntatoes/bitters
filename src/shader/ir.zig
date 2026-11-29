@@ -868,8 +868,39 @@ const LowerCtx = struct {
                     });
                 }
                 self.out_regs.items[io_idx] = val;
+                const io_ty = self.ir.io_vars.items[io_idx].ty;
+                const store_val: ValueId = if (io_ty.eql(Type.vec4u))
+                    try self.ir.emit(self.allocator, self.cur_block, Type.vec4u, .{
+                        .bitcast_vec4f_to_vec4u = val,
+                    })
+                else if (io_ty.eql(Type.vec4i))
+                    try self.ir.emit(self.allocator, self.cur_block, Type.vec4i, .{
+                        .bitcast_vec4f_to_vec4i = val,
+                    })
+                else if (io_ty.eql(Type.f32_ty))
+                    try self.ir.emit(self.allocator, self.cur_block, Type.f32_ty, .{
+                        .extract = .{ .src = val, .index = 0 },
+                    })
+                else if (io_ty.eql(Type.u32_ty)) blk_u: {
+                    const lane0 = try self.ir.emit(self.allocator, self.cur_block, Type.f32_ty, .{
+                        .extract = .{ .src = val, .index = 0 },
+                    });
+                    break :blk_u try self.ir.emit(self.allocator, self.cur_block, Type.u32_ty, .{
+                        .bitcast_f32_to_u32 = lane0,
+                    });
+                } else if (io_ty.eql(Type.i32_ty)) blk_i: {
+                    const lane0 = try self.ir.emit(self.allocator, self.cur_block, Type.f32_ty, .{
+                        .extract = .{ .src = val, .index = 0 },
+                    });
+                    const as_u = try self.ir.emit(self.allocator, self.cur_block, Type.u32_ty, .{
+                        .bitcast_f32_to_u32 = lane0,
+                    });
+                    break :blk_i try self.ir.emit(self.allocator, self.cur_block, Type.i32_ty, .{
+                        .bitcast_u32_to_i32 = as_u,
+                    });
+                } else val;
                 _ = try self.ir.emit(self.allocator, self.cur_block, Type.void_ty, .{
-                    .store_output = .{ .io_index = io_idx, .value = val },
+                    .store_output = .{ .io_index = io_idx, .value = store_val },
                 });
             },
             .indexable_temp => {
