@@ -11,6 +11,10 @@ pub const vk = @import("vk/root.zig");
 pub const shader = @import("shader/root.zig");
 pub const dxgi = @import("dxgi/root.zig");
 pub const d3d11 = @import("d3d11/root.zig");
+pub const d3d10 = @import("d3d10/root.zig");
+pub const d3d9 = @import("d3d9/root.zig");
+pub const d3d8 = @import("d3d8/root.zig");
+pub const game_fixes = @import("game_fixes.zig");
 
 pub const VERSION = "0.1.0-dev";
 
@@ -41,12 +45,12 @@ pub fn isValidDxbcPrefix(bytes: []const u8) bool {
 }
 
 test "Bitters core ABI constants, GUID equality, and DXBC header check" {
-    _ = com;
-    _ = simd;
-    _ = vk;
-    _ = shader;
-    _ = dxgi;
-    _ = d3d11;
+    std.testing.refAllDecls(@This());
+    std.testing.refAllDecls(shader);
+    std.testing.refAllDecls(d3d10);
+    std.testing.refAllDecls(d3d9);
+    std.testing.refAllDecls(d3d8);
+    std.testing.refAllDecls(game_fixes);
 
     try std.testing.expectEqual(@as(usize, 16), @sizeOf(Guid));
     try std.testing.expectEqual(@as(u32, 0x0723_0203), SPIRV_MAGIC);

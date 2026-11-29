@@ -366,6 +366,11 @@ pub const Context = extern struct {
                 out.* = .{ .pData = t.data_ptr, .RowPitch = t.row_pitch, .DepthPitch = @intCast(t.data_len) };
                 return HResult.S_OK;
             },
+            .texture3d => {
+                const t3: *res.Texture3D = @ptrCast(@alignCast(r));
+                out.* = .{ .pData = t3.data_ptr, .RowPitch = t3.row_pitch, .DepthPitch = t3.depth_pitch };
+                return HResult.S_OK;
+            },
         }
     }
     fn unmap(_: *anyopaque, resource_raw: ?*anyopaque, _: u32) callconv(win_cc) void {
@@ -383,6 +388,7 @@ pub const Context = extern struct {
                 t.gpu_dirty = true;
                 t.cpu_stale = false;
             },
+            .texture3d => {},
         }
     }
     fn psSetConstantBuffers(self_raw: *anyopaque, start_slot: u32, num_buffers: u32, buffers: ?[*]const ?*anyopaque) callconv(win_cc) void {
@@ -495,7 +501,7 @@ pub const Context = extern struct {
     fn dispatch(self_raw: *anyopaque, _: u32, _: u32, _: u32) callconv(win_cc) void {
         fromOpaque(self_raw).dispatch_calls += 1;
     }
-    fn updateSubresource(self_raw: *anyopaque, dst_raw: ?*anyopaque, _: u32, _: ?*const d3d.D3D11_BOX, src_data: ?*const anyopaque, src_row_pitch: u32, _: u32) callconv(win_cc) void {
+    fn updateSubresource(self_raw: *anyopaque, dst_raw: ?*anyopaque, dst_sub: u32, dst_box: ?*const d3d.D3D11_BOX, src_data: ?*const anyopaque, src_row_pitch: u32, src_depth_pitch: u32) callconv(win_cc) void {
         const self = fromOpaque(self_raw);
         const d = dst_raw orelse return;
         const s = src_data orelse return;
@@ -510,21 +516,81 @@ pub const Context = extern struct {
         if (hdr.tag == .buffer) {
             const b: *res.Buffer = @ptrCast(@alignCast(d));
             const src: [*]const u8 = @ptrCast(s);
-            @memcpy(b.slice()[0..b.desc.ByteWidth], src[0..b.desc.ByteWidth]);
+            const dst = b.slice();
+            if (dst_box) |box| {
+                if (box.right > box.left and box.left < dst.len) {
+                    const dst_off: usize = box.left;
+                    const len: usize = @min(@as(usize, box.right - box.left), dst.len - dst_off);
+                    @memcpy(dst[dst_off .. dst_off + len], src[0..len]);
+                }
+            } else {
+                const len = @min(dst.len, b.desc.ByteWidth);
+                @memcpy(dst[0..len], src[0..len]);
+            }
             b.gpu_dirty = true;
         } else if (hdr.tag == .texture2d) {
             const t: *res.Texture2D = @ptrCast(@alignCast(d));
+            // Only mip level 0 / array slice 0 is stored in CPU backing buffer; skip higher mips safely.
+            if (dst_sub != 0) return;
             const src: [*]const u8 = @ptrCast(s);
             const dst = t.slice();
+            const full_layout = d3d.formatRowPitchAndRows(t.desc.Format, t.desc.Width, t.desc.Height);
             const pitch: usize = t.row_pitch;
-            const sp: usize = if (src_row_pitch > 0) src_row_pitch else pitch;
-            const copy_w = @min(pitch, sp);
-            for (0..t.desc.Height) |y| {
-                @memcpy(dst[y * pitch ..][0..copy_w], src[y * sp ..][0..copy_w]);
+            if (pitch == 0 or dst.len == 0) return;
+            const bdim: u32 = full_layout.block_dim;
+            const x0: u32 = if (dst_box) |box| @min(box.left, t.desc.Width) else 0;
+            const y0: u32 = if (dst_box) |box| @min(box.top, t.desc.Height) else 0;
+            const x1: u32 = if (dst_box) |box| @min(box.right, t.desc.Width) else t.desc.Width;
+            const y1: u32 = if (dst_box) |box| @min(box.bottom, t.desc.Height) else t.desc.Height;
+            if (x1 <= x0 or y1 <= y0) return;
+            const box_layout = d3d.formatRowPitchAndRows(t.desc.Format, x1 - x0, y1 - y0);
+            const x_off_bytes: usize = if (bdim > 1)
+                (@as(usize, x0 / bdim)) * d3d.formatBlockBytes(t.desc.Format)
+            else
+                @as(usize, x0) * d3d.formatBytesPerPixel(t.desc.Format);
+            const y_off_rows: usize = y0 / bdim;
+            const sp: usize = if (src_row_pitch > 0) src_row_pitch else box_layout.row_pitch;
+            if (x_off_bytes >= pitch) return;
+            const copy_w = @min(@min(box_layout.row_pitch, sp), pitch - x_off_bytes);
+            const max_rows = @min(box_layout.row_count, full_layout.row_count -| y_off_rows);
+            for (0..max_rows) |y| {
+                const dst_off = (y_off_rows + y) * pitch + x_off_bytes;
+                if (dst_off + copy_w <= dst.len) {
+                    @memcpy(dst[dst_off .. dst_off + copy_w], src[y * sp ..][0..copy_w]);
+                }
             }
             t.has_contents = true;
             t.gpu_dirty = true;
             t.cpu_stale = false;
+        } else if (hdr.tag == .texture3d) {
+            if (dst_sub != 0) return;
+            const t3: *res.Texture3D = @ptrCast(@alignCast(d));
+            const src: [*]const u8 = @ptrCast(s);
+            const dst = t3.slice();
+            const full_layout = d3d.formatRowPitchAndRows(t3.desc.Format, t3.desc.Width, t3.desc.Height);
+            const pitch: usize = t3.row_pitch;
+            const slice_bytes: usize = t3.depth_pitch;
+            if (pitch == 0 or slice_bytes == 0 or dst.len == 0) return;
+            const sp: usize = if (src_row_pitch > 0) src_row_pitch else pitch;
+            const sdp: usize = if (src_depth_pitch > 0) src_depth_pitch else sp * full_layout.row_count;
+            const copy_w = @min(pitch, sp);
+            const z0: u32 = if (dst_box) |box| @min(box.front, t3.desc.Depth) else 0;
+            const z1: u32 = if (dst_box) |box| @min(box.back, t3.desc.Depth) else t3.desc.Depth;
+            if (z1 <= z0) return;
+            const rows: usize = if (dst_box) |box| blk: {
+                const y0 = @min(box.top, t3.desc.Height);
+                const y1 = @min(box.bottom, t3.desc.Height);
+                if (y1 <= y0) break :blk 0;
+                break :blk d3d.formatRowPitchAndRows(t3.desc.Format, t3.desc.Width, y1 - y0).row_count;
+            } else full_layout.row_count;
+            for (0..(z1 - z0)) |dz| {
+                for (0..rows) |y| {
+                    const dst_off = (z0 + dz) * slice_bytes + y * pitch;
+                    if (dst_off + copy_w <= dst.len) {
+                        @memcpy(dst[dst_off .. dst_off + copy_w], src[dz * sdp + y * sp ..][0..copy_w]);
+                    }
+                }
+            }
         }
     }
     fn copyResource(self_raw: *anyopaque, dst_raw: ?*anyopaque, src_raw: ?*anyopaque) callconv(win_cc) void {
@@ -1328,31 +1394,39 @@ pub const Device = extern struct {
         out.?.* = t;
         return HResult.S_OK;
     }
-    fn createTexture3D(_: *anyopaque, _: *const anyopaque, _: ?*const anyopaque, out: ?*?*anyopaque) callconv(win_cc) i32 {
-        if (out) |o| o.* = null;
-        return HResult.E_NOTIMPL;
+    fn createTexture3D(_: *anyopaque, desc_raw: *const anyopaque, init_raw: ?*const anyopaque, out: ?*?*anyopaque) callconv(win_cc) i32 {
+        if (out == null) return HResult.S_FALSE;
+        const desc: *const d3d.D3D11_TEXTURE3D_DESC = @ptrCast(@alignCast(desc_raw));
+        const init_data: ?*const d3d.D3D11_SUBRESOURCE_DATA = if (init_raw) |p| @ptrCast(@alignCast(p)) else null;
+        const t = res.Texture3D.create(desc.*, init_data) orelse return HResult.E_OUTOFMEMORY;
+        out.?.* = t;
+        return HResult.S_OK;
     }
-    fn createSrv(_: *anyopaque, r: ?*anyopaque, _: ?*const d3d.D3D11_SHADER_RESOURCE_VIEW_DESC, out: ?*?*anyopaque) callconv(win_cc) i32 {
+    fn createSrv(_: *anyopaque, r: ?*anyopaque, desc_opt: ?*const d3d.D3D11_SHADER_RESOURCE_VIEW_DESC, out: ?*?*anyopaque) callconv(win_cc) i32 {
         if (out == null) return HResult.S_FALSE;
         const v = res.View.create(.srv, r) orelse return HResult.E_OUTOFMEMORY;
+        if (desc_opt) |d| v.srv_desc = d.*;
         out.?.* = v;
         return HResult.S_OK;
     }
-    fn createUav(_: *anyopaque, r: ?*anyopaque, _: ?*const d3d.D3D11_UNORDERED_ACCESS_VIEW_DESC, out: ?*?*anyopaque) callconv(win_cc) i32 {
+    fn createUav(_: *anyopaque, r: ?*anyopaque, desc_opt: ?*const d3d.D3D11_UNORDERED_ACCESS_VIEW_DESC, out: ?*?*anyopaque) callconv(win_cc) i32 {
         if (out == null) return HResult.S_FALSE;
         const v = res.View.create(.uav, r) orelse return HResult.E_OUTOFMEMORY;
+        if (desc_opt) |d| v.uav_desc = d.*;
         out.?.* = v;
         return HResult.S_OK;
     }
-    fn createRtv(_: *anyopaque, r: ?*anyopaque, _: ?*const d3d.D3D11_RENDER_TARGET_VIEW_DESC, out: ?*?*anyopaque) callconv(win_cc) i32 {
+    fn createRtv(_: *anyopaque, r: ?*anyopaque, desc_opt: ?*const d3d.D3D11_RENDER_TARGET_VIEW_DESC, out: ?*?*anyopaque) callconv(win_cc) i32 {
         if (out == null) return HResult.S_FALSE;
         const v = res.View.create(.rtv, r) orelse return HResult.E_OUTOFMEMORY;
+        if (desc_opt) |d| v.rtv_desc = d.*;
         out.?.* = v;
         return HResult.S_OK;
     }
-    fn createDsv(_: *anyopaque, r: ?*anyopaque, _: ?*const d3d.D3D11_DEPTH_STENCIL_VIEW_DESC, out: ?*?*anyopaque) callconv(win_cc) i32 {
+    fn createDsv(_: *anyopaque, r: ?*anyopaque, desc_opt: ?*const d3d.D3D11_DEPTH_STENCIL_VIEW_DESC, out: ?*?*anyopaque) callconv(win_cc) i32 {
         if (out == null) return HResult.S_FALSE;
         const v = res.View.create(.dsv, r) orelse return HResult.E_OUTOFMEMORY;
+        if (desc_opt) |d| v.dsv_desc = d.*;
         out.?.* = v;
         return HResult.S_OK;
     }
@@ -1441,7 +1515,7 @@ pub const Device = extern struct {
         return HResult.E_NOTIMPL;
     }
     fn checkFormatSupport(_: *anyopaque, fmt: dxgi.DXGI_FORMAT, out: *u32) callconv(win_cc) i32 {
-        out.* = if (dxgi.toVkFormat(fmt) != .undefined) 0x0000_7FFF else 0;
+        out.* = if (dxgi.toVkFormat(fmt) != .undefined) 0x00FF_FFFF else 0;
         return HResult.S_OK;
     }
     fn checkMsaa(_: *anyopaque, _: dxgi.DXGI_FORMAT, sample_count: u32, out: *u32) callconv(win_cc) i32 {

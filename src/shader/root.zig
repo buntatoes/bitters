@@ -7,6 +7,7 @@
 const std = @import("std");
 
 pub const dxbc = @import("dxbc.zig");
+pub const dxso = @import("dxso.zig");
 pub const ir = @import("ir.zig");
 pub const spirv = @import("spirv.zig");
 
@@ -24,8 +25,15 @@ pub fn compileDxbcToSpirv(allocator: std.mem.Allocator, bytes: []const u8) ![]u3
     return spirv.emitSpirv(allocator, &ir_mod);
 }
 
+/// Compiles a DXSO SM 1.x–3.0 shader bytecode blob into a validated-layout
+/// SPIR-V 1.6 binary word slice (`[]u32`). Caller owns the returned memory.
+pub fn compileDxsoToSpirv(allocator: std.mem.Allocator, bytes: []const u8) ![]u32 {
+    return dxso.compileDxsoToSpirv(allocator, bytes);
+}
+
 test "End-to-end compileDxbcToSpirv for VS, PS, and CS" {
     _ = dxbc;
+    _ = dxso;
     _ = ir;
     _ = spirv;
 

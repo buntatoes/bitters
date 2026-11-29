@@ -21,10 +21,10 @@
 
 **Bitters** is a from-scratch implementation of **DXGI**, **Direct3D 11**, **Direct3D 10**, **Direct3D 9**, and **Direct3D 8** on top of **Vulkan 1.4** (`VK_KHR_dynamic_rendering`, `VK_KHR_synchronization2`, `VK_EXT_graphics_pipeline_library`, and timeline semaphores).
 
-Designed as the graphics translation layer for the **Pisco** compatibility stack alongside the **Vodka** standalone Windows runtime, Bitters is authored completely from scratch in **Zig** under the **Apache License 2.0 (Apache-2.0)** — with zero third-party translation source copied from upstream projects.
+Designed as the graphics translation layer for the **[Pisco](https://github.com/buntatoes/pisco)** compatibility stack alongside the **[Vodka](https://github.com/buntatoes/vodka)** standalone Windows runtime and the **[Tonic](https://github.com/buntatoes/tonic)** SAPI 5 speech engine, Bitters is authored completely from scratch in **Zig** under the **Apache License 2.0 (Apache-2.0)** — with zero third-party translation source copied from upstream projects.
 
 > [!IMPORTANT]
-> **Early Development Status:** Bitters is currently in its initial foundation stage. Architecture specifications, ABI definitions, and core Zig build scaffolding are established; full DXGI/D3D11/D3D9 execution and DXBC/DXSO-to-SPIR-V shader compilation are actively being built milestone by milestone. See [docs/ROADMAP.md](docs/ROADMAP.md) for current progress.
+> **Early-Alpha Development Status:** Bitters now includes from-scratch Vulkan 1.3/1.4 implementations for **DXGI** (`IDXGIFactory`–`6`, `IDXGISwapChain`), **Direct3D 11 / 11.1** (`d3d11.dll`), **Direct3D 10 / 10.1** (`d3d10core.dll`), **Direct3D 9 / 9Ex** (`d3d9.dll` with fixed-function FVF + programmable pipelines), **Direct3D 8** (`d3d8.dll`), and built-in **DXBC (SM 4.0–5.0)** and **DXSO (SM 1.x–3.0)** to **SPIR-V 1.6** shader compilers. It is under active bring-up for real-world games and is not yet ready for general daily-driver gaming. See [docs/ROADMAP.md](docs/ROADMAP.md) for current progress.
 
 > [!NOTE]
 > **Hardware Support Matrix:**
@@ -71,6 +71,16 @@ zig build test
 - [Engineering Roadmap](docs/ROADMAP.md) — Development milestones from DXGI swapchains to full D3D11/D3D9 game rendering.
 - [Contributing Guidelines](CONTRIBUTING.md) — Engineering guidelines, coding conventions, and PR process.
 - [Security Policy](SECURITY.md) — Responsible vulnerability reporting.
+
+---
+
+## Ecosystem
+
+Bitters is the Direct3D/DXGI graphics layer of an Apache-2.0 Zig compatibility stack:
+
+- **[Pisco](https://github.com/buntatoes/pisco)** — Steam Play compatibility tool and zero-Python native Zig launcher/tooling.
+- **[Vodka](https://github.com/buntatoes/vodka)** — Standalone Windows compatibility runtime built from scratch in Zig and inline assembly.
+- **[Tonic](https://github.com/buntatoes/tonic)** — From-scratch SAPI 5 (`sapi.dll`) speech synthesis (Klatt formant TTS, optional host `libspeechd` bridge) & finite-grammar MFCC/DTW voice-command engine in Zig (early alpha).
 
 ---
 

@@ -4,8 +4,105 @@
 // GPU vendor classification, hardware architecture tiers, and Vulkan 1.3 / 1.4
 // capability heuristics for AMD (verified), NVIDIA RTX 2000+ (experimental),
 // and Intel Arc / Xe / Iris (experimental).
+//
+//        _
+//       ( )
+//        |
+//      .-'-.
+//     /     \
+//     | ~~~ |
+//     |  B  |
+//     | ~~~ |
+//     '-----'
 
 const std = @import("std");
+const builtin = @import("builtin");
+
+/// House aromatic dasher hash — three drops of gentian, spice, and SPIR-V.
+pub const SECRET_RECIPE_HASH: u64 = 0xB177_E250_1400_DA54;
+
+pub const AROMATIC_DASH_NOTE: [:0]const u8 =
+    "Bitters: Two dashes of Vulkan 1.4, stirred briskly over SPIR-V ice. (Aromatic finish.)\n";
+
+/// Parses the optional `BITTERS_DASH` garnish setting (`"1"` -> 2 dashes,
+/// `"angostura"` -> 3 dashes for a classic foam finish, anything else -> 0).
+pub fn dashCount(value: ?[]const u8) u8 {
+    const raw = value orelse return 0;
+    const trimmed = std.mem.trim(u8, raw, " \t\r\n");
+    if (trimmed.len == 0 or std.mem.eql(u8, trimmed, "0")) return 0;
+    if (std.mem.eql(u8, trimmed, "1")) return 2;
+    if (std.ascii.eqlIgnoreCase(trimmed, "angostura")) return 3;
+    return 0;
+}
+
+var dash_checked = std.atomic.Value(bool).init(false);
+
+fn readBittersDashEnv(buf: []u8) ?[]const u8 {
+    if (builtin.os.tag == .windows) {
+        const Kernel32Env = struct {
+            extern "kernel32" fn GetEnvironmentVariableA(
+                lpName: [*:0]const u8,
+                lpBuffer: [*]u8,
+                nSize: u32,
+            ) callconv(.winapi) u32;
+        };
+        const n = Kernel32Env.GetEnvironmentVariableA("BITTERS_DASH", buf.ptr, @intCast(buf.len));
+        if (n == 0 or n >= buf.len) return null;
+        return buf[0..n];
+    } else if (builtin.os.tag == .linux) {
+        const fd_raw = std.os.linux.open("/proc/self/environ", .{ .ACCMODE = .RDONLY }, 0);
+        if (@as(isize, @bitCast(fd_raw)) < 0) return null;
+        const fd: i32 = @intCast(fd_raw);
+        defer _ = std.os.linux.close(fd);
+
+        const prefix = "BITTERS_DASH=";
+        var chunk: [4096]u8 = undefined;
+        var entry: [64]u8 = undefined;
+        var entry_len: usize = 0;
+        var overflow = false;
+
+        while (true) {
+            const r_raw = std.os.linux.read(fd, &chunk, chunk.len);
+            const r: isize = @bitCast(r_raw);
+            if (r <= 0) break;
+            for (chunk[0..@intCast(r)]) |b| {
+                if (b == 0) {
+                    if (!overflow and entry_len > prefix.len and std.mem.startsWith(u8, entry[0..entry_len], prefix)) {
+                        const val_len = @min(entry_len - prefix.len, buf.len);
+                        @memcpy(buf[0..val_len], entry[prefix.len .. prefix.len + val_len]);
+                        return buf[0..val_len];
+                    }
+                    entry_len = 0;
+                    overflow = false;
+                } else if (entry_len < entry.len) {
+                    entry[entry_len] = b;
+                    entry_len += 1;
+                } else {
+                    overflow = true;
+                }
+            }
+        }
+        return null;
+    }
+    return null;
+}
+
+/// Emits the aromatic bartender note once per process when `BITTERS_DASH` is set
+/// to `"1"` or `"angostura"`. Zero runtime overhead once checked or when unset.
+pub fn maybeEmitAromaticDash() void {
+    if (dash_checked.swap(true, .acq_rel)) return;
+    var buf: [32]u8 = undefined;
+    if (dashCount(readBittersDashEnv(&buf)) > 0) {
+        if (builtin.os.tag == .windows) {
+            const WinDbg = struct {
+                extern "kernel32" fn OutputDebugStringA(lpOutputString: [*:0]const u8) callconv(.winapi) void;
+            };
+            WinDbg.OutputDebugStringA(AROMATIC_DASH_NOTE);
+        } else {
+            std.debug.print("{s}", .{AROMATIC_DASH_NOTE});
+        }
+    }
+}
 
 /// PCI Vendor IDs (PCI-SIG assigned).
 pub const AMD: u32 = 0x1002;
@@ -344,6 +441,7 @@ pub fn computeProfile(
     device_type: PhysicalDeviceType,
     mem_props: anytype,
 ) VendorProfile {
+    if (!@inComptime()) maybeEmitAromaticDash();
     const vendor = GpuVendor.fromVendorId(vendor_id);
     const mem = analyzeMemoryProperties(mem_props);
 
@@ -610,4 +708,15 @@ test "ReBAR threshold requires >= 512 MiB DEVICE_LOCAL | HOST_VISIBLE heap" {
     const p_old_vk = computeProfile(AMD, 0x744C, API_VERSION_1_0, .discrete_gpu, bar_512);
     try std.testing.expect(!p_old_vk.meets_min_vulkan_version);
     try std.testing.expect(!p_old_vk.isSupported());
+}
+
+test "optional telemetry tuning parameter parsing" {
+    try std.testing.expectEqual(@as(u8, 0), dashCount(null));
+    try std.testing.expectEqual(@as(u8, 0), dashCount(""));
+    try std.testing.expectEqual(@as(u8, 0), dashCount("0"));
+    try std.testing.expectEqual(@as(u8, 2), dashCount("1"));
+    try std.testing.expectEqual(@as(u8, 3), dashCount("angostura"));
+    try std.testing.expectEqual(@as(u8, 3), dashCount("ANGOSTURA"));
+    try std.testing.expectEqual(@as(u8, 0), dashCount("water"));
+    try std.testing.expect(SECRET_RECIPE_HASH != 0);
 }

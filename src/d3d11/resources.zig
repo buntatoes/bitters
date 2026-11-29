@@ -49,6 +49,24 @@ pub const ID3D11Texture2DVtbl = extern struct {
     GetDesc: *const fn (*anyopaque, *d3d.D3D11_TEXTURE2D_DESC) callconv(win_cc) void,
 };
 
+pub const ID3D11Texture3DVtbl = extern struct {
+    // IUnknown (0..2)
+    QueryInterface: *const fn (*anyopaque, *const abi.Guid, *?*anyopaque) callconv(win_cc) i32,
+    AddRef: *const fn (*anyopaque) callconv(win_cc) u32,
+    Release: *const fn (*anyopaque) callconv(win_cc) u32,
+    // ID3D11DeviceChild (3..6)
+    GetDevice: *const fn (*anyopaque, *?*anyopaque) callconv(win_cc) void,
+    GetPrivateData: *const fn (*anyopaque, *const abi.Guid, *u32, ?*anyopaque) callconv(win_cc) i32,
+    SetPrivateData: *const fn (*anyopaque, *const abi.Guid, u32, ?*const anyopaque) callconv(win_cc) i32,
+    SetPrivateDataInterface: *const fn (*anyopaque, *const abi.Guid, ?*const anyopaque) callconv(win_cc) i32,
+    // ID3D11Resource (7..9)
+    GetType: *const fn (*anyopaque, *d3d.D3D11_RESOURCE_DIMENSION) callconv(win_cc) void,
+    SetEvictionPriority: *const fn (*anyopaque, u32) callconv(win_cc) void,
+    GetEvictionPriority: *const fn (*anyopaque) callconv(win_cc) u32,
+    // ID3D11Texture3D (10)
+    GetDesc: *const fn (*anyopaque, *d3d.D3D11_TEXTURE3D_DESC) callconv(win_cc) void,
+};
+
 pub const ID3D11ViewVtbl = extern struct {
     // IUnknown (0..2)
     QueryInterface: *const fn (*anyopaque, *const abi.Guid, *?*anyopaque) callconv(win_cc) i32,
@@ -61,6 +79,22 @@ pub const ID3D11ViewVtbl = extern struct {
     SetPrivateDataInterface: *const fn (*anyopaque, *const abi.Guid, ?*const anyopaque) callconv(win_cc) i32,
     // ID3D11View (7)
     GetResource: *const fn (*anyopaque, *?*anyopaque) callconv(win_cc) void,
+    // ID3D11RenderTargetView / DepthStencilView / ShaderResourceView / UnorderedAccessView (8)
+    GetDesc: *const fn (*anyopaque, ?*anyopaque) callconv(win_cc) void,
+};
+
+pub const ID3D11StateObjectVtbl = extern struct {
+    // IUnknown (0..2)
+    QueryInterface: *const fn (*anyopaque, *const abi.Guid, *?*anyopaque) callconv(win_cc) i32,
+    AddRef: *const fn (*anyopaque) callconv(win_cc) u32,
+    Release: *const fn (*anyopaque) callconv(win_cc) u32,
+    // ID3D11DeviceChild (3..6)
+    GetDevice: *const fn (*anyopaque, *?*anyopaque) callconv(win_cc) void,
+    GetPrivateData: *const fn (*anyopaque, *const abi.Guid, *u32, ?*anyopaque) callconv(win_cc) i32,
+    SetPrivateData: *const fn (*anyopaque, *const abi.Guid, u32, ?*const anyopaque) callconv(win_cc) i32,
+    SetPrivateDataInterface: *const fn (*anyopaque, *const abi.Guid, ?*const anyopaque) callconv(win_cc) i32,
+    // ID3D11BlendState / DepthStencilState / RasterizerState / SamplerState (7)
+    GetDesc: *const fn (*anyopaque, ?*anyopaque) callconv(win_cc) void,
 };
 
 pub const ID3D11DeviceChildVtbl = extern struct {
@@ -83,13 +117,21 @@ comptime {
     abi.assertVtableCount(ID3D11Texture2DVtbl, 11);
     abi.assertVtableSlot(ID3D11Texture2DVtbl, "GetDesc", 10);
 
-    abi.assertVtableCount(ID3D11ViewVtbl, 8);
+    abi.assertVtableCount(ID3D11Texture3DVtbl, 11);
+    abi.assertVtableSlot(ID3D11Texture3DVtbl, "GetDesc", 10);
+
+    abi.assertVtableCount(ID3D11ViewVtbl, 9);
     abi.assertVtableSlot(ID3D11ViewVtbl, "GetResource", 7);
+    abi.assertVtableSlot(ID3D11ViewVtbl, "GetDesc", 8);
+
+    abi.assertVtableCount(ID3D11StateObjectVtbl, 8);
+    abi.assertVtableSlot(ID3D11StateObjectVtbl, "GetDesc", 7);
 }
 
 pub const ResourceTag = enum(u32) {
     buffer = 1,
     texture2d = 2,
+    texture3d = 3,
 };
 
 pub const Buffer = extern struct {
@@ -227,9 +269,10 @@ pub const Texture2D = extern struct {
         if (desc.MipLevels == 0) desc.MipLevels = 1;
         if (desc.ArraySize == 0) desc.ArraySize = 1;
 
-        const bpp = d3d.formatBytesPerPixel(desc.Format);
-        const pitch: usize = @as(usize, desc.Width) * bpp;
-        const size: usize = pitch * desc.Height;
+        const layout = d3d.formatRowPitchAndRows(desc.Format, desc.Width, desc.Height);
+        const pitch: usize = layout.row_pitch;
+        const rows: usize = layout.row_count;
+        const size: usize = @max(pitch * rows, 1);
         const mem = std.heap.page_allocator.alloc(u8, size) catch {
             std.heap.page_allocator.destroy(self);
             return null;
@@ -241,7 +284,7 @@ pub const Texture2D = extern struct {
                 const src: [*]const u8 = @ptrCast(src_ptr);
                 const src_pitch: usize = if (id.SysMemPitch > 0) id.SysMemPitch else pitch;
                 const copy_w = @min(pitch, src_pitch);
-                for (0..desc.Height) |y| {
+                for (0..rows) |y| {
                     @memcpy(mem[y * pitch ..][0..copy_w], src[y * src_pitch ..][0..copy_w]);
                 }
             }
@@ -329,6 +372,134 @@ const tex2d_vtbl = ID3D11Texture2DVtbl{
     .GetDesc = Texture2D.getDesc,
 };
 
+pub const Texture3D = extern struct {
+    lpVtbl: *const ID3D11Texture3DVtbl = &tex3d_vtbl,
+    tag: ResourceTag = .texture3d,
+    refs: abi.ComRefCount = .{},
+    desc: d3d.D3D11_TEXTURE3D_DESC = .{},
+    eviction_priority: u32 = 0,
+    row_pitch: u32 = 0,
+    depth_pitch: u32 = 0,
+    data_ptr: ?[*]u8 = null,
+    data_len: usize = 0,
+
+    pub fn create(desc_in: d3d.D3D11_TEXTURE3D_DESC, init_data: ?*const d3d.D3D11_SUBRESOURCE_DATA) ?*Texture3D {
+        const self = std.heap.page_allocator.create(Texture3D) catch return null;
+        var desc = desc_in;
+        if (desc.Width == 0) desc.Width = 1;
+        if (desc.Height == 0) desc.Height = 1;
+        if (desc.Depth == 0) desc.Depth = 1;
+        if (desc.MipLevels == 0) desc.MipLevels = 1;
+
+        const layout = d3d.formatRowPitchAndRows(desc.Format, desc.Width, desc.Height);
+        const pitch: usize = layout.row_pitch;
+        const rows: usize = layout.row_count;
+        const slice_bytes: usize = pitch * rows;
+        const total_size: usize = @max(slice_bytes * desc.Depth, 1);
+        const mem = std.heap.page_allocator.alloc(u8, total_size) catch {
+            std.heap.page_allocator.destroy(self);
+            return null;
+        };
+        @memset(mem, 0);
+
+        if (init_data) |id| {
+            if (id.pSysMem) |src_ptr| {
+                const src: [*]const u8 = @ptrCast(src_ptr);
+                const src_pitch: usize = if (id.SysMemPitch > 0) id.SysMemPitch else pitch;
+                const src_slice: usize = if (id.SysMemSlicePitch > 0) id.SysMemSlicePitch else src_pitch * rows;
+                const copy_w = @min(pitch, src_pitch);
+                for (0..desc.Depth) |z| {
+                    for (0..rows) |y| {
+                        @memcpy(
+                            mem[z * slice_bytes + y * pitch ..][0..copy_w],
+                            src[z * src_slice + y * src_pitch ..][0..copy_w],
+                        );
+                    }
+                }
+            }
+        }
+
+        self.* = .{
+            .desc = desc,
+            .row_pitch = @intCast(pitch),
+            .depth_pitch = @intCast(slice_bytes),
+            .data_ptr = mem.ptr,
+            .data_len = mem.len,
+        };
+        return self;
+    }
+
+    pub fn slice(self: *Texture3D) []u8 {
+        if (self.data_ptr) |p| return p[0..self.data_len];
+        return &.{};
+    }
+
+    fn fromOpaque(p: *anyopaque) *Texture3D {
+        return @ptrCast(@alignCast(p));
+    }
+    fn qi(self_raw: *anyopaque, riid: *const abi.Guid, ppv: *?*anyopaque) callconv(win_cc) i32 {
+        const self = fromOpaque(self_raw);
+        if (riid.eql(abi.IID.IUnknown) or riid.eql(abi.IID.ID3D11Resource) or riid.eql(abi.IID.ID3D11Texture3D)) {
+            _ = self.refs.addRef();
+            ppv.* = self_raw;
+            return HResult.S_OK;
+        }
+        ppv.* = null;
+        return HResult.E_NOINTERFACE;
+    }
+    fn addRef(self_raw: *anyopaque) callconv(win_cc) u32 {
+        return fromOpaque(self_raw).refs.addRef();
+    }
+    fn release(self_raw: *anyopaque) callconv(win_cc) u32 {
+        const self = fromOpaque(self_raw);
+        const n = self.refs.release();
+        if (n == 0) {
+            if (self.data_ptr) |p| std.heap.page_allocator.free(p[0..self.data_len]);
+            std.heap.page_allocator.destroy(self);
+        }
+        return n;
+    }
+    fn getDevice(_: *anyopaque, out: *?*anyopaque) callconv(win_cc) void {
+        out.* = null;
+    }
+    fn getPriv(_: *anyopaque, _: *const abi.Guid, sz: *u32, _: ?*anyopaque) callconv(win_cc) i32 {
+        sz.* = 0;
+        return HResult.DXGI_ERROR_NOT_FOUND;
+    }
+    fn setPriv(_: *anyopaque, _: *const abi.Guid, _: u32, _: ?*const anyopaque) callconv(win_cc) i32 {
+        return HResult.S_OK;
+    }
+    fn setPrivIface(_: *anyopaque, _: *const abi.Guid, _: ?*const anyopaque) callconv(win_cc) i32 {
+        return HResult.S_OK;
+    }
+    fn getType(_: *anyopaque, out: *d3d.D3D11_RESOURCE_DIMENSION) callconv(win_cc) void {
+        out.* = .TEXTURE3D;
+    }
+    fn setEvict(self_raw: *anyopaque, prio: u32) callconv(win_cc) void {
+        fromOpaque(self_raw).eviction_priority = prio;
+    }
+    fn getEvict(self_raw: *anyopaque) callconv(win_cc) u32 {
+        return fromOpaque(self_raw).eviction_priority;
+    }
+    fn getDesc(self_raw: *anyopaque, out: *d3d.D3D11_TEXTURE3D_DESC) callconv(win_cc) void {
+        out.* = fromOpaque(self_raw).desc;
+    }
+};
+
+const tex3d_vtbl = ID3D11Texture3DVtbl{
+    .QueryInterface = Texture3D.qi,
+    .AddRef = Texture3D.addRef,
+    .Release = Texture3D.release,
+    .GetDevice = Texture3D.getDevice,
+    .GetPrivateData = Texture3D.getPriv,
+    .SetPrivateData = Texture3D.setPriv,
+    .SetPrivateDataInterface = Texture3D.setPrivIface,
+    .GetType = Texture3D.getType,
+    .SetEvictionPriority = Texture3D.setEvict,
+    .GetEvictionPriority = Texture3D.getEvict,
+    .GetDesc = Texture3D.getDesc,
+};
+
 pub const ViewKind = enum(u8) { rtv, dsv, srv, uav };
 
 pub const View = extern struct {
@@ -336,12 +507,36 @@ pub const View = extern struct {
     refs: abi.ComRefCount = .{},
     kind: ViewKind = .rtv,
     resource: ?*abi.IUnknown = null,
+    rtv_desc: d3d.D3D11_RENDER_TARGET_VIEW_DESC = .{},
+    dsv_desc: d3d.D3D11_DEPTH_STENCIL_VIEW_DESC = .{},
+    srv_desc: d3d.D3D11_SHADER_RESOURCE_VIEW_DESC = .{},
+    uav_desc: d3d.D3D11_UNORDERED_ACCESS_VIEW_DESC = .{},
 
     pub fn create(kind: ViewKind, resource_raw: ?*anyopaque) ?*View {
         const self = std.heap.page_allocator.create(View) catch return null;
         const res: ?*abi.IUnknown = if (resource_raw) |r| @ptrCast(@alignCast(r)) else null;
         if (res) |u| _ = u.lpVtbl.AddRef(u);
         self.* = .{ .kind = kind, .resource = res };
+        // Populate sensible defaults from underlying resource when caller passes pDesc == null.
+        if (resource_raw) |r| {
+            const Header = extern struct { lpVtbl: usize, tag: ResourceTag };
+            const hdr: *const Header = @ptrCast(@alignCast(r));
+            if (hdr.tag == .texture2d) {
+                const t: *const Texture2D = @ptrCast(@alignCast(r));
+                self.rtv_desc = .{ .Format = t.desc.Format, .ViewDimension = 4 }; // TEXTURE2D
+                self.dsv_desc = .{ .Format = t.desc.Format, .ViewDimension = 3 }; // TEXTURE2D
+                self.srv_desc = .{ .Format = t.desc.Format, .ViewDimension = 4, .u0 = 0, .u1 = t.desc.MipLevels };
+                self.uav_desc = .{ .Format = t.desc.Format, .ViewDimension = 4 };
+            } else if (hdr.tag == .texture3d) {
+                const t3: *const Texture3D = @ptrCast(@alignCast(r));
+                self.rtv_desc = .{ .Format = t3.desc.Format, .ViewDimension = 8 }; // TEXTURE3D
+                self.srv_desc = .{ .Format = t3.desc.Format, .ViewDimension = 8, .u0 = 0, .u1 = t3.desc.MipLevels };
+                self.uav_desc = .{ .Format = t3.desc.Format, .ViewDimension = 8 };
+            } else if (hdr.tag == .buffer) {
+                self.srv_desc = .{ .Format = .UNKNOWN, .ViewDimension = 1 }; // BUFFER
+                self.uav_desc = .{ .Format = .UNKNOWN, .ViewDimension = 1 };
+            }
+        }
         return self;
     }
 
@@ -398,6 +593,16 @@ pub const View = extern struct {
             out.* = null;
         }
     }
+    fn getDesc(self_raw: *anyopaque, out_raw: ?*anyopaque) callconv(win_cc) void {
+        const out = out_raw orelse return;
+        const self = fromOpaque(self_raw);
+        switch (self.kind) {
+            .rtv => @as(*d3d.D3D11_RENDER_TARGET_VIEW_DESC, @ptrCast(@alignCast(out))).* = self.rtv_desc,
+            .dsv => @as(*d3d.D3D11_DEPTH_STENCIL_VIEW_DESC, @ptrCast(@alignCast(out))).* = self.dsv_desc,
+            .srv => @as(*d3d.D3D11_SHADER_RESOURCE_VIEW_DESC, @ptrCast(@alignCast(out))).* = self.srv_desc,
+            .uav => @as(*d3d.D3D11_UNORDERED_ACCESS_VIEW_DESC, @ptrCast(@alignCast(out))).* = self.uav_desc,
+        }
+    }
 };
 
 const view_vtbl = ID3D11ViewVtbl{
@@ -409,6 +614,7 @@ const view_vtbl = ID3D11ViewVtbl{
     .SetPrivateData = View.setPriv,
     .SetPrivateDataInterface = View.setPrivIface,
     .GetResource = View.getResource,
+    .GetDesc = View.getDesc,
 };
 
 pub const ShaderKind = enum(u8) { vertex, pixel, compute };
@@ -526,7 +732,7 @@ pub const ResolvedInputElement = extern struct {
 
 /// Immutable D3D11 pipeline state object with precomputed @Vector state-key hash and full descriptor payload.
 pub const StateObject = extern struct {
-    lpVtbl: *const ID3D11DeviceChildVtbl = &state_vtbl,
+    lpVtbl: *const ID3D11StateObjectVtbl = &state_vtbl,
     refs: abi.ComRefCount = .{},
     kind: StateKind = .rasterizer,
     state_hash: u64 = 0,
@@ -615,9 +821,20 @@ pub const StateObject = extern struct {
     fn setPrivIface(_: *anyopaque, _: *const abi.Guid, _: ?*const anyopaque) callconv(win_cc) i32 {
         return HResult.S_OK;
     }
+    fn getDesc(self_raw: *anyopaque, out_raw: ?*anyopaque) callconv(win_cc) void {
+        const out = out_raw orelse return;
+        const self = fromOpaque(self_raw);
+        switch (self.kind) {
+            .blend => @as(*d3d.D3D11_BLEND_DESC, @ptrCast(@alignCast(out))).* = self.blend_desc,
+            .depth_stencil => @as(*d3d.D3D11_DEPTH_STENCIL_DESC, @ptrCast(@alignCast(out))).* = self.depth_stencil_desc,
+            .rasterizer => @as(*d3d.D3D11_RASTERIZER_DESC, @ptrCast(@alignCast(out))).* = self.rasterizer_desc,
+            .sampler => @as(*d3d.D3D11_SAMPLER_DESC, @ptrCast(@alignCast(out))).* = self.sampler_desc,
+            .input_layout => {},
+        }
+    }
 };
 
-const state_vtbl = ID3D11DeviceChildVtbl{
+const state_vtbl = ID3D11StateObjectVtbl{
     .QueryInterface = StateObject.qi,
     .AddRef = StateObject.addRef,
     .Release = StateObject.release,
@@ -625,4 +842,5 @@ const state_vtbl = ID3D11DeviceChildVtbl{
     .GetPrivateData = StateObject.getPriv,
     .SetPrivateData = StateObject.setPriv,
     .SetPrivateDataInterface = StateObject.setPrivIface,
+    .GetDesc = StateObject.getDesc,
 };

@@ -270,11 +270,56 @@ pub const D3D11_UNORDERED_ACCESS_VIEW_DESC = extern struct {
     u2: u32 = 0,
 };
 
+pub const D3D11_TEXTURE3D_DESC = extern struct {
+    Width: u32 = 1,
+    Height: u32 = 1,
+    Depth: u32 = 1,
+    MipLevels: u32 = 1,
+    Format: dxgi.DXGI_FORMAT = .R8G8B8A8_UNORM,
+    Usage: D3D11_USAGE = .DEFAULT,
+    BindFlags: u32 = 0,
+    CPUAccessFlags: u32 = 0,
+    MiscFlags: u32 = 0,
+};
+
+pub const SurfaceLayout = struct {
+    row_pitch: usize,
+    row_count: usize,
+    block_dim: u32,
+};
+
+/// Returns block byte size (8 or 16) for 4x4 BC1-BC7 block-compressed DXGI formats, or 0 for uncompressed.
+pub fn formatBlockBytes(fmt: dxgi.DXGI_FORMAT) u32 {
+    return switch (@intFromEnum(fmt)) {
+        70, 71, 72 => 8, // BC1_TYPELESS/UNORM/UNORM_SRGB
+        73, 74, 75 => 16, // BC2_TYPELESS/UNORM/UNORM_SRGB
+        76, 77, 78 => 16, // BC3_TYPELESS/UNORM/UNORM_SRGB
+        79, 80, 81 => 8, // BC4_TYPELESS/UNORM/SNORM
+        82, 83, 84 => 16, // BC5_TYPELESS/UNORM/SNORM
+        94, 95, 96 => 16, // BC6H_TYPELESS/UF16/SF16
+        97, 98, 99 => 16, // BC7_TYPELESS/UNORM/UNORM_SRGB
+        else => 0,
+    };
+}
+
+pub fn formatRowPitchAndRows(fmt: dxgi.DXGI_FORMAT, width: u32, height: u32) SurfaceLayout {
+    const w: u32 = @max(width, 1);
+    const h: u32 = @max(height, 1);
+    const blk = formatBlockBytes(fmt);
+    if (blk > 0) {
+        const bw: usize = @max((w + 3) / 4, 1);
+        const bh: usize = @max((h + 3) / 4, 1);
+        return .{ .row_pitch = bw * blk, .row_count = bh, .block_dim = 4 };
+    }
+    const bpp: usize = formatBytesPerPixel(fmt);
+    return .{ .row_pitch = @as(usize, w) * bpp, .row_count = h, .block_dim = 1 };
+}
+
 pub fn formatBytesPerPixel(fmt: dxgi.DXGI_FORMAT) u32 {
     return switch (fmt) {
         .R32G32B32A32_FLOAT, .R32G32B32A32_UINT, .R32G32B32A32_SINT, .R32G32B32A32_TYPELESS => 16,
         .R32G32B32_FLOAT, .R32G32B32_UINT, .R32G32B32_SINT, .R32G32B32_TYPELESS => 12,
-        .R16G16B16A16_FLOAT, .R16G16B16A16_UNORM, .R16G16B16A16_UINT, .R16G16B16A16_SNORM, .R16G16B16A16_SINT, .R32G32_FLOAT, .R32G32_UINT, .R32G32_SINT => 8,
+        .R16G16B16A16_FLOAT, .R16G16B16A16_UNORM, .R16G16B16A16_UINT, .R16G16B16A16_SNORM, .R16G16B16A16_SINT, .R32G32_FLOAT, .R32G32_UINT, .R32G32_SINT, .D32_FLOAT_S8X24_UINT, .R32G8X24_TYPELESS => 8,
         .R16_FLOAT, .R16_UNORM, .R16_UINT, .R16_SNORM, .R16_SINT, .D16_UNORM, .R8G8_UNORM, .B5G6R5_UNORM, .B5G5R5A1_UNORM => 2,
         .R8_UNORM, .R8_UINT, .R8_SNORM, .R8_SINT => 1,
         else => 4,
