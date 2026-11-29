@@ -159,14 +159,26 @@ pub const BittersBackbufferInfo = extern struct {
     is_rgba: u32 = 0,
 };
 
+/// Shared Vulkan handles exported by IBittersVulkanBridge::GetVulkanDevice so dxgi.dll
+/// can share the D3D11/D3D10 logical VkDevice and present via direct GPU-to-GPU blit.
+pub const BittersVulkanDeviceInfo = extern struct {
+    vk_instance: ?*anyopaque = null,
+    vk_phys_dev: ?*anyopaque = null,
+    vk_device: ?*anyopaque = null,
+    vk_queue: ?*anyopaque = null,
+    queue_family_index: u32 = 0,
+    _pad: u32 = 0,
+};
+
 /// Internal cross-DLL COM interface implemented by Bitters D3D11 Device so dxgi.dll
-/// SwapChain instances can allocate backbuffer textures and trigger GPU flush/readback on Present.
+/// SwapChain instances can allocate backbuffer textures, share the Vulkan device,
+/// and present directly via GPU-to-GPU blit (or fall back to CPU flush/readback).
 pub const IBittersVulkanBridgeVtbl = extern struct {
     // IUnknown (0..2)
     QueryInterface: *const fn (self: *anyopaque, riid: *const Guid, ppv: *?*anyopaque) callconv(win_cc) i32,
     AddRef: *const fn (self: *anyopaque) callconv(win_cc) u32,
     Release: *const fn (self: *anyopaque) callconv(win_cc) u32,
-    // IBittersVulkanBridge (3..4)
+    // IBittersVulkanBridge (3..6)
     CreateBackbufferTexture: *const fn (
         self: *anyopaque,
         width: u32,
@@ -177,6 +189,16 @@ pub const IBittersVulkanBridgeVtbl = extern struct {
         out_info: *BittersBackbufferInfo,
     ) callconv(win_cc) i32,
     FlushForPresent: *const fn (self: *anyopaque, backbuffer_unk: ?*anyopaque) callconv(win_cc) void,
+    GetVulkanDevice: *const fn (self: *anyopaque, out_info: *BittersVulkanDeviceInfo) callconv(win_cc) i32,
+    PresentToSwapchainImage: *const fn (
+        self: *anyopaque,
+        backbuffer_unk: ?*anyopaque,
+        dst_vk_image: u64,
+        dst_width: u32,
+        dst_height: u32,
+        wait_sem: u64,
+        signal_sem: u64,
+    ) callconv(win_cc) i32,
 };
 
 pub const IBittersVulkanBridge = extern struct {
@@ -246,9 +268,11 @@ test "COM Guid layout, IID uniqueness, and ComRefCount lifecycle" {
     assertVtableSlot(IUnknownVtbl, "AddRef", 1);
     assertVtableSlot(IUnknownVtbl, "Release", 2);
 
-    assertVtableCount(IBittersVulkanBridgeVtbl, 5);
+    assertVtableCount(IBittersVulkanBridgeVtbl, 7);
     assertVtableSlot(IBittersVulkanBridgeVtbl, "CreateBackbufferTexture", 3);
     assertVtableSlot(IBittersVulkanBridgeVtbl, "FlushForPresent", 4);
+    assertVtableSlot(IBittersVulkanBridgeVtbl, "GetVulkanDevice", 5);
+    assertVtableSlot(IBittersVulkanBridgeVtbl, "PresentToSwapchainImage", 6);
 
     var rc = ComRefCount{};
     try std.testing.expectEqual(@as(u32, 1), rc.load());

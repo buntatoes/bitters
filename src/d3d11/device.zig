@@ -385,13 +385,8 @@ pub const Context = extern struct {
             .buffer => {
                 const b: *res.Buffer = @ptrCast(@alignCast(r));
                 if (map_type != .READ) {
-                    if (self.parent_device) |dev| {
-                        if (dev.gpu_dev) |gp| {
-                            const gpu: *executor.GpuDevice = @ptrCast(@alignCast(gp));
-                            if (gpu.frame_active) gpu.flushFrame();
-                        }
-                    }
                     b.gpu_dirty = true;
+                    b.vk_stale = true;
                 }
                 out.* = .{ .pData = b.data_ptr, .RowPitch = b.desc.ByteWidth, .DepthPitch = b.desc.ByteWidth };
                 return HResult.S_OK;
@@ -424,6 +419,7 @@ pub const Context = extern struct {
             .buffer => {
                 const b: *res.Buffer = @ptrCast(@alignCast(r));
                 b.gpu_dirty = true;
+                b.vk_stale = true;
             },
             .texture2d => {
                 const t: *res.Texture2D = @ptrCast(@alignCast(r));
@@ -477,6 +473,30 @@ pub const Context = extern struct {
         }
         self.bound_dsv = if (dsv) |p| @ptrCast(@alignCast(p)) else null;
     }
+    fn omSetRenderTargetsAndUavs(
+        self_raw: *anyopaque,
+        num_rtvs: u32,
+        rtvs: ?[*]const ?*anyopaque,
+        dsv: ?*anyopaque,
+        _: u32,
+        _: u32,
+        _: ?*const anyopaque,
+        _: ?*const u32,
+    ) callconv(win_cc) void {
+        if (num_rtvs != 0xFFFF_FFFF) { // D3D11_KEEP_RENDER_TARGETS_AND_DEPTH_STENCIL
+            omSetRenderTargets(self_raw, num_rtvs, rtvs, dsv);
+        }
+    }
+    fn resolveSubresource(
+        self_raw: *anyopaque,
+        dst_raw: ?*anyopaque,
+        _: u32,
+        src_raw: ?*anyopaque,
+        _: u32,
+        _: u32,
+    ) callconv(win_cc) void {
+        copyResource(self_raw, dst_raw, src_raw);
+    }
     fn omSetBlendState(self_raw: *anyopaque, state_raw: ?*anyopaque, _: ?*const [4]f32, _: u32) callconv(win_cc) void {
         fromOpaque(self_raw).bound_blend = if (state_raw) |p| @ptrCast(@alignCast(p)) else null;
     }
@@ -512,17 +532,19 @@ pub const Context = extern struct {
         const hdr: *const Header = @ptrCast(@alignCast(res_unk));
         if (hdr.tag == .texture2d) {
             const tex: *res.Texture2D = @ptrCast(@alignCast(res_unk));
+            const has_gpu = if (self.parent_device) |dev| dev.gpu_dev != null else false;
             tex.pending_clear = true;
             tex.clear_color = color.*;
             tex.has_contents = true;
-            tex.cpu_stale = false;
+            tex.cpu_stale = has_gpu;
+            tex.gpu_dirty = false;
             if ((g_present_trace_n == 0 or g_present_trace_n == 200) and trace.enabled()) {
                 trace.log("bitters-f{d}-clear: rt={d}x{d} fmt={d} rgba=({d:.2},{d:.2},{d:.2},{d:.2})\n", .{
                     g_present_trace_n, tex.desc.Width, tex.desc.Height, @intFromEnum(tex.desc.Format), color[0], color[1], color[2], color[3],
                 });
             }
-            if (tex.desc.Format == .R8G8B8A8_UNORM or tex.desc.Format == .R8G8B8A8_UNORM_SRGB or tex.desc.Format == .R8G8B8A8_TYPELESS or
-                tex.desc.Format == .B8G8R8A8_UNORM or tex.desc.Format == .B8G8R8A8_UNORM_SRGB or tex.desc.Format == .B8G8R8A8_TYPELESS)
+            if (!has_gpu and (tex.desc.Format == .R8G8B8A8_UNORM or tex.desc.Format == .R8G8B8A8_UNORM_SRGB or tex.desc.Format == .R8G8B8A8_TYPELESS or
+                tex.desc.Format == .B8G8R8A8_UNORM or tex.desc.Format == .B8G8R8A8_UNORM_SRGB or tex.desc.Format == .B8G8R8A8_TYPELESS))
             {
                 const r: u8 = @intFromFloat(std.math.clamp(color[0], 0.0, 1.0) * 255.0);
                 const g: u8 = @intFromFloat(std.math.clamp(color[1], 0.0, 1.0) * 255.0);
@@ -538,8 +560,9 @@ pub const Context = extern struct {
             }
         }
     }
-    fn clearDepthStencilView(self_raw: *anyopaque, dsv_raw: ?*anyopaque, _: u32, depth: f32, _: u8) callconv(win_cc) void {
+    fn clearDepthStencilView(self_raw: *anyopaque, dsv_raw: ?*anyopaque, clear_flags: u32, depth: f32, _: u8) callconv(win_cc) void {
         fromOpaque(self_raw).clear_calls += 1;
+        if ((clear_flags & 1) == 0) return; // Only clear depth when D3D11_CLEAR_DEPTH (1) is set
         const dsv_p = dsv_raw orelse return;
         const view: *res.View = @ptrCast(@alignCast(dsv_p));
         const res_unk = view.resource orelse return;
@@ -555,18 +578,11 @@ pub const Context = extern struct {
     fn dispatch(self_raw: *anyopaque, _: u32, _: u32, _: u32) callconv(win_cc) void {
         fromOpaque(self_raw).dispatch_calls += 1;
     }
-    fn updateSubresource(self_raw: *anyopaque, dst_raw: ?*anyopaque, dst_sub: u32, dst_box: ?*const d3d.D3D11_BOX, src_data: ?*const anyopaque, src_row_pitch: u32, src_depth_pitch: u32) callconv(win_cc) void {
-        const self = fromOpaque(self_raw);
+    fn updateSubresource(_: *anyopaque, dst_raw: ?*anyopaque, dst_sub: u32, dst_box: ?*const d3d.D3D11_BOX, src_data: ?*const anyopaque, src_row_pitch: u32, src_depth_pitch: u32) callconv(win_cc) void {
         const d = dst_raw orelse return;
         const s = src_data orelse return;
         const Header = extern struct { lpVtbl: usize, tag: res.ResourceTag };
         const hdr: *const Header = @ptrCast(@alignCast(d));
-        if (self.parent_device) |dev| {
-            if (dev.gpu_dev) |gp| {
-                const gpu: *executor.GpuDevice = @ptrCast(@alignCast(gp));
-                if (gpu.frame_active) gpu.flushFrame();
-            }
-        }
         if (hdr.tag == .buffer) {
             const b: *res.Buffer = @ptrCast(@alignCast(d));
             const src: [*]const u8 = @ptrCast(s);
@@ -582,6 +598,7 @@ pub const Context = extern struct {
                 @memcpy(dst[0..len], src[0..len]);
             }
             b.gpu_dirty = true;
+            b.vk_stale = true;
         } else if (hdr.tag == .texture2d) {
             const t: *res.Texture2D = @ptrCast(@alignCast(d));
             // Only mip level 0 / array slice 0 is stored in CPU backing buffer; skip higher mips safely.
@@ -660,9 +677,18 @@ pub const Context = extern struct {
             const n = @min(db.slice().len, sb.slice().len);
             @memcpy(db.slice()[0..n], sb.slice()[0..n]);
             db.gpu_dirty = true;
+            db.vk_stale = true;
         } else if (dh.tag == .texture2d and sh.tag == .texture2d) {
             const dt: *res.Texture2D = @ptrCast(@alignCast(d));
             const st: *res.Texture2D = @ptrCast(@alignCast(s));
+            if (self.parent_device) |dev| {
+                if (dev.gpu_dev) |gp| {
+                    const gpu: *executor.GpuDevice = @ptrCast(@alignCast(gp));
+                    const cw = @min(dt.desc.Width, st.desc.Width);
+                    const ch = @min(dt.desc.Height, st.desc.Height);
+                    if (gpu.copyTextureGpu(dt, st, 0, 0, 0, 0, cw, ch)) return;
+                }
+            }
             if (st.cpu_stale) {
                 if (self.parent_device) |dev| {
                     if (dev.gpu_dev) |gp| {
@@ -673,6 +699,7 @@ pub const Context = extern struct {
             }
             const n = @min(dt.slice().len, st.slice().len);
             @memcpy(dt.slice()[0..n], st.slice()[0..n]);
+            dt.pending_clear = false;
             dt.has_contents = true;
             dt.gpu_dirty = true;
             dt.cpu_stale = false;
@@ -699,6 +726,19 @@ pub const Context = extern struct {
             if (dst_sub != 0 or src_sub != 0) return;
             const dt: *res.Texture2D = @ptrCast(@alignCast(d));
             const st: *res.Texture2D = @ptrCast(@alignCast(s));
+            const sx: u32 = if (src_box) |b| b.left else 0;
+            const sy: u32 = if (src_box) |b| b.top else 0;
+            const sw: u32 = if (src_box) |b| (if (b.right > b.left) b.right - b.left else 0) else st.desc.Width;
+            const sh_h: u32 = if (src_box) |b| (if (b.bottom > b.top) b.bottom - b.top else 0) else st.desc.Height;
+            const copy_w = @min(sw, if (dt.desc.Width > dst_x) dt.desc.Width - dst_x else 0);
+            const copy_h = @min(sh_h, if (dt.desc.Height > dst_y) dt.desc.Height - dst_y else 0);
+            if (copy_w == 0 or copy_h == 0) return;
+            if (self.parent_device) |dev| {
+                if (dev.gpu_dev) |gp| {
+                    const gpu: *executor.GpuDevice = @ptrCast(@alignCast(gp));
+                    if (gpu.copyTextureGpu(dt, st, dst_x, dst_y, sx, sy, copy_w, copy_h)) return;
+                }
+            }
             if (st.cpu_stale) {
                 if (self.parent_device) |dev| {
                     if (dev.gpu_dev) |gp| {
@@ -710,13 +750,6 @@ pub const Context = extern struct {
             const layout = d3d.formatRowPitchAndRows(dt.desc.Format, dt.desc.Width, dt.desc.Height);
             const bdim: u32 = layout.block_dim;
             const elem_bytes: usize = if (bdim > 1) d3d.formatBlockBytes(dt.desc.Format) else d3d.formatBytesPerPixel(dt.desc.Format);
-            const sx: u32 = if (src_box) |b| b.left else 0;
-            const sy: u32 = if (src_box) |b| b.top else 0;
-            const sw: u32 = if (src_box) |b| (if (b.right > b.left) b.right - b.left else 0) else st.desc.Width;
-            const sh_h: u32 = if (src_box) |b| (if (b.bottom > b.top) b.bottom - b.top else 0) else st.desc.Height;
-            const copy_w = @min(sw, if (dt.desc.Width > dst_x) dt.desc.Width - dst_x else 0);
-            const copy_h = @min(sh_h, if (dt.desc.Height > dst_y) dt.desc.Height - dst_y else 0);
-            if (copy_w == 0 or copy_h == 0) return;
             const copy_layout = d3d.formatRowPitchAndRows(dt.desc.Format, copy_w, copy_h);
             const row_bytes = copy_layout.row_pitch;
             const sx_off = @as(usize, sx / bdim) * elem_bytes;
@@ -898,7 +931,7 @@ pub const ContextVtbl = extern struct {
     GSSetShaderResources: *const fn (*anyopaque, usize, usize, usize) callconv(win_cc) void,
     GSSetSamplers: *const fn (*anyopaque, usize, usize, usize) callconv(win_cc) void,
     OMSetRenderTargets: *const fn (*anyopaque, u32, ?[*]const ?*anyopaque, ?*anyopaque) callconv(win_cc) void,
-    OMSetRenderTargetsAndUnorderedAccessViews: *const fn (*anyopaque, usize, usize, usize, usize, usize, usize, usize, usize) callconv(win_cc) void,
+    OMSetRenderTargetsAndUnorderedAccessViews: *const fn (*anyopaque, u32, ?[*]const ?*anyopaque, ?*anyopaque, u32, u32, ?*const anyopaque, ?*const u32) callconv(win_cc) void,
     OMSetBlendState: *const fn (*anyopaque, ?*anyopaque, ?*const [4]f32, u32) callconv(win_cc) void,
     OMSetDepthStencilState: *const fn (*anyopaque, ?*anyopaque, u32) callconv(win_cc) void,
     SOSetTargets: *const fn (*anyopaque, usize, usize, usize) callconv(win_cc) void,
@@ -923,7 +956,7 @@ pub const ContextVtbl = extern struct {
     SetResourceMinLOD: *const fn (*anyopaque, usize, usize) callconv(win_cc) void,
     // 56..71
     GetResourceMinLOD: *const fn (*anyopaque, usize) callconv(win_cc) void,
-    ResolveSubresource: *const fn (*anyopaque, usize, usize, usize, usize, usize) callconv(win_cc) void,
+    ResolveSubresource: *const fn (*anyopaque, ?*anyopaque, u32, ?*anyopaque, u32, u32) callconv(win_cc) void,
     ExecuteCommandList: *const fn (*anyopaque, usize, usize) callconv(win_cc) void,
     HSSetShaderResources: *const fn (*anyopaque, usize, usize, usize) callconv(win_cc) void,
     HSSetShader: *const fn (*anyopaque, usize, usize, usize) callconv(win_cc) void,
@@ -1063,7 +1096,7 @@ const context_vtbl = ContextVtbl{
     .GSSetShaderResources = Context.noopArgs3,
     .GSSetSamplers = Context.noopArgs3,
     .OMSetRenderTargets = Context.omSetRenderTargets,
-    .OMSetRenderTargetsAndUnorderedAccessViews = Context.noopArgs8,
+    .OMSetRenderTargetsAndUnorderedAccessViews = Context.omSetRenderTargetsAndUavs,
     .OMSetBlendState = Context.omSetBlendState,
     .OMSetDepthStencilState = Context.omSetDepthStencilState,
     .SOSetTargets = Context.noopArgs3,
@@ -1086,7 +1119,7 @@ const context_vtbl = ContextVtbl{
     .GenerateMips = Context.noopArgs1,
     .SetResourceMinLOD = Context.noopArgs2,
     .GetResourceMinLOD = Context.noopArgs1,
-    .ResolveSubresource = Context.noopArgs5,
+    .ResolveSubresource = Context.resolveSubresource,
     .ExecuteCommandList = Context.noopArgs2,
     .HSSetShaderResources = Context.noopArgs3,
     .HSSetShader = Context.noopArgs3,
@@ -1327,6 +1360,51 @@ pub const VulkanBridgeSub = extern struct {
     fn flushForPresent(self_raw: *anyopaque, backbuffer_unk: ?*anyopaque) callconv(win_cc) void {
         onSwapChainBeforePresent(owner(self_raw), backbuffer_unk);
     }
+    fn getVulkanDevice(self_raw: *anyopaque, out_info: *abi.BittersVulkanDeviceInfo) callconv(win_cc) i32 {
+        const dev = owner(self_raw);
+        const gpu = dev.ensureGpuDevice() orelse {
+            out_info.* = .{};
+            return HResult.E_NOTIMPL;
+        };
+        if (!gpu.wsi_enabled or gpu.dev == null or gpu.queue == null) {
+            out_info.* = .{};
+            return HResult.E_NOTIMPL;
+        }
+        out_info.* = .{
+            .vk_instance = gpu.instance,
+            .vk_phys_dev = gpu.phys_dev,
+            .vk_device = gpu.dev,
+            .vk_queue = gpu.queue,
+            .queue_family_index = gpu.queue_family,
+        };
+        return HResult.S_OK;
+    }
+    fn presentToSwapchainImage(
+        self_raw: *anyopaque,
+        backbuffer_unk: ?*anyopaque,
+        dst_vk_image: u64,
+        dst_width: u32,
+        dst_height: u32,
+        wait_sem: u64,
+        signal_sem: u64,
+    ) callconv(win_cc) i32 {
+        const dev = owner(self_raw);
+        const gpu = dev.ensureGpuDevice() orelse return HResult.E_NOTIMPL;
+        const bb_raw = backbuffer_unk orelse return HResult.E_INVALIDARG;
+        const bb: *res.Texture2D = @ptrCast(@alignCast(bb_raw));
+        g_present_trace_n += 1;
+        if (gpu.presentBackbufferToImage(bb, dst_vk_image, dst_width, dst_height, wait_sem, signal_sem)) {
+            if (trace.enabled() and (g_present_trace_n <= 5 or (g_present_trace_n % 120) == 0)) {
+                const dc: u64 = if (dev.immediate_ctx) |c| c.draw_calls else 0;
+                const gdc: u64 = if (dev.immediate_ctx) |c| c.gpu_draws_executed else 0;
+                trace.log("bitters-present-gpu #{d}: {d}x{d}->{d}x{d} draws={d} gpu={d} flushes={d}\n", .{
+                    g_present_trace_n, bb.desc.Width, bb.desc.Height, dst_width, dst_height, dc, gdc, gpu.total_flushes,
+                });
+            }
+            return HResult.S_OK;
+        }
+        return HResult.E_FAIL;
+    }
 };
 
 const vulkan_bridge_vtbl = abi.IBittersVulkanBridgeVtbl{
@@ -1335,6 +1413,8 @@ const vulkan_bridge_vtbl = abi.IBittersVulkanBridgeVtbl{
     .Release = VulkanBridgeSub.release,
     .CreateBackbufferTexture = VulkanBridgeSub.createBackbufferTexture,
     .FlushForPresent = VulkanBridgeSub.flushForPresent,
+    .GetVulkanDevice = VulkanBridgeSub.getVulkanDevice,
+    .PresentToSwapchainImage = VulkanBridgeSub.presentToSwapchainImage,
 };
 
 pub const Device = extern struct {

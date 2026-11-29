@@ -17,6 +17,9 @@
 
 ---
 
+> [!NOTE]
+> **Developer's Note:** I started this project simply because I enjoy building things—it was never intended for, nor expected to see, widespread adoption. I built it as a gamer as personal insurance in case Valve ever steps away from Proton or Linux gaming. Because Proton's GPL and licensing constraints are difficult to work around, this stack is meant to serve as a cleaner, faster alternative.
+
 ## Overview
 
 **Bitters** is a from-scratch implementation of **DXGI**, **Direct3D 11**, **Direct3D 10**, **Direct3D 9**, and **Direct3D 8** on top of **Vulkan 1.4** (`VK_KHR_dynamic_rendering`, `VK_KHR_synchronization2`, `VK_EXT_graphics_pipeline_library`, and timeline semaphores).
@@ -38,6 +41,7 @@ Designed as the graphics translation layer for the **[Pisco](https://github.com/
 - **100% From-Scratch Zig Implementation**: Cross-compiles directly to Windows PE DLLs (`dxgi.dll`, `d3d11.dll`, `d3d10core.dll`, `d3d9.dll`, `d3d8.dll`) for `x86_64-windows`, `i386-windows`, and `aarch64-windows` using Zig's built-in cross-compiler — no MinGW/Meson container required.
 - **Vulkan 1.4-First Backend**: Targets modern Vulkan 1.4 features natively (`vkCmdBeginRendering`, `vkCmdPipelineBarrier2`, dynamic state 3, timeline semaphores, buffer device address, and descriptor updates) to minimize CPU overhead and pipeline hitching.
 - **Built-In Shader Compiler**: Translates Direct3D bytecode (**DXBC** Shader Model 4.0–5.1 and **DXSO** Shader Model 1.1–3.0) directly into validated **SPIR-V 1.6** with zero external LLVM or glslang runtime dependencies.
+- **Inlined Graphics Spec & Frontend Modules**: Houses **Soju** (Vulkan 1.4 & SPIR-V 1.6 bindings/headers replacing `Vulkan-Headers` & `SPIRV-Headers`) and **Schnapps** (reserved future GLSL frontend replacing unused `glslang`) — see [docs/INLINED_SUBSYSTEMS.md](docs/INLINED_SUBSYSTEMS.md).
 - **First-Class Vodka & Pisco Integration**: Built to pair seamlessly with Vodka's native Wayland WSI (`VK_KHR_win32_surface` → `VK_KHR_wayland_surface`) and dynamic Vulkan 1.4 dispatch bridge.
 
 ---

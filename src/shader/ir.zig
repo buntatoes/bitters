@@ -130,6 +130,11 @@ pub const IrOp = union(enum) {
     store_temp: struct { temp_reg: u32, value: ValueId },
 
     load_cbuffer: struct { binding_index: u32, vec4_index: u32 },
+    load_cbuffer_dynamic: struct { binding_index: u32, vec4_index: ValueId },
+    load_icb: struct { index: ValueId },
+    load_indexable_temp: struct { array_index: u32, elem_index: ValueId },
+    store_indexable_temp: struct { array_index: u32, elem_index: ValueId, value: ValueId },
+    bool_to_vec4f_mask: ValueId,
     sample_2d: struct { texture_binding: u32, sampler_binding: u32, coord: ValueId },
     sample_2d_lod: struct { texture_binding: u32, sampler_binding: u32, coord: ValueId, lod: ValueId },
     sample_2d_bias: struct { texture_binding: u32, sampler_binding: u32, coord: ValueId, bias: ValueId },
@@ -277,6 +282,11 @@ pub const BasicBlock = struct {
     }
 };
 
+pub const IndexableTempDecl = struct {
+    reg: u32,
+    count: u32,
+};
+
 pub const IrModule = struct {
     stage: ShaderStage,
     workgroup_size: [3]u32 = .{ 1, 1, 1 },
@@ -284,12 +294,16 @@ pub const IrModule = struct {
     uses_temp_slots: bool = false,
     io_vars: std.ArrayList(IoVar) = .empty,
     bindings: std.ArrayList(DescriptorBinding) = .empty,
+    icb_data: [][4]u32 = &.{},
+    indexable_temps: std.ArrayList(IndexableTempDecl) = .empty,
     values: std.ArrayList(IrInst) = .empty,
     blocks: std.ArrayList(BasicBlock) = .empty,
 
     pub fn deinit(self: *IrModule, allocator: std.mem.Allocator) void {
         self.io_vars.deinit(allocator);
         self.bindings.deinit(allocator);
+        if (self.icb_data.len > 0) allocator.free(self.icb_data);
+        self.indexable_temps.deinit(allocator);
         self.values.deinit(allocator);
         for (self.blocks.items) |*blk| blk.deinit(allocator);
         self.blocks.deinit(allocator);
@@ -516,6 +530,77 @@ const LowerCtx = struct {
         });
     }
 
+    fn safeMinCount(offset_raw: u32) u32 {
+        const signed: i32 = @bitCast(offset_raw);
+        if (signed < 0 or signed >= 4096) return 1;
+        return @as(u32, @intCast(signed)) + 1;
+    }
+
+    fn findOrCreateIndexableTemp(self: *LowerCtx, reg: u32, min_count: u32) !u32 {
+        const safe_count = @max(min_count, 1);
+        for (self.ir.indexable_temps.items, 0..) |*it, i| {
+            if (it.reg == reg) {
+                if (safe_count > it.count) it.count = safe_count;
+                return @intCast(i);
+            }
+        }
+        const idx: u32 = @intCast(self.ir.indexable_temps.items.len);
+        try self.ir.indexable_temps.append(self.allocator, .{ .reg = reg, .count = safe_count });
+        return idx;
+    }
+
+    fn ensureFragDepthIo(self: *LowerCtx) !u32 {
+        for (self.ir.io_vars.items, 0..) |io, i| {
+            if (io.direction == .output and io.builtin == .frag_depth) return @intCast(i);
+        }
+        const idx: u32 = @intCast(self.ir.io_vars.items.len);
+        try self.ir.io_vars.append(self.allocator, .{
+            .register = std.math.maxInt(u32) - 1,
+            .direction = .output,
+            .location = 0,
+            .builtin = .frag_depth,
+            .ty = Type.f32_ty,
+            .semantic_name = "SV_Depth",
+            .semantic_index = 0,
+        });
+        return idx;
+    }
+
+    fn readRelIndexU32(self: *LowerCtx, base_imm: u32, rel: dxbc.RelIndex) LowerError!ValueId {
+        if (!rel.present) {
+            return self.ir.emit(self.allocator, self.cur_block, Type.u32_ty, .{ .const_u32 = base_imm });
+        }
+        const vec_val: ValueId = switch (rel.operand_type) {
+            .temp => try self.readTemp(rel.reg),
+            .input => blk: {
+                const sub_op = dxbc.Operand{
+                    .operand_type = .input,
+                    .index_dim = 1,
+                    .indices = .{ rel.reg, 0, 0 },
+                };
+                break :blk try self.readSourceVec4Raw(sub_op);
+            },
+            .constant_buffer => blk: {
+                const b_idx = try self.findOrCreateBinding(.uniform_buffer, rel.reg, safeMinCount(rel.sub_index), 16);
+                break :blk try self.ir.emit(self.allocator, self.cur_block, Type.vec4f, .{
+                    .load_cbuffer = .{ .binding_index = b_idx, .vec4_index = rel.sub_index },
+                });
+            },
+            else => return error.UnsupportedOperand,
+        };
+        const lane_f = try self.ir.emit(self.allocator, self.cur_block, Type.f32_ty, .{
+            .extract = .{ .src = vec_val, .index = rel.component },
+        });
+        const dyn_u = try self.ir.emit(self.allocator, self.cur_block, Type.u32_ty, .{
+            .bitcast_f32_to_u32 = lane_f,
+        });
+        if (base_imm == 0) return dyn_u;
+        const base_c = try self.ir.emit(self.allocator, self.cur_block, Type.u32_ty, .{ .const_u32 = base_imm });
+        return self.ir.emit(self.allocator, self.cur_block, Type.u32_ty, .{
+            .uadd = .{ .lhs = dyn_u, .rhs = base_c },
+        });
+    }
+
     fn readSourceVec4Raw(self: *LowerCtx, op: dxbc.Operand) LowerError!ValueId {
         var base: ValueId = switch (op.operand_type) {
             .temp => try self.readTemp(op.indices[0]),
@@ -541,6 +626,10 @@ const LowerCtx = struct {
                     break :blk try self.ir.emit(self.allocator, self.cur_block, Type.vec4f, .{
                         .splat_f32_to_vec4 = as_f,
                     });
+                } else if (io_ty.eql(Type.bool_ty)) {
+                    break :blk try self.ir.emit(self.allocator, self.cur_block, Type.vec4f, .{
+                        .bool_to_vec4f_mask = loaded,
+                    });
                 } else if (io_ty.eql(Type.f32_ty)) {
                     break :blk try self.ir.emit(self.allocator, self.cur_block, Type.vec4f, .{
                         .splat_f32_to_vec4 = loaded,
@@ -559,12 +648,51 @@ const LowerCtx = struct {
             },
             .constant_buffer => blk: {
                 const slot = op.indices[0];
+                if (op.rel_indices[1].present) {
+                    const b_idx = try self.findOrCreateBinding(.uniform_buffer, slot, safeMinCount(op.indices[1]), 16);
+                    const idx_u = try self.readRelIndexU32(op.indices[1], op.rel_indices[1]);
+                    break :blk try self.ir.emit(self.allocator, self.cur_block, Type.vec4f, .{
+                        .load_cbuffer_dynamic = .{ .binding_index = b_idx, .vec4_index = idx_u },
+                    });
+                }
                 const vec4_idx = op.indices[1];
-                const b_idx = try self.findOrCreateBinding(.uniform_buffer, slot, vec4_idx + 1, 16);
+                const b_idx = try self.findOrCreateBinding(.uniform_buffer, slot, safeMinCount(vec4_idx), 16);
                 break :blk try self.ir.emit(self.allocator, self.cur_block, Type.vec4f, .{
                     .load_cbuffer = .{ .binding_index = b_idx, .vec4_index = vec4_idx },
                 });
             },
+            .immediate_constant_buffer => blk: {
+                const idx_u = try self.readRelIndexU32(op.indices[0], op.rel_indices[0]);
+                break :blk try self.ir.emit(self.allocator, self.cur_block, Type.vec4f, .{
+                    .load_icb = .{ .index = idx_u },
+                });
+            },
+            .indexable_temp => blk: {
+                const arr_idx = try self.findOrCreateIndexableTemp(op.indices[0], safeMinCount(op.indices[1]));
+                const idx_u = try self.readRelIndexU32(op.indices[1], op.rel_indices[1]);
+                break :blk try self.ir.emit(self.allocator, self.cur_block, Type.vec4f, .{
+                    .load_indexable_temp = .{ .array_index = arr_idx, .elem_index = idx_u },
+                });
+            },
+            .output => blk: {
+                const reg = op.indices[0];
+                const io_idx = try self.findOrCreateIo(.output, reg);
+                if (io_idx < self.out_regs.items.len and self.out_regs.items[io_idx] != INVALID_VALUE) {
+                    break :blk self.out_regs.items[io_idx];
+                }
+                break :blk try self.ir.emit(self.allocator, self.cur_block, Type.vec4f, .{
+                    .const_vec4f = .{ 0.0, 0.0, 0.0, 0.0 },
+                });
+            },
+            .input_coverage_mask => blk: {
+                const all_ones: f32 = @bitCast(@as(u32, 0xFFFF_FFFF));
+                break :blk try self.ir.emit(self.allocator, self.cur_block, Type.vec4f, .{
+                    .const_vec4f = .{ all_ones, all_ones, all_ones, all_ones },
+                });
+            },
+            .input_primitive_id => try self.ir.emit(self.allocator, self.cur_block, Type.vec4f, .{
+                .const_vec4f = .{ 0.0, 0.0, 0.0, 0.0 },
+            }),
             .immediate32 => try self.ir.emit(self.allocator, self.cur_block, Type.vec4f, .{
                 .const_vec4f = .{
                     op.immFloat(0),
@@ -744,6 +872,30 @@ const LowerCtx = struct {
                     .store_output = .{ .io_index = io_idx, .value = val },
                 });
             },
+            .indexable_temp => {
+                const arr_idx = try self.findOrCreateIndexableTemp(dst.indices[0], safeMinCount(dst.indices[1]));
+                const idx_u = try self.readRelIndexU32(dst.indices[1], dst.rel_indices[1]);
+                if (dst.write_mask != 0xF) {
+                    const prev = try self.ir.emit(self.allocator, self.cur_block, Type.vec4f, .{
+                        .load_indexable_temp = .{ .array_index = arr_idx, .elem_index = idx_u },
+                    });
+                    val = try self.ir.emit(self.allocator, self.cur_block, Type.vec4f, .{
+                        .write_mask_merge = .{ .dst = prev, .src = val, .mask = dst.write_mask },
+                    });
+                }
+                _ = try self.ir.emit(self.allocator, self.cur_block, Type.void_ty, .{
+                    .store_indexable_temp = .{ .array_index = arr_idx, .elem_index = idx_u, .value = val },
+                });
+            },
+            .output_depth, .output_depth_greater_equal, .output_depth_less_equal => {
+                const io_idx = try self.ensureFragDepthIo();
+                const depth_f = try self.ir.emit(self.allocator, self.cur_block, Type.f32_ty, .{
+                    .extract = .{ .src = val, .index = 0 },
+                });
+                _ = try self.ir.emit(self.allocator, self.cur_block, Type.void_ty, .{
+                    .store_output = .{ .io_index = io_idx, .value = depth_f },
+                });
+            },
             .null_reg => {},
             else => return error.UnsupportedOperand,
         }
@@ -770,6 +922,9 @@ pub fn lowerDxbcToIr(allocator: std.mem.Allocator, mod: *const dxbc.DxbcModule) 
     const stage = try mapStage(mod.version.program_type);
     var ir = IrModule{ .stage = stage };
     errdefer ir.deinit(allocator);
+    if (mod.icb_data.len > 0) {
+        ir.icb_data = try allocator.dupe([4]u32, mod.icb_data);
+    }
 
     // Pre-register signature inputs and outputs using exact DXBC register indices as Vulkan
     // locations so VS outputs <-> PS inputs and InputLayout ISGN registers always match 1:1.
@@ -916,6 +1071,10 @@ pub fn lowerDxbcToIr(allocator: std.mem.Allocator, mod: *const dxbc.DxbcModule) 
             },
             .dcl_temps => {
                 try ctx.ensureTempCount(inst.temp_count);
+                continue;
+            },
+            .dcl_indexable_temp => {
+                _ = try ctx.findOrCreateIndexableTemp(inst.indexable_temp_reg, inst.indexable_temp_count);
                 continue;
             },
             .dcl_thread_group => {
@@ -1744,7 +1903,7 @@ fn getConstF32(ir: *const IrModule, id: ValueId) ?f32 {
 
 fn isSideEffecting(op: IrOp) bool {
     return switch (op) {
-        .store_output, .store_temp, .store_structured, .store_raw, .demote => true,
+        .store_output, .store_temp, .store_indexable_temp, .store_structured, .store_raw, .demote => true,
         else => false,
     };
 }
@@ -1776,6 +1935,14 @@ fn markValueRefs(op: IrOp, worklist: *std.ArrayList(ValueId), live: []bool, allo
 
         .store_output => |s| try push(s.value, worklist, live, allocator),
         .store_temp => |s| try push(s.value, worklist, live, allocator),
+        .load_cbuffer_dynamic => |s| try push(s.vec4_index, worklist, live, allocator),
+        .load_icb => |s| try push(s.index, worklist, live, allocator),
+        .load_indexable_temp => |s| try push(s.elem_index, worklist, live, allocator),
+        .store_indexable_temp => |s| {
+            try push(s.elem_index, worklist, live, allocator);
+            try push(s.value, worklist, live, allocator);
+        },
+        .bool_to_vec4f_mask => |v| try push(v, worklist, live, allocator),
         .sample_2d => |s| try push(s.coord, worklist, live, allocator),
         .sample_2d_lod => |s| {
             try push(s.coord, worklist, live, allocator);

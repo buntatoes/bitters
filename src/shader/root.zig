@@ -177,3 +177,129 @@ test "End-to-end compileDxbcToSpirv for VS, PS, and CS" {
         try spirv.validateWithSpirvVal(allocator, spv, "e2e_cs");
     }
 }
+
+test "End-to-end compileDxbcToSpirv with dynamic cbuffer, ICB, indexable temp, and oDepth" {
+    const allocator = std.testing.allocator;
+    var words: std.ArrayList(u32) = .empty;
+    defer words.deinit(allocator);
+
+    // dcl_immediateConstantBuffer { {1,0,0,1}, {0,1,0,1} }
+    try words.append(allocator, @bitCast(dxbc.OpcodeToken{ .opcode = .customdata, .controls = 0, .length = 0 }));
+    try words.append(allocator, 10); // 2 header dwords + 2 * 4 data dwords
+    for ([8]f32{ 1.0, 0.0, 0.0, 1.0, 0.0, 1.0, 0.0, 1.0 }) |f| {
+        try words.append(allocator, @bitCast(f));
+    }
+
+    // dcl_constantbuffer cb0[8], dynamicIndexed
+    try words.append(allocator, dxbc.encodeOpcodeToken(.dcl_constantbuffer, 4, 1));
+    try dxbc.appendCbufferSrc(&words, allocator, 0, 8, dxbc.SWIZZLE_XYZW);
+
+    // dcl_temps 2
+    try words.append(allocator, dxbc.encodeOpcodeToken(.dcl_temps, 2, 0));
+    try words.append(allocator, 2);
+
+    // dcl_indexableTemp x0[4], 4
+    try words.append(allocator, dxbc.encodeOpcodeToken(.dcl_indexable_temp, 4, 0));
+    try words.appendSlice(allocator, &.{ 0, 4, 4 });
+
+    // mov r0.x, l(1)
+    {
+        const s = words.items.len;
+        try words.append(allocator, 0);
+        try dxbc.appendDstReg(&words, allocator, .temp, 0, 0x1);
+        try dxbc.appendImm1u(&words, allocator, 1);
+        words.items[s] = dxbc.encodeOpcodeToken(.mov, @intCast(words.items.len - s), 0);
+    }
+
+    // mov x0[r0.x], cb0[r0.x + 1]
+    {
+        const s = words.items.len;
+        try words.append(allocator, 0);
+        // dst: x0[r0.x] (index0=imm32 0, index1=relative r0.x)
+        try words.append(allocator, @bitCast(dxbc.OperandToken{
+            .num_components = .four,
+            .selection_mode = .mask,
+            .comp_sel = 0xF,
+            .operand_type = .indexable_temp,
+            .index_dim = 2,
+            .index0_repr = .immediate32,
+            .index1_repr = .relative,
+        }));
+        try words.append(allocator, 0);
+        try words.append(allocator, dxbc.encodeOperandToken(.temp, .four, .select1, 0, 1, false));
+        try words.append(allocator, 0);
+        // src: cb0[r0.x + 1] (index0=imm32 0, index1=immediate32_plus_relative 1 + r0.x)
+        try words.append(allocator, @bitCast(dxbc.OperandToken{
+            .num_components = .four,
+            .selection_mode = .swizzle,
+            .comp_sel = dxbc.SWIZZLE_XYZW,
+            .operand_type = .constant_buffer,
+            .index_dim = 2,
+            .index0_repr = .immediate32,
+            .index1_repr = .immediate32_plus_relative,
+        }));
+        try words.append(allocator, 0);
+        try words.append(allocator, 1);
+        try words.append(allocator, dxbc.encodeOperandToken(.temp, .four, .select1, 0, 1, false));
+        try words.append(allocator, 0);
+        words.items[s] = dxbc.encodeOpcodeToken(.mov, @intCast(words.items.len - s), 0);
+    }
+
+    // add o0, x0[r0.x], icb[r0.x]
+    {
+        const s = words.items.len;
+        try words.append(allocator, 0);
+        try dxbc.appendDstReg(&words, allocator, .output, 0, 0xF);
+        // src0: x0[r0.x]
+        try words.append(allocator, @bitCast(dxbc.OperandToken{
+            .num_components = .four,
+            .selection_mode = .swizzle,
+            .comp_sel = dxbc.SWIZZLE_XYZW,
+            .operand_type = .indexable_temp,
+            .index_dim = 2,
+            .index0_repr = .immediate32,
+            .index1_repr = .relative,
+        }));
+        try words.append(allocator, 0);
+        try words.append(allocator, dxbc.encodeOperandToken(.temp, .four, .select1, 0, 1, false));
+        try words.append(allocator, 0);
+        // src1: icb[r0.x]
+        try words.append(allocator, @bitCast(dxbc.OperandToken{
+            .num_components = .four,
+            .selection_mode = .swizzle,
+            .comp_sel = dxbc.SWIZZLE_XYZW,
+            .operand_type = .immediate_constant_buffer,
+            .index_dim = 1,
+            .index0_repr = .relative,
+        }));
+        try words.append(allocator, dxbc.encodeOperandToken(.temp, .four, .select1, 0, 1, false));
+        try words.append(allocator, 0);
+        words.items[s] = dxbc.encodeOpcodeToken(.add, @intCast(words.items.len - s), 0);
+    }
+
+    // mov oDepth, l(0.5)
+    {
+        const s = words.items.len;
+        try words.append(allocator, 0);
+        try words.append(allocator, dxbc.encodeOperandToken(.output_depth, .one, .mask, 0x1, 0, false));
+        try dxbc.appendImm1f(&words, allocator, 0.5);
+        words.items[s] = dxbc.encodeOpcodeToken(.mov, @intCast(words.items.len - s), 0);
+    }
+
+    try words.append(allocator, dxbc.encodeOpcodeToken(.ret, 1, 0));
+
+    const bin = try dxbc.buildTestDxbc(
+        allocator,
+        .pixel,
+        5,
+        0,
+        &.{.{ .semantic_name = "COLOR", .register = 0 }},
+        &.{.{ .semantic_name = "SV_Target", .system_value_type = .target, .register = 0 }},
+        words.items,
+    );
+    defer allocator.free(bin);
+
+    const spv = try compileDxbcToSpirv(allocator, bin);
+    defer allocator.free(spv);
+    try spirv.validateWithSpirvVal(allocator, spv, "e2e_dyn_cb_icb_xtemp_odepth");
+}

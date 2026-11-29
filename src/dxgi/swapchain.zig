@@ -164,8 +164,8 @@ pub const SwapChain = extern struct {
     vk_images: [8]vk.Image = @splat(vk.NULL_HANDLE),
     vk_cmd_pool: vk.CommandPool = vk.NULL_HANDLE,
     vk_fence: vk.Fence = vk.NULL_HANDLE,
-    vk_acquire_sem: vk.Semaphore = vk.NULL_HANDLE,
-    vk_present_sem: vk.Semaphore = vk.NULL_HANDLE,
+    vk_acquire_sems: [4]vk.Semaphore = @splat(vk.NULL_HANDLE),
+    vk_present_sems: [8]vk.Semaphore = @splat(vk.NULL_HANDLE),
     vk_mem_props: vk.PhysicalDeviceMemoryProperties = .{},
     backbuffer_unk: ?*abi.IUnknown = null,
     backbuffer_pixels_ptr: ?[*]const u8 = null,
@@ -175,6 +175,7 @@ pub const SwapChain = extern struct {
     present_flush_cb: ?*const fn (?*anyopaque, ?*anyopaque) void = null,
     present_flush_ctx: ?*anyopaque = null,
     owns_vk_device: bool = false,
+    shared_vk_device: bool = false,
 
     pub fn setPresentFlushHook(self: *SwapChain, cb: *const fn (?*anyopaque, ?*anyopaque) void, ctx: ?*anyopaque) void {
         self.present_flush_cb = cb;
@@ -339,6 +340,28 @@ pub const SwapChain = extern struct {
 
     fn initVulkanWsi(self: *SwapChain, queue_family: u32) void {
         const loader = self.vk_loader_ptr orelse return;
+        var eff_queue_family = queue_family;
+
+        // 0. Prefer sharing the D3D11/D3D10 GpuDevice's VkInstance/VkDevice/VkQueue so Present
+        //    can execute a zero-copy GPU-to-GPU vkCmdBlitImage directly onto the swapchain image.
+        if (self.vk_device == null) {
+            if (self.bridge) |br| {
+                var dev_info = abi.BittersVulkanDeviceInfo{};
+                if (HResult.succeeded(br.lpVtbl.GetVulkanDevice(br, &dev_info)) and
+                    dev_info.vk_instance != null and dev_info.vk_phys_dev != null and
+                    dev_info.vk_device != null and dev_info.vk_queue != null)
+                {
+                    self.vk_instance = dev_info.vk_instance;
+                    self.vk_phys_dev = dev_info.vk_phys_dev;
+                    self.vk_device = dev_info.vk_device;
+                    self.vk_queue = dev_info.vk_queue;
+                    self.owns_vk_device = false;
+                    self.shared_vk_device = true;
+                    eff_queue_family = dev_info.queue_family_index;
+                }
+            }
+        }
+
         const inst = self.vk_instance orelse return;
         const phys = self.vk_phys_dev orelse return;
 
@@ -351,7 +374,7 @@ pub const SwapChain = extern struct {
             if (loader.vkCreateDevice) |create_dev| {
                 const prio = [_]f32{1.0};
                 const qci = [_]vk.DeviceQueueCreateInfo{.{
-                    .queueFamilyIndex = queue_family,
+                    .queueFamilyIndex = eff_queue_family,
                     .queueCount = 1,
                     .pQueuePriorities = &prio,
                 }};
@@ -373,22 +396,33 @@ pub const SwapChain = extern struct {
                     self.owns_vk_device = true;
                     if (loader.vkGetDeviceQueue) |get_q| {
                         var q: vk.Queue = null;
-                        get_q(dev, queue_family, 0, &q);
+                        get_q(dev, eff_queue_family, 0, &q);
                         self.vk_queue = q;
                     }
-                    if (loader.vkCreateCommandPool) |ccp| {
-                        const cpci = vk.CommandPoolCreateInfo{ .flags = 2, .queueFamilyIndex = queue_family };
-                        _ = ccp(dev, &cpci, null, &self.vk_cmd_pool);
-                    }
-                    if (loader.vkCreateFence) |cf| {
-                        const fci = vk.FenceCreateInfo{};
-                        _ = cf(dev, &fci, null, &self.vk_fence);
-                    }
-                    if (loader.vkCreateSemaphore) |cs| {
-                        const sci = vk.SemaphoreCreateInfo{};
-                        _ = cs(dev, &sci, null, &self.vk_acquire_sem);
-                        _ = cs(dev, &sci, null, &self.vk_present_sem);
-                    }
+                }
+            }
+        }
+
+        if (self.vk_device) |dev| {
+            if (self.vk_cmd_pool == vk.NULL_HANDLE) {
+                if (loader.vkCreateCommandPool) |ccp| {
+                    const cpci = vk.CommandPoolCreateInfo{ .flags = 2, .queueFamilyIndex = eff_queue_family };
+                    _ = ccp(dev, &cpci, null, &self.vk_cmd_pool);
+                }
+            }
+            if (self.vk_fence == vk.NULL_HANDLE) {
+                if (loader.vkCreateFence) |cf| {
+                    const fci = vk.FenceCreateInfo{};
+                    _ = cf(dev, &fci, null, &self.vk_fence);
+                }
+            }
+            if (loader.vkCreateSemaphore) |cs| {
+                const sci = vk.SemaphoreCreateInfo{};
+                for (&self.vk_acquire_sems) |*sem| {
+                    if (sem.* == vk.NULL_HANDLE) _ = cs(dev, &sci, null, sem);
+                }
+                for (&self.vk_present_sems) |*sem| {
+                    if (sem.* == vk.NULL_HANDLE) _ = cs(dev, &sci, null, sem);
                 }
             }
         }
@@ -478,6 +512,9 @@ pub const SwapChain = extern struct {
             .oldSwapchain = self.vk_swapchain,
         };
 
+        if (self.vk_swapchain != vk.NULL_HANDLE) {
+            if (loader.vkDeviceWaitIdle) |wait| _ = wait(dev);
+        }
         var new_sc: vk.SwapchainKHR = vk.NULL_HANDLE;
         if (create_sc(dev, &sci, null, &new_sc) == .success and new_sc != vk.NULL_HANDLE) {
             if (self.vk_swapchain != vk.NULL_HANDLE) {
@@ -531,11 +568,13 @@ pub const SwapChain = extern struct {
                     if (self.vk_swapchain != vk.NULL_HANDLE) {
                         if (loader.vkDestroySwapchainKHR) |d| d(dev, self.vk_swapchain, null);
                     }
-                    if (self.vk_acquire_sem != vk.NULL_HANDLE) {
-                        if (loader.vkDestroySemaphore) |d| d(dev, self.vk_acquire_sem, null);
-                    }
-                    if (self.vk_present_sem != vk.NULL_HANDLE) {
-                        if (loader.vkDestroySemaphore) |d| d(dev, self.vk_present_sem, null);
+                    if (loader.vkDestroySemaphore) |d| {
+                        for (self.vk_acquire_sems) |sem| {
+                            if (sem != vk.NULL_HANDLE) d(dev, sem, null);
+                        }
+                        for (self.vk_present_sems) |sem| {
+                            if (sem != vk.NULL_HANDLE) d(dev, sem, null);
+                        }
                     }
                     if (self.vk_fence != vk.NULL_HANDLE) {
                         if (loader.vkDestroyFence) |d| d(dev, self.vk_fence, null);
@@ -602,7 +641,13 @@ pub const SwapChain = extern struct {
         return null;
     }
 
-    fn uploadBackbufferToSwapchainImage(self: *SwapChain, loader: *const vk_loader.Loader, img: vk.Image) bool {
+    fn uploadBackbufferToSwapchainImage(
+        self: *SwapChain,
+        loader: *const vk_loader.Loader,
+        img: vk.Image,
+        acq_sem: vk.Semaphore,
+        pres_sem: vk.Semaphore,
+    ) bool {
         const dev = self.vk_device orelse return false;
         const queue = self.vk_queue orelse return false;
         const px_ptr = self.backbuffer_pixels_ptr orelse return false;
@@ -688,13 +733,13 @@ pub const SwapChain = extern struct {
         if (loader.vkResetFences) |rf| _ = rf(dev, 1, @ptrCast(&self.vk_fence));
         const wait_stage = [_]u32{0x0000_1000}; // TRANSFER
         const submit = [_]vk.SubmitInfo{.{
-            .waitSemaphoreCount = if (self.vk_acquire_sem != vk.NULL_HANDLE) 1 else 0,
-            .pWaitSemaphores = if (self.vk_acquire_sem != vk.NULL_HANDLE) @ptrCast(&self.vk_acquire_sem) else null,
-            .pWaitDstStageMask = if (self.vk_acquire_sem != vk.NULL_HANDLE) &wait_stage else null,
+            .waitSemaphoreCount = if (acq_sem != vk.NULL_HANDLE) 1 else 0,
+            .pWaitSemaphores = if (acq_sem != vk.NULL_HANDLE) @ptrCast(&acq_sem) else null,
+            .pWaitDstStageMask = if (acq_sem != vk.NULL_HANDLE) &wait_stage else null,
             .commandBufferCount = 1,
             .pCommandBuffers = @ptrCast(&cmd_buf),
-            .signalSemaphoreCount = if (self.vk_present_sem != vk.NULL_HANDLE) 1 else 0,
-            .pSignalSemaphores = if (self.vk_present_sem != vk.NULL_HANDLE) @ptrCast(&self.vk_present_sem) else null,
+            .signalSemaphoreCount = if (pres_sem != vk.NULL_HANDLE) 1 else 0,
+            .pSignalSemaphores = if (pres_sem != vk.NULL_HANDLE) @ptrCast(&pres_sem) else null,
         }};
         if (q_submit(queue, 1, &submit, self.vk_fence) != .success) return false;
         _ = wait_fences(dev, 1, @ptrCast(&self.vk_fence), vk.TRUE, std.math.maxInt(u64));
@@ -705,31 +750,54 @@ pub const SwapChain = extern struct {
         const self = fromOpaque(self_raw);
         _ = flags;
 
-        if (self.present_flush_cb) |cb| {
-            cb(self.present_flush_ctx, self.backbuffer_unk);
-        }
-
         if (self.vk_loader_ptr) |loader| {
             if (self.vk_device != null and self.vk_queue != null and self.vk_swapchain != vk.NULL_HANDLE) {
+                const acq_sem = self.vk_acquire_sems[self.present_count % self.vk_acquire_sems.len];
                 var img_idx: u32 = self.current_image_index;
                 if (loader.vkAcquireNextImageKHR) |acq| {
-                    const acq_res = acq(self.vk_device, self.vk_swapchain, std.math.maxInt(u64), self.vk_acquire_sem, vk.NULL_HANDLE, &img_idx);
+                    const acq_res = acq(self.vk_device, self.vk_swapchain, std.math.maxInt(u64), acq_sem, vk.NULL_HANDLE, &img_idx);
                     if (acq_res == .error_out_of_date_khr) {
-                        self.recreateVkSwapchain(sync_interval);
+                        self.recreateVkSwapchain(0);
                         self.present_count +%= 1;
                         return HResult.S_OK;
                     }
                 }
+                const pres_sem = self.vk_present_sems[img_idx % self.vk_present_sems.len];
                 var uploaded = false;
                 if (img_idx < self.vk_images.len and self.vk_images[img_idx] != vk.NULL_HANDLE) {
-                    uploaded = self.uploadBackbufferToSwapchainImage(loader, self.vk_images[img_idx]);
+                    const dst_img = self.vk_images[img_idx];
+                    // Fast path: direct GPU-to-GPU blit on shared VkDevice (zero CPU readback / re-upload).
+                    if (self.shared_vk_device and self.bridge != null and self.backbuffer_unk != null) {
+                        const br = self.bridge.?;
+                        const hr = br.lpVtbl.PresentToSwapchainImage(
+                            br,
+                            self.backbuffer_unk,
+                            dst_img,
+                            self.desc1.Width,
+                            self.desc1.Height,
+                            acq_sem,
+                            pres_sem,
+                        );
+                        if (HResult.succeeded(hr)) {
+                            uploaded = true;
+                        }
+                    }
+                    // Fallback path: flush/readback to CPU and re-upload via staging buffer.
+                    if (!uploaded) {
+                        if (self.present_flush_cb) |cb| {
+                            cb(self.present_flush_ctx, self.backbuffer_unk);
+                        }
+                        uploaded = self.uploadBackbufferToSwapchainImage(loader, dst_img, acq_sem, pres_sem);
+                    }
+                } else if (self.present_flush_cb) |cb| {
+                    cb(self.present_flush_ctx, self.backbuffer_unk);
                 }
                 if (loader.vkQueuePresentKHR) |qp| {
                     const scs = [_]vk.SwapchainKHR{self.vk_swapchain};
                     const idxs = [_]u32{img_idx};
                     const pi = vk.PresentInfoKHR{
-                        .waitSemaphoreCount = if (uploaded and self.vk_present_sem != vk.NULL_HANDLE) 1 else 0,
-                        .pWaitSemaphores = if (uploaded and self.vk_present_sem != vk.NULL_HANDLE) @ptrCast(&self.vk_present_sem) else null,
+                        .waitSemaphoreCount = if (uploaded and pres_sem != vk.NULL_HANDLE) 1 else 0,
+                        .pWaitSemaphores = if (uploaded and pres_sem != vk.NULL_HANDLE) @ptrCast(&pres_sem) else null,
                         .swapchainCount = 1,
                         .pSwapchains = &scs,
                         .pImageIndices = &idxs,
@@ -740,9 +808,14 @@ pub const SwapChain = extern struct {
                     }
                 }
                 self.current_image_index = (img_idx + 1) % @max(self.image_count, 1);
+                self.present_count +%= 1;
+                return HResult.S_OK;
             }
         }
 
+        if (self.present_flush_cb) |cb| {
+            cb(self.present_flush_ctx, self.backbuffer_unk);
+        }
         self.present_count +%= 1;
         return HResult.S_OK;
     }
@@ -793,7 +866,7 @@ pub const SwapChain = extern struct {
         } else if (self.device_unk) |du| {
             if (self.backbuffer_unk != null) self.allocateBackbufferViaComDevice(du);
         }
-        self.recreateVkSwapchain(1);
+        self.recreateVkSwapchain(0);
         return HResult.S_OK;
     }
 

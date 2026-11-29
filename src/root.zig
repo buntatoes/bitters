@@ -8,6 +8,7 @@ const std = @import("std");
 pub const com = @import("com/abi.zig");
 pub const simd = @import("simd/root.zig");
 pub const vk = @import("vk/root.zig");
+pub const soju = @import("soju/root.zig");
 pub const shader = @import("shader/root.zig");
 pub const dxgi = @import("dxgi/root.zig");
 pub const d3d12 = @import("d3d12/root.zig");
@@ -48,6 +49,7 @@ pub fn isValidDxbcPrefix(bytes: []const u8) bool {
 test "Bitters core ABI constants, GUID equality, and DXBC header check" {
     std.testing.refAllDecls(@This());
     std.testing.refAllDecls(shader);
+    std.testing.refAllDecls(soju);
     std.testing.refAllDecls(d3d12);
     std.testing.refAllDecls(d3d10);
     std.testing.refAllDecls(d3d9);

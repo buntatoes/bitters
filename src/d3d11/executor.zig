@@ -14,12 +14,17 @@ const dxgi = @import("../dxgi/types.zig");
 const ir = @import("../shader/ir.zig");
 const d3d = @import("types.zig");
 const res = @import("resources.zig");
+const trace = @import("trace.zig");
 
 pub const MAX_BOUND_VBS = 16;
 pub const MAX_BOUND_CBS = 14;
 pub const MAX_BOUND_SRVS = 16;
-const MAX_DRAWS_PER_BATCH: u32 = 512;
-const DESCRIPTOR_POOL_MAX_SETS: u32 = 4096;
+const MAX_DRAWS_PER_BATCH: u32 = 4096;
+const DESCRIPTOR_POOL_MAX_SETS: u32 = 8192;
+const DYNAMIC_RING_SIZE: u64 = 32 * 1024 * 1024;
+const DYNAMIC_RING_FALLBACK_SIZE: u64 = 8 * 1024 * 1024;
+const DYNAMIC_RING_ALIGN: u64 = 256;
+const DYNAMIC_RING_HEADROOM: u64 = 2 * 1024 * 1024;
 
 pub const DrawState = struct {
     indexed: bool = false,
@@ -213,6 +218,7 @@ pub const GpuDevice = struct {
     dev: vk.Device = null,
     queue: vk.Queue = null,
     queue_family: u32 = 0,
+    wsi_enabled: bool = false,
     cmd_pool: vk.CommandPool = vk.NULL_HANDLE,
     frame_cmd: vk.CommandBuffer = null,
     fence: vk.Fence = vk.NULL_HANDLE,
@@ -221,8 +227,17 @@ pub const GpuDevice = struct {
     default_sampler: vk.Sampler = vk.NULL_HANDLE,
     vendor_profile: ?vk_vendor.VendorProfile = null,
 
+    // Persistent dynamic upload ring buffer (eliminates mid-frame GPU stalls on Map/UpdateSubresource)
+    ring_buf: vk.Buffer = vk.NULL_HANDLE,
+    ring_mem: vk.DeviceMemory = vk.NULL_HANDLE,
+    ring_mapped: ?[*]u8 = null,
+    ring_size: u64 = 0,
+    ring_offset: u64 = 0,
+
     // Frame batching state
     frame_active: bool = false,
+    frame_submitted: bool = false,
+    submit_epoch: u64 = 1,
     pending_draws: u32 = 0,
     frame_tracker: barriers.BarrierTracker,
     deferred_staging: std.ArrayListUnmanaged(TempBuffer) = .empty,
@@ -258,11 +273,21 @@ pub const GpuDevice = struct {
             .pEngineName = "Bitters",
             .apiVersion = vk.API_VERSION_1_3,
         };
-        const ici = vk.InstanceCreateInfo{ .pApplicationInfo = &app_info };
-        if (create_inst(&ici, null, &self.instance) != .success or self.instance == null) {
-            self.frame_tracker.deinit();
-            std.heap.page_allocator.destroy(self);
-            return null;
+        const inst_exts = [_][*:0]const u8{ "VK_KHR_surface", "VK_KHR_win32_surface" };
+        var has_surface_ext = true;
+        const ici_wsi = vk.InstanceCreateInfo{
+            .pApplicationInfo = &app_info,
+            .enabledExtensionCount = inst_exts.len,
+            .ppEnabledExtensionNames = &inst_exts,
+        };
+        if (create_inst(&ici_wsi, null, &self.instance) != .success or self.instance == null) {
+            has_surface_ext = false;
+            const ici = vk.InstanceCreateInfo{ .pApplicationInfo = &app_info };
+            if (create_inst(&ici, null, &self.instance) != .success or self.instance == null) {
+                self.frame_tracker.deinit();
+                std.heap.page_allocator.destroy(self);
+                return null;
+            }
         }
         ldr.loadInstanceFns(self.instance);
         self.loader = ldr;
@@ -296,14 +321,31 @@ pub const GpuDevice = struct {
             .synchronization2 = vk.TRUE,
             .dynamicRendering = vk.TRUE,
         };
-        const dci = vk.DeviceCreateInfo{
-            .pNext = &vk13,
-            .queueCreateInfoCount = 1,
-            .pQueueCreateInfos = &qci,
-        };
-        if (create_dev(self.phys_dev, &dci, null, &self.dev) != .success or self.dev == null) {
-            self.destroy();
-            return null;
+        const dev_exts = [_][*:0]const u8{"VK_KHR_swapchain"};
+        var dev_ok = false;
+        if (has_surface_ext) {
+            const dci_wsi = vk.DeviceCreateInfo{
+                .pNext = &vk13,
+                .queueCreateInfoCount = 1,
+                .pQueueCreateInfos = &qci,
+                .enabledExtensionCount = dev_exts.len,
+                .ppEnabledExtensionNames = &dev_exts,
+            };
+            if (create_dev(self.phys_dev, &dci_wsi, null, &self.dev) == .success and self.dev != null) {
+                self.wsi_enabled = true;
+                dev_ok = true;
+            }
+        }
+        if (!dev_ok) {
+            const dci = vk.DeviceCreateInfo{
+                .pNext = &vk13,
+                .queueCreateInfoCount = 1,
+                .pQueueCreateInfos = &qci,
+            };
+            if (create_dev(self.phys_dev, &dci, null, &self.dev) != .success or self.dev == null) {
+                self.destroy();
+                return null;
+            }
         }
         get_q(self.dev, 0, 0, &self.queue);
 
@@ -338,7 +380,61 @@ pub const GpuDevice = struct {
             _ = cs(self.dev, &sci, null, &self.default_sampler);
         }
 
+        self.initDynamicRing();
+
         return self;
+    }
+
+    fn initDynamicRing(self: *GpuDevice) void {
+        const create_buf = self.loader.vkCreateBuffer orelse return;
+        const get_req = self.loader.vkGetBufferMemoryRequirements orelse return;
+        const alloc_mem = self.loader.vkAllocateMemory orelse return;
+        const bind_buf = self.loader.vkBindBufferMemory orelse return;
+        const map_mem = self.loader.vkMapMemory orelse return;
+
+        const usage = vk.BufferUsageFlags.VERTEX_BUFFER |
+            vk.BufferUsageFlags.INDEX_BUFFER |
+            vk.BufferUsageFlags.UNIFORM_BUFFER |
+            vk.BufferUsageFlags.STORAGE_BUFFER |
+            vk.BufferUsageFlags.TRANSFER_SRC;
+        const host_flags = vk.MemoryPropertyFlags.HOST_VISIBLE | vk.MemoryPropertyFlags.HOST_COHERENT;
+
+        const sizes = [_]u64{ DYNAMIC_RING_SIZE, DYNAMIC_RING_FALLBACK_SIZE };
+        for (sizes) |try_sz| {
+            var buf: vk.Buffer = vk.NULL_HANDLE;
+            const bci = vk.BufferCreateInfo{ .size = try_sz, .usage = usage };
+            if (create_buf(self.dev, &bci, null, &buf) != .success or buf == vk.NULL_HANDLE) continue;
+
+            var req = vk.MemoryRequirements{};
+            get_req(self.dev, buf, &req);
+            const mt = findMemoryType(&self.mem_props, req.memoryTypeBits, host_flags) orelse {
+                if (self.loader.vkDestroyBuffer) |db| db(self.dev, buf, null);
+                continue;
+            };
+            var mem: vk.DeviceMemory = vk.NULL_HANDLE;
+            const mai = vk.MemoryAllocateInfo{ .allocationSize = req.size, .memoryTypeIndex = mt };
+            if (alloc_mem(self.dev, &mai, null, &mem) != .success or mem == vk.NULL_HANDLE) {
+                if (self.loader.vkDestroyBuffer) |db| db(self.dev, buf, null);
+                continue;
+            }
+            if (bind_buf(self.dev, buf, mem, 0) != .success) {
+                if (self.loader.vkDestroyBuffer) |db| db(self.dev, buf, null);
+                if (self.loader.vkFreeMemory) |fm| fm(self.dev, mem, null);
+                continue;
+            }
+            var mapped: ?*anyopaque = null;
+            if (map_mem(self.dev, mem, 0, try_sz, 0, &mapped) != .success or mapped == null) {
+                if (self.loader.vkDestroyBuffer) |db| db(self.dev, buf, null);
+                if (self.loader.vkFreeMemory) |fm| fm(self.dev, mem, null);
+                continue;
+            }
+            self.ring_buf = buf;
+            self.ring_mem = mem;
+            self.ring_mapped = @ptrCast(mapped.?);
+            self.ring_size = try_sz;
+            self.ring_offset = 0;
+            return;
+        }
     }
 
     fn createDescriptorPool(self: *GpuDevice) bool {
@@ -360,9 +456,22 @@ pub const GpuDevice = struct {
 
     pub fn destroy(self: *GpuDevice) void {
         if (self.frame_active) self.flushFrame();
+        self.waitSubmittedFrame();
         if (self.dev) |dev| {
             if (self.loader.vkDeviceWaitIdle) |wait| _ = wait(dev);
             self.reclaimDeferredStaging();
+            if (self.ring_mapped != null and self.ring_mem != vk.NULL_HANDLE) {
+                if (self.loader.vkUnmapMemory) |um| um(dev, self.ring_mem);
+                self.ring_mapped = null;
+            }
+            if (self.ring_buf != vk.NULL_HANDLE) {
+                if (self.loader.vkDestroyBuffer) |d| d(dev, self.ring_buf, null);
+                self.ring_buf = vk.NULL_HANDLE;
+            }
+            if (self.ring_mem != vk.NULL_HANDLE) {
+                if (self.loader.vkFreeMemory) |f| f(dev, self.ring_mem, null);
+                self.ring_mem = vk.NULL_HANDLE;
+            }
 
             var it = self.pipeline_cache.valueIterator();
             while (it.next()) |cp| {
@@ -491,9 +600,10 @@ pub const GpuDevice = struct {
             buf.vk_mapped = @ptrCast(mapped.?);
             buf.vk_capacity = needed;
             buf.gpu_dirty = true;
+            buf.vk_stale = true;
         }
 
-        if (buf.gpu_dirty) {
+        if (buf.gpu_dirty or buf.vk_stale) {
             if (buf.vk_mapped) |dst| {
                 const src = buf.slice();
                 const copy_n = @min(src.len, @as(usize, @intCast(buf.vk_capacity)));
@@ -503,8 +613,83 @@ pub const GpuDevice = struct {
                 }
             }
             buf.gpu_dirty = false;
+            buf.vk_stale = false;
         }
+        buf.last_use_epoch = self.submit_epoch;
         return buf.vk_buffer;
+    }
+
+    const RingSlice = struct {
+        buf: vk.Buffer,
+        offset: u64,
+        size: u64,
+    };
+
+    fn allocRingSlice(self: *GpuDevice, data: []const u8, min_size: u64) ?RingSlice {
+        const mapped = self.ring_mapped orelse return null;
+        if (self.ring_buf == vk.NULL_HANDLE or self.ring_size == 0) return null;
+        const size: u64 = @max(@max(@as(u64, data.len), min_size), 16);
+        const aligned_off = (self.ring_offset + (DYNAMIC_RING_ALIGN - 1)) & ~(DYNAMIC_RING_ALIGN - 1);
+        if (aligned_off + size > self.ring_size) return null;
+        const copy_n = @min(data.len, @as(usize, @intCast(size)));
+        if (copy_n > 0) @memcpy(mapped[@intCast(aligned_off)..][0..copy_n], data[0..copy_n]);
+        if (copy_n < size) @memset(mapped[@intCast(aligned_off + copy_n)..][0..@intCast(size - copy_n)], 0);
+        self.ring_offset = aligned_off + size;
+        return .{ .buf = self.ring_buf, .offset = aligned_off, .size = size };
+    }
+
+    const ResolvedBuffer = struct {
+        buffer: vk.Buffer,
+        base_offset: u64,
+        capacity: u64,
+    };
+
+    /// Resolves a D3D11 Buffer for a draw call in the active command buffer without causing mid-frame GPU stalls.
+    /// Static/clean buffers bind their persistent VkBuffer directly; dynamic or mid-frame updated buffers
+    /// sub-allocate a non-overlapping slice from the persistent frame ring buffer.
+    fn resolveBufferForDraw(self: *GpuDevice, buf: *res.Buffer) !ResolvedBuffer {
+        const epoch = self.submit_epoch;
+        const needed: u64 = @max(@as(u64, buf.desc.ByteWidth), 16);
+
+        if (!buf.gpu_dirty) {
+            if (buf.ring_epoch == epoch and self.ring_buf != vk.NULL_HANDLE) {
+                return .{ .buffer = self.ring_buf, .base_offset = buf.ring_offset, .capacity = buf.ring_len };
+            }
+            if (!buf.vk_stale and buf.vk_buffer != vk.NULL_HANDLE and buf.vk_capacity >= needed) {
+                buf.last_use_epoch = epoch;
+                return .{ .buffer = buf.vk_buffer, .base_offset = 0, .capacity = buf.vk_capacity };
+            }
+            const vk_b = try self.syncPersistentBuffer(buf);
+            return .{ .buffer = vk_b, .base_offset = 0, .capacity = buf.vk_capacity };
+        }
+
+        const in_flight = (buf.last_use_epoch == epoch);
+        const prefer_ring = in_flight or buf.desc.Usage == .DYNAMIC or (buf.desc.BindFlags & 0x04) != 0;
+        if (prefer_ring) {
+            if (self.allocRingSlice(buf.slice(), needed)) |sl| {
+                buf.ring_epoch = epoch;
+                buf.ring_offset = sl.offset;
+                buf.ring_len = sl.size;
+                buf.gpu_dirty = false;
+                buf.vk_stale = true;
+                return .{ .buffer = sl.buf, .base_offset = sl.offset, .capacity = sl.size };
+            }
+            if (in_flight) {
+                // Buffer already referenced this epoch and exceeds remaining ring capacity:
+                // allocate a one-shot host buffer reclaimed after frame submission.
+                const all_usage = vk.BufferUsageFlags.VERTEX_BUFFER |
+                    vk.BufferUsageFlags.INDEX_BUFFER |
+                    vk.BufferUsageFlags.UNIFORM_BUFFER |
+                    vk.BufferUsageFlags.STORAGE_BUFFER |
+                    vk.BufferUsageFlags.TRANSFER_SRC;
+                const tb = try self.createHostBuffer(all_usage, buf.slice(), needed);
+                try self.deferred_staging.append(std.heap.page_allocator, tb);
+                return .{ .buffer = tb.buf, .base_offset = 0, .capacity = tb.size };
+            }
+        }
+
+        const vk_b = try self.syncPersistentBuffer(buf);
+        return .{ .buffer = vk_b, .base_offset = 0, .capacity = buf.vk_capacity };
     }
 
     fn ensurePersistentImage(self: *GpuDevice, tex: *res.Texture2D, is_depth: bool, is_rt_target: bool) !void {
@@ -529,8 +714,7 @@ pub const GpuDevice = struct {
         const usage: u32 = if (is_depth)
             vk.ImageUsageFlags.DEPTH_STENCIL_ATTACHMENT
         else if (is_rt)
-            vk.ImageUsageFlags.COLOR_ATTACHMENT | vk.ImageUsageFlags.TRANSFER_SRC | vk.ImageUsageFlags.TRANSFER_DST |
-                (if ((tex.desc.BindFlags & 0x08) != 0) vk.ImageUsageFlags.SAMPLED else 0)
+            vk.ImageUsageFlags.COLOR_ATTACHMENT | vk.ImageUsageFlags.SAMPLED | vk.ImageUsageFlags.TRANSFER_SRC | vk.ImageUsageFlags.TRANSFER_DST
         else
             vk.ImageUsageFlags.SAMPLED | vk.ImageUsageFlags.TRANSFER_SRC | vk.ImageUsageFlags.TRANSFER_DST;
 
@@ -625,7 +809,11 @@ pub const GpuDevice = struct {
         const create_sh = self.loader.vkCreateShaderModule orelse return error.MissingVulkanFn;
         const smci = vk.ShaderModuleCreateInfo{ .codeSize = words.len * 4, .pCode = words.ptr };
         var mod: vk.ShaderModule = vk.NULL_HANDLE;
-        if (create_sh(self.dev, &smci, null, &mod) != .success) return error.VkShaderFailed;
+        const sh_res = create_sh(self.dev, &smci, null, &mod);
+        if (sh_res != .success) {
+            trace.log("bitters-vk: vkCreateShaderModule failed res={d} kind={s} words={d}\n", .{ @intFromEnum(sh_res), @tagName(sh.kind), words.len });
+            return error.VkShaderFailed;
+        }
         sh.vk_module = mod;
         return mod;
     }
@@ -653,7 +841,34 @@ pub const GpuDevice = struct {
         return self.default_sampler;
     }
 
+    fn resetDescriptorPool(self: *GpuDevice) void {
+        if (self.desc_sets_used == 0 or self.desc_pool == vk.NULL_HANDLE) return;
+        if (self.loader.vkResetDescriptorPool) |rdp| {
+            if (rdp(self.dev, self.desc_pool, 0) == .success) {
+                self.desc_sets_used = 0;
+                return;
+            }
+        }
+        if (self.loader.vkDestroyDescriptorPool) |ddp| ddp(self.dev, self.desc_pool, null);
+        self.desc_pool = vk.NULL_HANDLE;
+        _ = self.createDescriptorPool();
+    }
+
+    /// Waits for an asynchronously submitted frame (e.g. from GPU-to-GPU Present) and recycles its
+    /// staging buffers, dynamic upload ring, and descriptor pool before recording new commands.
+    pub fn waitSubmittedFrame(self: *GpuDevice) void {
+        if (!self.frame_submitted) return;
+        if (self.loader.vkWaitForFences) |wait_fences| {
+            _ = wait_fences(self.dev, 1, @ptrCast(&self.fence), vk.TRUE, std.math.maxInt(u64));
+        }
+        self.frame_submitted = false;
+        self.ring_offset = 0;
+        self.reclaimDeferredStaging();
+        self.resetDescriptorPool();
+    }
+
     fn ensureFrameActive(self: *GpuDevice) !void {
+        self.waitSubmittedFrame();
         if (self.frame_active) return;
         const begin_cb = self.loader.vkBeginCommandBuffer orelse return error.MissingVulkanFn;
         if (self.total_flushes > 0) {
@@ -669,7 +884,10 @@ pub const GpuDevice = struct {
 
     /// Submits the currently batched command buffer to the GPU and waits for completion.
     pub fn flushFrame(self: *GpuDevice) void {
-        if (!self.frame_active) return;
+        if (!self.frame_active) {
+            self.waitSubmittedFrame();
+            return;
+        }
         const end_cb = self.loader.vkEndCommandBuffer orelse return;
         const q_submit = self.loader.vkQueueSubmit orelse return;
         const wait_fences = self.loader.vkWaitForFences orelse return;
@@ -682,21 +900,307 @@ pub const GpuDevice = struct {
         }
 
         self.frame_active = false;
+        self.frame_submitted = false;
         self.pending_draws = 0;
         self.total_flushes += 1;
+        self.submit_epoch += 1;
+        self.ring_offset = 0;
         self.reclaimDeferredStaging();
+        self.resetDescriptorPool();
+    }
 
-        // Recycle descriptor pool after GPU idle fence wait so pool memory never exhausts.
-        if (self.desc_sets_used > 0) {
-            if (self.loader.vkDestroyDescriptorPool) |ddp| ddp(self.dev, self.desc_pool, null);
-            self.desc_pool = vk.NULL_HANDLE;
-            _ = self.createDescriptorPool();
+    fn uploadTextureData(self: *GpuDevice, tex: *res.Texture2D) !void {
+        const cmd_copy_b2i = self.loader.vkCmdCopyBufferToImage orelse return error.MissingVulkanFn;
+        const cmd_barrier2 = self.loader.vkCmdPipelineBarrier2 orelse return error.MissingVulkanFn;
+        const data = tex.slice();
+        if (data.len == 0) {
+            tex.gpu_dirty = false;
+            return;
         }
+
+        var src_buf: vk.Buffer = vk.NULL_HANDLE;
+        var src_off: u64 = 0;
+        if (data.len <= 4 * 1024 * 1024) {
+            if (self.allocRingSlice(data, data.len)) |sl| {
+                src_buf = sl.buf;
+                src_off = sl.offset;
+            }
+        }
+        if (src_buf == vk.NULL_HANDLE) {
+            const stg = try self.createHostBuffer(vk.BufferUsageFlags.TRANSFER_SRC, data, data.len);
+            try self.deferred_staging.append(std.heap.page_allocator, stg);
+            src_buf = stg.buf;
+            src_off = 0;
+        }
+
+        _ = try self.frame_tracker.transitionImage(tex.vk_image, vk.ImageAspectFlags.COLOR, .{
+            .layout = .transfer_dst_optimal,
+            .stage = vk.PipelineStageFlags2.COPY,
+            .access = vk.AccessFlags2.TRANSFER_WRITE,
+            .is_write = true,
+        });
+        self.frame_tracker.flush(self.frame_cmd, cmd_barrier2);
+        const region = [_]vk.BufferImageCopy{.{
+            .bufferOffset = src_off,
+            .imageExtent = .{ .width = tex.desc.Width, .height = tex.desc.Height, .depth = 1 },
+        }};
+        cmd_copy_b2i(self.frame_cmd, src_buf, tex.vk_image, .transfer_dst_optimal, 1, &region);
+        tex.gpu_dirty = false;
+        tex.vk_layout = .transfer_dst_optimal;
+    }
+
+    fn clearTextureIfPending(self: *GpuDevice, tex: *res.Texture2D) !void {
+        if (!tex.pending_clear) return;
+        const cmd_begin_rend = self.loader.vkCmdBeginRendering orelse return error.MissingVulkanFn;
+        const cmd_end_rend = self.loader.vkCmdEndRendering orelse return error.MissingVulkanFn;
+        const cmd_barrier2 = self.loader.vkCmdPipelineBarrier2 orelse return error.MissingVulkanFn;
+
+        try self.ensurePersistentImage(tex, false, true);
+        _ = try self.frame_tracker.transitionImage(tex.vk_image, vk.ImageAspectFlags.COLOR, .{
+            .layout = .color_attachment_optimal,
+            .stage = vk.PipelineStageFlags2.COLOR_ATTACHMENT_OUTPUT,
+            .access = vk.AccessFlags2.COLOR_ATTACHMENT_WRITE,
+            .is_write = true,
+        });
+        self.frame_tracker.flush(self.frame_cmd, cmd_barrier2);
+
+        const color_att = [_]vk.RenderingAttachmentInfo{.{
+            .imageView = tex.vk_view,
+            .imageLayout = .color_attachment_optimal,
+            .loadOp = .clear,
+            .storeOp = .store,
+            .clearValue = .{ .color = tex.clear_color },
+        }};
+        const rend_info = vk.RenderingInfo{
+            .renderArea = .{ .offset = .{ .x = 0, .y = 0 }, .extent = .{ .width = tex.desc.Width, .height = tex.desc.Height } },
+            .layerCount = 1,
+            .colorAttachmentCount = 1,
+            .pColorAttachments = &color_att,
+            .pDepthAttachment = null,
+        };
+        cmd_begin_rend(self.frame_cmd, &rend_info);
+        cmd_end_rend(self.frame_cmd);
+
+        tex.vk_layout = .color_attachment_optimal;
+        tex.pending_clear = false;
+        tex.has_contents = true;
+        tex.cpu_stale = true;
+        tex.gpu_dirty = false;
+    }
+
+    /// Direct GPU-to-GPU blit from a D3D11 backbuffer Texture2D into a Vulkan swapchain image,
+    /// submitting the entire frame + blit in a single async queue submit with zero CPU readback.
+    pub fn presentBackbufferToImage(
+        self: *GpuDevice,
+        bb: *res.Texture2D,
+        dst_img: vk.Image,
+        dst_w: u32,
+        dst_h: u32,
+        wait_sem: vk.Semaphore,
+        signal_sem: vk.Semaphore,
+    ) bool {
+        if (!self.wsi_enabled or dst_img == vk.NULL_HANDLE or dst_w == 0 or dst_h == 0) return false;
+        if (bb.desc.Width == 0 or bb.desc.Height == 0) return false;
+        const cmd_blit = self.loader.vkCmdBlitImage orelse return false;
+        const cmd_barrier2 = self.loader.vkCmdPipelineBarrier2 orelse return false;
+        const end_cb = self.loader.vkEndCommandBuffer orelse return false;
+        const q_submit = self.loader.vkQueueSubmit orelse return false;
+
+        self.ensureFrameActive() catch return false;
+        self.ensurePersistentImage(bb, false, true) catch return false;
+
+        if (bb.pending_clear) {
+            self.clearTextureIfPending(bb) catch return false;
+        } else if (bb.gpu_dirty and bb.has_contents) {
+            self.uploadTextureData(bb) catch return false;
+        } else if (bb.vk_layout == .undefined) {
+            bb.pending_clear = true;
+            bb.clear_color = .{ 0, 0, 0, 1 };
+            self.clearTextureIfPending(bb) catch return false;
+        }
+
+        _ = self.frame_tracker.transitionImage(bb.vk_image, vk.ImageAspectFlags.COLOR, .{
+            .layout = .transfer_src_optimal,
+            .stage = vk.PipelineStageFlags2.BLIT,
+            .access = vk.AccessFlags2.TRANSFER_READ,
+            .is_write = false,
+        }) catch return false;
+        self.frame_tracker.flush(self.frame_cmd, cmd_barrier2);
+
+        const dst_pre = [_]vk.ImageMemoryBarrier2{.{
+            .srcStageMask = vk.PipelineStageFlags2.TOP_OF_PIPE,
+            .srcAccessMask = vk.AccessFlags2.NONE,
+            .dstStageMask = vk.PipelineStageFlags2.BLIT,
+            .dstAccessMask = vk.AccessFlags2.TRANSFER_WRITE,
+            .oldLayout = .undefined,
+            .newLayout = .transfer_dst_optimal,
+            .image = dst_img,
+            .subresourceRange = .{ .aspectMask = vk.ImageAspectFlags.COLOR },
+        }};
+        const dep_pre = vk.DependencyInfo{
+            .imageMemoryBarrierCount = 1,
+            .pImageMemoryBarriers = &dst_pre,
+        };
+        cmd_barrier2(self.frame_cmd, &dep_pre);
+
+        const blit_region = [_]vk.ImageBlit{.{
+            .srcSubresource = .{ .aspectMask = vk.ImageAspectFlags.COLOR, .mipLevel = 0, .baseArrayLayer = 0, .layerCount = 1 },
+            .srcOffsets = .{
+                .{ .x = 0, .y = 0, .z = 0 },
+                .{ .x = @intCast(bb.desc.Width), .y = @intCast(bb.desc.Height), .z = 1 },
+            },
+            .dstSubresource = .{ .aspectMask = vk.ImageAspectFlags.COLOR, .mipLevel = 0, .baseArrayLayer = 0, .layerCount = 1 },
+            .dstOffsets = .{
+                .{ .x = 0, .y = 0, .z = 0 },
+                .{ .x = @intCast(dst_w), .y = @intCast(dst_h), .z = 1 },
+            },
+        }};
+        const filter: u32 = if (bb.desc.Width == dst_w and bb.desc.Height == dst_h) 0 else 1;
+        cmd_blit(self.frame_cmd, bb.vk_image, .transfer_src_optimal, dst_img, .transfer_dst_optimal, 1, &blit_region, filter);
+        bb.vk_layout = .transfer_src_optimal;
+
+        const dst_post = [_]vk.ImageMemoryBarrier2{.{
+            .srcStageMask = vk.PipelineStageFlags2.BLIT,
+            .srcAccessMask = vk.AccessFlags2.TRANSFER_WRITE,
+            .dstStageMask = vk.PipelineStageFlags2.BOTTOM_OF_PIPE,
+            .dstAccessMask = vk.AccessFlags2.NONE,
+            .oldLayout = .transfer_dst_optimal,
+            .newLayout = .present_src_khr,
+            .image = dst_img,
+            .subresourceRange = .{ .aspectMask = vk.ImageAspectFlags.COLOR },
+        }};
+        const dep_post = vk.DependencyInfo{
+            .imageMemoryBarrierCount = 1,
+            .pImageMemoryBarriers = &dst_post,
+        };
+        cmd_barrier2(self.frame_cmd, &dep_post);
+
+        _ = end_cb(self.frame_cmd);
+        if (self.loader.vkResetFences) |rf| _ = rf(self.dev, 1, @ptrCast(&self.fence));
+
+        const wait_stage = [_]u32{0x0000_1000}; // VK_PIPELINE_STAGE_TRANSFER_BIT
+        const submit = [_]vk.SubmitInfo{.{
+            .waitSemaphoreCount = if (wait_sem != vk.NULL_HANDLE) 1 else 0,
+            .pWaitSemaphores = if (wait_sem != vk.NULL_HANDLE) @ptrCast(&wait_sem) else null,
+            .pWaitDstStageMask = if (wait_sem != vk.NULL_HANDLE) &wait_stage else null,
+            .commandBufferCount = 1,
+            .pCommandBuffers = @ptrCast(&self.frame_cmd),
+            .signalSemaphoreCount = if (signal_sem != vk.NULL_HANDLE) 1 else 0,
+            .pSignalSemaphores = if (signal_sem != vk.NULL_HANDLE) @ptrCast(&signal_sem) else null,
+        }};
+        if (q_submit(self.queue, 1, &submit, self.fence) != .success) {
+            self.frame_active = false;
+            self.frame_submitted = false;
+            return false;
+        }
+
+        self.frame_active = false;
+        self.frame_submitted = true;
+        self.pending_draws = 0;
+        self.total_flushes += 1;
+        self.submit_epoch += 1;
+        return true;
+    }
+
+    /// Records a GPU-to-GPU blit copy between two uncompressed color Texture2D resources
+    /// without stalling or reading back to CPU memory.
+    pub fn copyTextureGpu(
+        self: *GpuDevice,
+        dst: *res.Texture2D,
+        src: *res.Texture2D,
+        dst_x: u32,
+        dst_y: u32,
+        src_x: u32,
+        src_y: u32,
+        copy_w: u32,
+        copy_h: u32,
+    ) bool {
+        if (copy_w == 0 or copy_h == 0) return false;
+        if (dst.desc.Usage == .STAGING or src.desc.Usage == .STAGING) return false;
+        const src_layout = d3d.formatRowPitchAndRows(src.desc.Format, src.desc.Width, src.desc.Height);
+        const dst_layout = d3d.formatRowPitchAndRows(dst.desc.Format, dst.desc.Width, dst.desc.Height);
+        if (src_layout.block_dim != 1 or dst_layout.block_dim != 1) return false;
+        if ((src.desc.BindFlags & 0x40) != 0 or (dst.desc.BindFlags & 0x40) != 0) return false; // skip DSV
+        const cmd_blit = self.loader.vkCmdBlitImage orelse return false;
+        const cmd_barrier2 = self.loader.vkCmdPipelineBarrier2 orelse return false;
+
+        self.ensureFrameActive() catch return false;
+        self.ensurePersistentImage(src, false, (src.desc.BindFlags & 0x20) != 0) catch return false;
+        self.ensurePersistentImage(dst, false, (dst.desc.BindFlags & 0x20) != 0) catch return false;
+
+        if (src.pending_clear) {
+            self.clearTextureIfPending(src) catch return false;
+        } else if (src.gpu_dirty and src.has_contents) {
+            self.uploadTextureData(src) catch return false;
+        }
+
+        const full_dst = (dst_x == 0 and dst_y == 0 and copy_w == dst.desc.Width and copy_h == dst.desc.Height);
+        if (!full_dst) {
+            if (dst.pending_clear) {
+                self.clearTextureIfPending(dst) catch return false;
+            } else if (dst.gpu_dirty and dst.has_contents) {
+                self.uploadTextureData(dst) catch return false;
+            }
+        }
+
+        _ = self.frame_tracker.transitionImage(src.vk_image, vk.ImageAspectFlags.COLOR, .{
+            .layout = .transfer_src_optimal,
+            .stage = vk.PipelineStageFlags2.BLIT,
+            .access = vk.AccessFlags2.TRANSFER_READ,
+            .is_write = false,
+        }) catch return false;
+        _ = self.frame_tracker.transitionImage(dst.vk_image, vk.ImageAspectFlags.COLOR, .{
+            .layout = .transfer_dst_optimal,
+            .stage = vk.PipelineStageFlags2.BLIT,
+            .access = vk.AccessFlags2.TRANSFER_WRITE,
+            .is_write = true,
+        }) catch return false;
+        self.frame_tracker.flush(self.frame_cmd, cmd_barrier2);
+
+        const region = [_]vk.ImageBlit{.{
+            .srcSubresource = .{ .aspectMask = vk.ImageAspectFlags.COLOR, .mipLevel = 0, .baseArrayLayer = 0, .layerCount = 1 },
+            .srcOffsets = .{
+                .{ .x = @intCast(src_x), .y = @intCast(src_y), .z = 0 },
+                .{ .x = @intCast(src_x + copy_w), .y = @intCast(src_y + copy_h), .z = 1 },
+            },
+            .dstSubresource = .{ .aspectMask = vk.ImageAspectFlags.COLOR, .mipLevel = 0, .baseArrayLayer = 0, .layerCount = 1 },
+            .dstOffsets = .{
+                .{ .x = @intCast(dst_x), .y = @intCast(dst_y), .z = 0 },
+                .{ .x = @intCast(dst_x + copy_w), .y = @intCast(dst_y + copy_h), .z = 1 },
+            },
+        }};
+        cmd_blit(self.frame_cmd, src.vk_image, .transfer_src_optimal, dst.vk_image, .transfer_dst_optimal, 1, &region, 0);
+        src.vk_layout = .transfer_src_optimal;
+        dst.vk_layout = .transfer_dst_optimal;
+        dst.pending_clear = false;
+        dst.has_contents = true;
+        dst.gpu_dirty = false;
+        dst.cpu_stale = true;
+        return true;
     }
 
     /// Ensures any batched GPU draws to `tex` are flushed and copies its VRAM contents into `tex.slice()`.
     pub fn readbackTextureToCpu(self: *GpuDevice, tex: *res.Texture2D) void {
-        if (!tex.cpu_stale and !self.frame_active) return;
+        if (!tex.cpu_stale and !self.frame_active and !self.frame_submitted) return;
+        if (tex.pending_clear) {
+            if (tex.desc.Format == .R8G8B8A8_UNORM or tex.desc.Format == .R8G8B8A8_UNORM_SRGB or tex.desc.Format == .R8G8B8A8_TYPELESS or
+                tex.desc.Format == .B8G8R8A8_UNORM or tex.desc.Format == .B8G8R8A8_UNORM_SRGB or tex.desc.Format == .B8G8R8A8_TYPELESS)
+            {
+                const r: u8 = @intFromFloat(std.math.clamp(tex.clear_color[0], 0.0, 1.0) * 255.0);
+                const g: u8 = @intFromFloat(std.math.clamp(tex.clear_color[1], 0.0, 1.0) * 255.0);
+                const b: u8 = @intFromFloat(std.math.clamp(tex.clear_color[2], 0.0, 1.0) * 255.0);
+                const a: u8 = @intFromFloat(std.math.clamp(tex.clear_color[3], 0.0, 1.0) * 255.0);
+                const is_bgra = tex.desc.Format == .B8G8R8A8_UNORM or tex.desc.Format == .B8G8R8A8_UNORM_SRGB or tex.desc.Format == .B8G8R8A8_TYPELESS;
+                const px: [4]u8 = if (is_bgra) .{ b, g, r, a } else .{ r, g, b, a };
+                const buf = tex.slice();
+                var i: usize = 0;
+                while (i + 4 <= buf.len) : (i += 4) {
+                    buf[i..][0..4].* = px;
+                }
+            }
+            tex.cpu_stale = false;
+            return;
+        }
         if (tex.vk_image == vk.NULL_HANDLE) {
             self.flushFrame();
             return;
@@ -771,7 +1275,10 @@ pub const GpuDevice = struct {
         const height = state.rtv_tex.desc.Height;
         if (width == 0 or height == 0) return;
 
-        if (self.pending_draws >= MAX_DRAWS_PER_BATCH or self.desc_sets_used >= DESCRIPTOR_POOL_MAX_SETS - 16) {
+        if (self.pending_draws >= MAX_DRAWS_PER_BATCH or
+            self.desc_sets_used >= DESCRIPTOR_POOL_MAX_SETS - 16 or
+            (self.ring_size > DYNAMIC_RING_HEADROOM and self.ring_size - self.ring_offset < DYNAMIC_RING_HEADROOM))
+        {
             self.flushFrame();
         }
 
@@ -790,7 +1297,6 @@ pub const GpuDevice = struct {
         const cmd_ib = self.loader.vkCmdBindIndexBuffer orelse return error.MissingVulkanFn;
         const cmd_draw = self.loader.vkCmdDraw orelse return error.MissingVulkanFn;
         const cmd_draw_idx = self.loader.vkCmdDrawIndexed orelse return error.MissingVulkanFn;
-        const cmd_copy_b2i = self.loader.vkCmdCopyBufferToImage orelse return error.MissingVulkanFn;
         const cmd_barrier2 = self.loader.vkCmdPipelineBarrier2 orelse return error.MissingVulkanFn;
 
         const vs_mod = try self.ensureShaderModule(state.vs);
@@ -798,21 +1304,25 @@ pub const GpuDevice = struct {
 
         try self.ensureFrameActive();
 
-        // 1. Sync persistent vertex & index buffers.
+        // 1. Sync persistent or dynamic ring vertex & index buffers.
         var bound_vb_handles: [MAX_BOUND_VBS]vk.Buffer = @splat(vk.NULL_HANDLE);
         var bound_vb_offs: [MAX_BOUND_VBS]u64 = @splat(0);
         var max_vb_slot: u32 = 0;
         for (0..MAX_BOUND_VBS) |s| {
             if (state.vbs[s]) |vb| {
-                bound_vb_handles[s] = try self.syncPersistentBuffer(vb);
-                bound_vb_offs[s] = state.vb_offsets[s];
+                const resolved = try self.resolveBufferForDraw(vb);
+                bound_vb_handles[s] = resolved.buffer;
+                bound_vb_offs[s] = resolved.base_offset + state.vb_offsets[s];
                 max_vb_slot = @intCast(s + 1);
             }
         }
         var vk_ib: vk.Buffer = vk.NULL_HANDLE;
+        var vk_ib_offset: u64 = 0;
         if (state.indexed) {
             const ib = state.ib orelse return error.MissingIndexBuffer;
-            vk_ib = try self.syncPersistentBuffer(ib);
+            const resolved = try self.resolveBufferForDraw(ib);
+            vk_ib = resolved.buffer;
+            vk_ib_offset = resolved.base_offset + state.ib_offset;
         }
 
         // 2. Sync persistent VS + PS CBs, SRV textures, and samplers with stage-separated bindings.
@@ -838,12 +1348,12 @@ pub const GpuDevice = struct {
         // Vertex Shader CBs (bindings 0..13)
         for (0..MAX_BOUND_CBS) |slot| {
             if (state.vs_cbs[slot]) |cb| {
-                const vk_cb = try self.syncPersistentBuffer(cb);
+                const resolved = try self.resolveBufferForDraw(cb);
                 cb_mask |= (@as(u32, 1) << @intCast(slot));
-                const off: u64 = @min(@as(u64, state.vs_cb_offsets[slot]), if (cb.vk_capacity > 16) cb.vk_capacity - 16 else 0);
-                const rem: u64 = cb.vk_capacity - off;
+                const off: u64 = @min(@as(u64, state.vs_cb_offsets[slot]), if (resolved.capacity > 16) resolved.capacity - 16 else 0);
+                const rem: u64 = resolved.capacity - off;
                 const rng: u64 = if (state.vs_cb_ranges[slot] > 0) @min(@as(u64, state.vs_cb_ranges[slot]), rem) else rem;
-                vs_cb_infos[slot] = .{ .buffer = vk_cb, .offset = off, .range = @max(rng, 16) };
+                vs_cb_infos[slot] = .{ .buffer = resolved.buffer, .offset = resolved.base_offset + off, .range = @max(rng, 16) };
                 const b = ir.BindingBase.cbuffer + @as(u32, @intCast(slot));
                 dsl_bindings[dsl_count] = .{
                     .binding = b,
@@ -862,12 +1372,12 @@ pub const GpuDevice = struct {
             }
             // Pixel Shader CBs (bindings 256..269)
             if (state.ps_cbs[slot]) |cb| {
-                const vk_cb = try self.syncPersistentBuffer(cb);
+                const resolved = try self.resolveBufferForDraw(cb);
                 cb_mask |= (@as(u32, 1) << @intCast(slot + 16));
-                const off: u64 = @min(@as(u64, state.ps_cb_offsets[slot]), if (cb.vk_capacity > 16) cb.vk_capacity - 16 else 0);
-                const rem: u64 = cb.vk_capacity - off;
+                const off: u64 = @min(@as(u64, state.ps_cb_offsets[slot]), if (resolved.capacity > 16) resolved.capacity - 16 else 0);
+                const rem: u64 = resolved.capacity - off;
                 const rng: u64 = if (state.ps_cb_ranges[slot] > 0) @min(@as(u64, state.ps_cb_ranges[slot]), rem) else rem;
-                ps_cb_infos[slot] = .{ .buffer = vk_cb, .offset = off, .range = @max(rng, 16) };
+                ps_cb_infos[slot] = .{ .buffer = resolved.buffer, .offset = resolved.base_offset + off, .range = @max(rng, 16) };
                 const b = ps_off + ir.BindingBase.cbuffer + @as(u32, @intCast(slot));
                 dsl_bindings[dsl_count] = .{
                     .binding = b,
@@ -899,22 +1409,10 @@ pub const GpuDevice = struct {
                         vs_srv_textures[slot] = tex;
                         srv_mask |= (@as(u32, 1) << @intCast(slot + 16));
 
-                        if (tex.gpu_dirty) {
-                            const stg = try self.createHostBuffer(vk.BufferUsageFlags.TRANSFER_SRC, tex.slice(), tex.slice().len);
-                            try self.deferred_staging.append(std.heap.page_allocator, stg);
-                            _ = try self.frame_tracker.transitionImage(tex.vk_image, vk.ImageAspectFlags.COLOR, .{
-                                .layout = .transfer_dst_optimal,
-                                .stage = vk.PipelineStageFlags2.COPY,
-                                .access = vk.AccessFlags2.TRANSFER_WRITE,
-                                .is_write = true,
-                            });
-                            self.frame_tracker.flush(self.frame_cmd, cmd_barrier2);
-                            const region = [_]vk.BufferImageCopy{.{
-                                .imageExtent = .{ .width = tex.desc.Width, .height = tex.desc.Height, .depth = 1 },
-                            }};
-                            cmd_copy_b2i(self.frame_cmd, stg.buf, tex.vk_image, .transfer_dst_optimal, 1, &region);
-                            tex.gpu_dirty = false;
-                            tex.vk_layout = .transfer_dst_optimal;
+                        if (tex.pending_clear) {
+                            try self.clearTextureIfPending(tex);
+                        } else if (tex.gpu_dirty) {
+                            try self.uploadTextureData(tex);
                         }
                         _ = try self.frame_tracker.transitionImage(tex.vk_image, vk.ImageAspectFlags.COLOR, .{
                             .layout = .shader_read_only_optimal,
@@ -960,22 +1458,10 @@ pub const GpuDevice = struct {
                         srv_textures[slot] = tex;
                         srv_mask |= (@as(u32, 1) << @intCast(slot));
 
-                        if (tex.gpu_dirty) {
-                            const stg = try self.createHostBuffer(vk.BufferUsageFlags.TRANSFER_SRC, tex.slice(), tex.slice().len);
-                            try self.deferred_staging.append(std.heap.page_allocator, stg);
-                            _ = try self.frame_tracker.transitionImage(tex.vk_image, vk.ImageAspectFlags.COLOR, .{
-                                .layout = .transfer_dst_optimal,
-                                .stage = vk.PipelineStageFlags2.COPY,
-                                .access = vk.AccessFlags2.TRANSFER_WRITE,
-                                .is_write = true,
-                            });
-                            self.frame_tracker.flush(self.frame_cmd, cmd_barrier2);
-                            const region = [_]vk.BufferImageCopy{.{
-                                .imageExtent = .{ .width = tex.desc.Width, .height = tex.desc.Height, .depth = 1 },
-                            }};
-                            cmd_copy_b2i(self.frame_cmd, stg.buf, tex.vk_image, .transfer_dst_optimal, 1, &region);
-                            tex.gpu_dirty = false;
-                            tex.vk_layout = .transfer_dst_optimal;
+                        if (tex.pending_clear) {
+                            try self.clearTextureIfPending(tex);
+                        } else if (tex.gpu_dirty) {
+                            try self.uploadTextureData(tex);
                         }
                         _ = try self.frame_tracker.transitionImage(tex.vk_image, vk.ImageAspectFlags.COLOR, .{
                             .layout = .shader_read_only_optimal,
@@ -1039,21 +1525,7 @@ pub const GpuDevice = struct {
         const rt_fmt: vk.Format = rt_iv.fmt;
 
         if (!state.rtv_tex.pending_clear and state.rtv_tex.gpu_dirty and state.rtv_tex.has_contents) {
-            const stg = try self.createHostBuffer(vk.BufferUsageFlags.TRANSFER_SRC, state.rtv_tex.slice(), state.rtv_tex.slice().len);
-            try self.deferred_staging.append(std.heap.page_allocator, stg);
-            _ = try self.frame_tracker.transitionImage(state.rtv_tex.vk_image, vk.ImageAspectFlags.COLOR, .{
-                .layout = .transfer_dst_optimal,
-                .stage = vk.PipelineStageFlags2.COPY,
-                .access = vk.AccessFlags2.TRANSFER_WRITE,
-                .is_write = true,
-            });
-            self.frame_tracker.flush(self.frame_cmd, cmd_barrier2);
-            const region = [_]vk.BufferImageCopy{.{
-                .imageExtent = .{ .width = width, .height = height, .depth = 1 },
-            }};
-            cmd_copy_b2i(self.frame_cmd, stg.buf, state.rtv_tex.vk_image, .transfer_dst_optimal, 1, &region);
-            state.rtv_tex.gpu_dirty = false;
-            state.rtv_tex.vk_layout = .transfer_dst_optimal;
+            try self.uploadTextureData(state.rtv_tex);
         }
 
         const has_depth = state.dsv_tex != null;
@@ -1201,7 +1673,11 @@ pub const GpuDevice = struct {
                 .layout = pipe_layout,
             }};
             var pipeline: vk.Pipeline = vk.NULL_HANDLE;
-            if (create_gp(self.dev, vk.NULL_HANDLE, 1, &gpci, null, @ptrCast(&pipeline)) != .success) return error.VkPipelineFailed;
+            const gp_res = create_gp(self.dev, vk.NULL_HANDLE, 1, &gpci, null, @ptrCast(&pipeline));
+            if (gp_res != .success) {
+                trace.log("bitters-vk: vkCreateGraphicsPipelines failed res={d} vs_len={d} ps_len={d}\n", .{ @intFromEnum(gp_res), state.vs.bytecode_len, state.ps.bytecode_len });
+                return error.VkPipelineFailed;
+            }
 
             const entry = CachedPipeline{ .dsl = dsl, .layout = pipe_layout, .pipeline = pipeline };
             try self.pipeline_cache.put(std.heap.page_allocator, pkey, entry);
@@ -1296,7 +1772,7 @@ pub const GpuDevice = struct {
         }
         if (state.indexed) {
             const idx_ty: vk.IndexType = if (state.ib_format == .R32_UINT) .uint32 else .uint16;
-            cmd_ib(self.frame_cmd, vk_ib, state.ib_offset, idx_ty);
+            cmd_ib(self.frame_cmd, vk_ib, vk_ib_offset, idx_ty);
             cmd_draw_idx(self.frame_cmd, state.count, state.instance_count, state.start, state.base_vertex, state.first_instance);
         } else {
             cmd_draw(self.frame_cmd, state.count, state.instance_count, state.start, state.first_instance);

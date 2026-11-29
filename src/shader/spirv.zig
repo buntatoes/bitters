@@ -37,6 +37,7 @@ pub const SpvOp = enum(u16) {
     constant_false = 42,
     constant = 43,
     constant_composite = 44,
+    constant_null = 46,
     function = 54,
     function_end = 56,
     variable = 59,
@@ -790,19 +791,71 @@ pub fn emitSpirv(allocator: std.mem.Allocator, ir_mod: *const ir.IrModule) ![]u3
     const temp_var_ids = try allocator.alloc(u32, if (ir_mod.uses_temp_slots) ir_mod.temp_count else 0);
     defer allocator.free(temp_var_ids);
 
+    // Prepare ICB constant array type/initializer (emitted as Function variable in entry block).
+    var icb_var_id: u32 = 0;
+    var icb_ptr_ty: u32 = 0;
+    var icb_const_id: u32 = 0;
+    if (ir_mod.icb_data.len > 0) {
+        if (ir_mod.icb_data.len > 16380) return error.OutOfMemory;
+        const icb_len = try em.getConstU32(@intCast(ir_mod.icb_data.len));
+        const icb_arr_ty = em.allocId();
+        try em.emitInst(&em.sec_types_globals, .type_array, &.{ icb_arr_ty, em.ty_vec4u, icb_len });
+        icb_ptr_ty = try em.getPtrType(.function, icb_arr_ty);
+
+        const elems = try allocator.alloc(u32, 2 + ir_mod.icb_data.len);
+        defer allocator.free(elems);
+        icb_const_id = em.allocId();
+        elems[0] = icb_arr_ty;
+        elems[1] = icb_const_id;
+        for (ir_mod.icb_data, 0..) |entry, i| {
+            elems[2 + i] = try em.getConstVec4u(entry);
+        }
+        try em.emitInst(&em.sec_types_globals, .constant_composite, elems);
+    }
+
+    // Prepare indexable temp arrays (`x#[N]`).
+    const idx_temp_var_ids = try allocator.alloc(u32, ir_mod.indexable_temps.items.len);
+    defer allocator.free(idx_temp_var_ids);
+    const idx_temp_ptr_tys = try allocator.alloc(u32, ir_mod.indexable_temps.items.len);
+    defer allocator.free(idx_temp_ptr_tys);
+    const idx_temp_null_ids = try allocator.alloc(u32, ir_mod.indexable_temps.items.len);
+    defer allocator.free(idx_temp_null_ids);
+    for (ir_mod.indexable_temps.items, 0..) |it, i| {
+        const cnt_c = try em.getConstU32(@max(it.count, 1));
+        const arr_ty = em.allocId();
+        try em.emitInst(&em.sec_types_globals, .type_array, &.{ arr_ty, em.ty_vec4f, cnt_c });
+        idx_temp_ptr_tys[i] = try em.getPtrType(.function, arr_ty);
+        idx_temp_null_ids[i] = em.allocId();
+        try em.emitInst(&em.sec_types_globals, .constant_null, &.{ arr_ty, idx_temp_null_ids[i] });
+    }
+
     try em.emitInst(&em.sec_func, .function, &.{ em.ty_void, main_fn_id, 0, em.ty_fn_void });
 
     for (ir_mod.blocks.items, 0..) |blk, b_idx| {
         try em.emitInst(&em.sec_func, .label, &.{block_labels[b_idx]});
 
         // SPIR-V rule: all Function storage class OpVariables MUST appear first in entry block.
-        if (b_idx == 0 and temp_var_ids.len > 0) {
-            const ptr_fn_v4 = try em.getPtrType(.function, em.ty_vec4f);
-            const zero_v4 = try em.getConstVec4f(.{ 0.0, 0.0, 0.0, 0.0 });
-            for (temp_var_ids) |*tv| {
-                tv.* = em.allocId();
+        if (b_idx == 0) {
+            if (temp_var_ids.len > 0) {
+                const ptr_fn_v4 = try em.getPtrType(.function, em.ty_vec4f);
+                const zero_v4 = try em.getConstVec4f(.{ 0.0, 0.0, 0.0, 0.0 });
+                for (temp_var_ids) |*tv| {
+                    tv.* = em.allocId();
+                    try em.emitInst(&em.sec_func, .variable, &.{
+                        ptr_fn_v4, tv.*, @intFromEnum(StorageClass.function), zero_v4,
+                    });
+                }
+            }
+            if (ir_mod.icb_data.len > 0) {
+                icb_var_id = em.allocId();
                 try em.emitInst(&em.sec_func, .variable, &.{
-                    ptr_fn_v4, tv.*, @intFromEnum(StorageClass.function), zero_v4,
+                    icb_ptr_ty, icb_var_id, @intFromEnum(StorageClass.function), icb_const_id,
+                });
+            }
+            for (idx_temp_var_ids, 0..) |*iv, i| {
+                iv.* = em.allocId();
+                try em.emitInst(&em.sec_func, .variable, &.{
+                    idx_temp_ptr_tys[i], iv.*, @intFromEnum(StorageClass.function), idx_temp_null_ids[i],
                 });
             }
         }
@@ -846,6 +899,62 @@ pub fn emitSpirv(allocator: std.mem.Allocator, ir_mod: *const ir.IrModule) ![]u3
                     });
                     const res = em.allocId();
                     try em.emitInst(&em.sec_func, .load, &.{ em.ty_vec4f, res, ptr });
+                    val_ids[vid] = res;
+                },
+                .load_cbuffer_dynamic => |lc| {
+                    const c0 = try em.getConstU32(0);
+                    const ptr_ty = try em.getPtrType(.uniform, em.ty_vec4f);
+                    const ptr = em.allocId();
+                    try em.emitInst(&em.sec_func, .access_chain, &.{
+                        ptr_ty, ptr, binding_res[lc.binding_index].var_id, c0, val_ids[lc.vec4_index],
+                    });
+                    const res = em.allocId();
+                    try em.emitInst(&em.sec_func, .load, &.{ em.ty_vec4f, res, ptr });
+                    val_ids[vid] = res;
+                },
+                .load_icb => |li| {
+                    if (icb_var_id == 0) {
+                        val_ids[vid] = try em.getConstVec4f(.{ 0.0, 0.0, 0.0, 0.0 });
+                    } else {
+                        const ptr_ty = try em.getPtrType(.function, em.ty_vec4u);
+                        const ptr = em.allocId();
+                        try em.emitInst(&em.sec_func, .access_chain, &.{
+                            ptr_ty, ptr, icb_var_id, val_ids[li.index],
+                        });
+                        const raw_u = em.allocId();
+                        try em.emitInst(&em.sec_func, .load, &.{ em.ty_vec4u, raw_u, ptr });
+                        const res = em.allocId();
+                        try em.emitInst(&em.sec_func, .bitcast, &.{ em.ty_vec4f, res, raw_u });
+                        val_ids[vid] = res;
+                    }
+                },
+                .load_indexable_temp => |lt| {
+                    const ptr_ty = try em.getPtrType(.function, em.ty_vec4f);
+                    const ptr = em.allocId();
+                    try em.emitInst(&em.sec_func, .access_chain, &.{
+                        ptr_ty, ptr, idx_temp_var_ids[lt.array_index], val_ids[lt.elem_index],
+                    });
+                    const res = em.allocId();
+                    try em.emitInst(&em.sec_func, .load, &.{ em.ty_vec4f, res, ptr });
+                    val_ids[vid] = res;
+                },
+                .store_indexable_temp => |st| {
+                    const ptr_ty = try em.getPtrType(.function, em.ty_vec4f);
+                    const ptr = em.allocId();
+                    try em.emitInst(&em.sec_func, .access_chain, &.{
+                        ptr_ty, ptr, idx_temp_var_ids[st.array_index], val_ids[st.elem_index],
+                    });
+                    try em.emitInst(&em.sec_func, .store, &.{ ptr, val_ids[st.value] });
+                },
+                .bool_to_vec4f_mask => |bv| {
+                    const ones = try em.getConstU32(0xFFFF_FFFF);
+                    const zeros = try em.getConstU32(0);
+                    const sel_u = em.allocId();
+                    try em.emitInst(&em.sec_func, .select, &.{ em.ty_u32, sel_u, val_ids[bv], ones, zeros });
+                    const as_f = em.allocId();
+                    try em.emitInst(&em.sec_func, .bitcast, &.{ em.ty_f32, as_f, sel_u });
+                    const res = em.allocId();
+                    try em.emitInst(&em.sec_func, .composite_construct, &.{ em.ty_vec4f, res, as_f, as_f, as_f, as_f });
                     val_ids[vid] = res;
                 },
                 .sample_2d => |s| {

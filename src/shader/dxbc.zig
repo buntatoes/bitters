@@ -333,6 +333,7 @@ pub const Opcode = enum(u11) {
     mad = 50,
     min = 51,
     max = 52,
+    customdata = 53,
     mov = 54,
     movc = 55,
     mul = 56,
@@ -379,6 +380,7 @@ pub const Opcode = enum(u11) {
     dcl_output_sgv = 102,
     dcl_output_siv = 103,
     dcl_temps = 104,
+    dcl_indexable_temp = 105,
     dcl_global_flags = 106,
     deriv_rtx_coarse = 122,
     deriv_rtx_fine = 123,
@@ -506,10 +508,14 @@ pub const OperandType = enum(u8) {
     input_primitive_id = 11,
     output_depth = 12,
     null_reg = 13,
+    input_coverage_mask = 15,
     unordered_access_view = 30, // u#
     input_thread_id = 32, // vThreadID (SV_DispatchThreadID)
     input_thread_group_id = 33, // vThreadGroupID
     input_thread_id_in_group = 34, // vThreadIDInGroup
+    input_thread_id_in_group_flattened = 36,
+    output_depth_greater_equal = 38,
+    output_depth_less_equal = 39,
     _,
 };
 
@@ -564,6 +570,15 @@ pub const ExtendedOperandToken = packed struct(u32) {
     extended: bool = false,
 };
 
+/// Compact non-recursive descriptor for a relative index sub-operand (e.g. `r0.x` in `cb0[r0.x + 1]`).
+pub const RelIndex = struct {
+    present: bool = false,
+    operand_type: OperandType = .temp,
+    reg: u32 = 0,
+    sub_index: u32 = 0,
+    component: u2 = 0,
+};
+
 /// Decoded instruction operand.
 pub const Operand = struct {
     operand_type: OperandType = .null_reg,
@@ -573,6 +588,7 @@ pub const Operand = struct {
     swizzle: [4]u2 = .{ 0, 1, 2, 3 },
     index_dim: u2 = 0,
     indices: [3]u32 = .{ 0, 0, 0 },
+    rel_indices: [3]RelIndex = @splat(.{}),
     imm32: [4]u32 = .{ 0, 0, 0, 0 },
     neg: bool = false,
     abs: bool = false,
@@ -592,6 +608,9 @@ pub const Instruction = struct {
     resource_return_type: [4]u4 = .{ 0, 0, 0, 0 },
     cb_dynamic_indexed: bool = false,
     temp_count: u32 = 0,
+    indexable_temp_reg: u32 = 0,
+    indexable_temp_count: u32 = 0,
+    indexable_temp_components: u32 = 4,
     thread_group_size: [3]u32 = .{ 1, 1, 1 },
     structured_stride: u32 = 0,
     sys_val_name: SystemValueType = .undefined,
@@ -610,11 +629,13 @@ pub const DxbcModule = struct {
     inputs: []SignatureElement,
     outputs: []SignatureElement,
     instructions: []Instruction,
+    icb_data: [][4]u32 = &.{},
 
     pub fn deinit(self: *DxbcModule, allocator: std.mem.Allocator) void {
         allocator.free(self.inputs);
         allocator.free(self.outputs);
         allocator.free(self.instructions);
+        if (self.icb_data.len > 0) allocator.free(self.icb_data);
         self.* = undefined;
     }
 };
@@ -623,6 +644,48 @@ fn readDword(data: []const u8, dword_idx: usize) ParseError!u32 {
     const byte_off = dword_idx * 4;
     if (byte_off + 4 > data.len) return error.UnexpectedEndOfStream;
     return std.mem.readInt(u32, data[byte_off..][0..4], .little);
+}
+
+fn decodeRelIndex(data: []const u8, cursor: *usize, end_dword: usize) ParseError!RelIndex {
+    if (cursor.* >= end_dword) return error.UnexpectedEndOfStream;
+    const sub_tok: OperandToken = @bitCast(try readDword(data, cursor.*));
+    cursor.* += 1;
+
+    var ext = sub_tok.extended;
+    while (ext) {
+        if (cursor.* >= end_dword) return error.UnexpectedEndOfStream;
+        const ext_tok: ExtendedOperandToken = @bitCast(try readDword(data, cursor.*));
+        cursor.* += 1;
+        ext = ext_tok.extended;
+    }
+
+    var rel = RelIndex{
+        .present = true,
+        .operand_type = sub_tok.operand_type,
+        .component = sub_tok.swizzle()[0],
+    };
+
+    var dim: usize = 0;
+    while (dim < sub_tok.index_dim) : (dim += 1) {
+        const val: u32 = switch (sub_tok.indexRepr(dim)) {
+            .immediate32 => blk: {
+                if (cursor.* >= end_dword) return error.UnexpectedEndOfStream;
+                const v = try readDword(data, cursor.*);
+                cursor.* += 1;
+                break :blk v;
+            },
+            .immediate64 => blk: {
+                if (cursor.* + 1 >= end_dword) return error.UnexpectedEndOfStream;
+                const v = try readDword(data, cursor.*);
+                cursor.* += 2;
+                break :blk v;
+            },
+            else => return error.UnsupportedOperand,
+        };
+        if (dim == 0) rel.reg = val else if (dim == 1) rel.sub_index = val;
+    }
+
+    return rel;
 }
 
 fn decodeOperand(data: []const u8, cursor: *usize, end_dword: usize) ParseError!Operand {
@@ -685,6 +748,22 @@ fn decodeOperand(data: []const u8, cursor: *usize, end_dword: usize) ParseError!
                 op.indices[dim] = try readDword(data, cursor.*);
                 cursor.* += 2;
             },
+            .relative => {
+                op.indices[dim] = 0;
+                op.rel_indices[dim] = try decodeRelIndex(data, cursor, end_dword);
+            },
+            .immediate32_plus_relative => {
+                if (cursor.* >= end_dword) return error.UnexpectedEndOfStream;
+                op.indices[dim] = try readDword(data, cursor.*);
+                cursor.* += 1;
+                op.rel_indices[dim] = try decodeRelIndex(data, cursor, end_dword);
+            },
+            .immediate64_plus_relative => {
+                if (cursor.* + 1 >= end_dword) return error.UnexpectedEndOfStream;
+                op.indices[dim] = try readDword(data, cursor.*);
+                cursor.* += 2;
+                op.rel_indices[dim] = try decodeRelIndex(data, cursor, end_dword);
+            },
             else => return error.UnsupportedOperand,
         }
     }
@@ -718,10 +797,33 @@ pub fn decodeModule(allocator: std.mem.Allocator, bytes: []const u8) ParseError!
 
     var insts: std.ArrayList(Instruction) = .empty;
     errdefer insts.deinit(allocator);
+    var icb_entries: std.ArrayList([4]u32) = .empty;
+    errdefer icb_entries.deinit(allocator);
 
     var pc: usize = 2;
     while (pc < total_dwords) {
-        const op_tok: OpcodeToken = @bitCast(try readDword(shader_chunk.data, pc));
+        const raw_op = try readDword(shader_chunk.data, pc);
+        const op_tok: OpcodeToken = @bitCast(raw_op);
+        if (op_tok.opcode == .customdata) {
+            if (pc + 1 >= total_dwords) return error.UnexpectedEndOfStream;
+            const custom_len: usize = try readDword(shader_chunk.data, pc + 1);
+            if (custom_len < 2 or pc + custom_len > total_dwords) return error.InvalidInstructionLength;
+            const custom_class: u32 = raw_op >> 11;
+            if (custom_class == 0) {
+                // D3D10_SB_CUSTOMDATA_DCL_IMMEDIATE_CONSTANT_BUFFER: groups of 4 dwords.
+                var d: usize = pc + 2;
+                while (d + 4 <= pc + custom_len) : (d += 4) {
+                    try icb_entries.append(allocator, .{
+                        try readDword(shader_chunk.data, d),
+                        try readDword(shader_chunk.data, d + 1),
+                        try readDword(shader_chunk.data, d + 2),
+                        try readDword(shader_chunk.data, d + 3),
+                    });
+                }
+            }
+            pc += custom_len;
+            continue;
+        }
         const inst_len: usize = op_tok.length;
         if (inst_len == 0 or pc + inst_len > total_dwords) return error.InvalidInstructionLength;
 
@@ -753,6 +855,13 @@ pub fn decodeModule(allocator: std.mem.Allocator, bytes: []const u8) ParseError!
                 if (cursor >= inst_end) return error.UnexpectedEndOfStream;
                 inst.temp_count = try readDword(shader_chunk.data, cursor);
                 cursor += 1;
+            },
+            .dcl_indexable_temp => {
+                if (cursor + 3 > inst_end) return error.UnexpectedEndOfStream;
+                inst.indexable_temp_reg = try readDword(shader_chunk.data, cursor);
+                inst.indexable_temp_count = try readDword(shader_chunk.data, cursor + 1);
+                inst.indexable_temp_components = try readDword(shader_chunk.data, cursor + 2);
+                cursor += 3;
             },
             .dcl_thread_group => {
                 if (cursor + 3 > inst_end) return error.UnexpectedEndOfStream;
@@ -811,6 +920,7 @@ pub fn decodeModule(allocator: std.mem.Allocator, bytes: []const u8) ParseError!
         .inputs = inputs,
         .outputs = outputs,
         .instructions = try insts.toOwnedSlice(allocator),
+        .icb_data = try icb_entries.toOwnedSlice(allocator),
     };
 }
 

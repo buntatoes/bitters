@@ -145,7 +145,12 @@ pub const Buffer = extern struct {
     vk_mem: vk.DeviceMemory = vk.NULL_HANDLE,
     vk_mapped: ?[*]u8 = null,
     vk_capacity: u64 = 0,
+    last_use_epoch: u64 = 0,
+    ring_epoch: u64 = 0,
+    ring_offset: u64 = 0,
+    ring_len: u64 = 0,
     gpu_dirty: bool = true,
+    vk_stale: bool = true,
     data_ptr: ?[*]u8 = null,
     data_len: usize = 0,
 
@@ -650,8 +655,22 @@ pub const Shader = extern struct {
             if (shader_compiler.compileDxbcToSpirv(std.heap.page_allocator, bytecode)) |words| {
                 spv_ptr = words.ptr;
                 spv_len = words.len;
+                trace.log("bitters-shader: ok kind={s} len={d} spv_words={d}\n", .{ @tagName(kind), bytecode.len, words.len });
             } else |err| {
-                trace.log("bitters-shader: compileDxbcToSpirv failed ({s}) kind={s} len={d}\n", .{ @errorName(err), @tagName(kind), bytecode.len });
+                if (trace.enabled()) {
+                    var stage_name: []const u8 = "dxbc";
+                    if (shader_compiler.dxbc.decodeModule(std.heap.page_allocator, bytecode)) |decoded_val| {
+                        var decoded = decoded_val;
+                        defer decoded.deinit(std.heap.page_allocator);
+                        stage_name = "ir";
+                        if (shader_compiler.ir.lowerDxbcToIr(std.heap.page_allocator, &decoded)) |ir_val| {
+                            var ir_mod = ir_val;
+                            defer ir_mod.deinit(std.heap.page_allocator);
+                            stage_name = "opt/spirv";
+                        } else |_| {}
+                    } else |_| {}
+                    trace.log("bitters-shader: compileDxbcToSpirv failed ({s}) stage={s} kind={s} len={d}\n", .{ @errorName(err), stage_name, @tagName(kind), bytecode.len });
+                }
             }
         }
 

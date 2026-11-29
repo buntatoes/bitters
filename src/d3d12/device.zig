@@ -2789,6 +2789,13 @@ pub const CommandQueue12 = struct {
             if (self.device.vk_ctx.loader.vkQueueWaitIdle) |f| _ = f(self.device.vk_ctx.queue);
         }
     }
+    fn bridgeGetVulkanDevice(_: *anyopaque, out_info: *abi.BittersVulkanDeviceInfo) callconv(win_cc) i32 {
+        out_info.* = .{};
+        return HResult.E_NOTIMPL;
+    }
+    fn bridgePresentToSwapchainImage(_: *anyopaque, _: ?*anyopaque, _: u64, _: u32, _: u32, _: u64, _: u64) callconv(win_cc) i32 {
+        return HResult.E_NOTIMPL;
+    }
 
     fn noopUpdateTile(_: *anyopaque, _: ?*anyopaque, _: u32, _: ?*const anyopaque, _: ?*const anyopaque, _: ?*anyopaque, _: u32, _: ?*const anyopaque, _: ?*const anyopaque, _: ?*const anyopaque, _: u32) callconv(win_cc) void {}
     fn noopCopyTile(_: *anyopaque, _: ?*anyopaque, _: ?*const anyopaque, _: ?*anyopaque, _: ?*const anyopaque, _: ?*const anyopaque, _: u32) callconv(win_cc) void {}
@@ -2823,6 +2830,8 @@ pub const CommandQueue12 = struct {
         .Release = bridgeRelease,
         .CreateBackbufferTexture = bridgeCreateBackbuffer,
         .FlushForPresent = bridgeFlushForPresent,
+        .GetVulkanDevice = bridgeGetVulkanDevice,
+        .PresentToSwapchainImage = bridgePresentToSwapchainImage,
     };
 };
 
@@ -3460,6 +3469,13 @@ pub const Device12 = struct {
             if (self.vk_ctx.loader.vkDeviceWaitIdle) |f| _ = f(self.vk_ctx.device);
         }
     }
+    fn bridgeGetVulkanDevice(_: *anyopaque, out_info: *abi.BittersVulkanDeviceInfo) callconv(win_cc) i32 {
+        out_info.* = .{};
+        return HResult.E_NOTIMPL;
+    }
+    fn bridgePresentToSwapchainImage(_: *anyopaque, _: ?*anyopaque, _: u64, _: u32, _: u32, _: u64, _: u64) callconv(win_cc) i32 {
+        return HResult.E_NOTIMPL;
+    }
 
     const vtbl = ID3D12Device10Vtbl{
         .QueryInterface = qi,
@@ -3527,6 +3543,8 @@ pub const Device12 = struct {
         .Release = bridgeRelease,
         .CreateBackbufferTexture = bridgeCreateBackbuffer,
         .FlushForPresent = bridgeFlushForPresent,
+        .GetVulkanDevice = bridgeGetVulkanDevice,
+        .PresentToSwapchainImage = bridgePresentToSwapchainImage,
     };
 };
 

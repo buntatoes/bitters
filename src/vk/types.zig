@@ -1039,6 +1039,13 @@ pub const BufferImageCopy = extern struct {
     imageExtent: Extent3D = .{},
 };
 
+pub const ImageBlit = extern struct {
+    srcSubresource: ImageSubresourceLayers = .{},
+    srcOffsets: [2]Offset3D = .{ .{}, .{} },
+    dstSubresource: ImageSubresourceLayers = .{},
+    dstOffsets: [2]Offset3D = .{ .{}, .{} },
+};
+
 pub const SubmitInfo = extern struct {
     sType: StructureType = .submit_info,
     pNext: ?*const anyopaque = null,

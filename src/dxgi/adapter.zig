@@ -72,6 +72,7 @@ comptime {
 
 const standard_modes = [_]dxgi.DXGI_MODE_DESC{
     .{ .Width = 1280, .Height = 720, .RefreshRate = .{ .Numerator = 60, .Denominator = 1 }, .Format = .B8G8R8A8_UNORM, .ScanlineOrdering = .PROGRESSIVE, .Scaling = .UNSPECIFIED },
+    .{ .Width = 1600, .Height = 900, .RefreshRate = .{ .Numerator = 60, .Denominator = 1 }, .Format = .B8G8R8A8_UNORM, .ScanlineOrdering = .PROGRESSIVE, .Scaling = .UNSPECIFIED },
     .{ .Width = 1920, .Height = 1080, .RefreshRate = .{ .Numerator = 60, .Denominator = 1 }, .Format = .B8G8R8A8_UNORM, .ScanlineOrdering = .PROGRESSIVE, .Scaling = .UNSPECIFIED },
     .{ .Width = 2560, .Height = 1440, .RefreshRate = .{ .Numerator = 60, .Denominator = 1 }, .Format = .B8G8R8A8_UNORM, .ScanlineOrdering = .PROGRESSIVE, .Scaling = .UNSPECIFIED },
     .{ .Width = 3840, .Height = 2160, .RefreshRate = .{ .Numerator = 60, .Denominator = 1 }, .Format = .B8G8R8A8_UNORM, .ScanlineOrdering = .PROGRESSIVE, .Scaling = .UNSPECIFIED },
@@ -152,17 +153,27 @@ pub const Output = extern struct {
         return HResult.S_OK;
     }
 
-    fn getDisplayModeList(_: *anyopaque, fmt: dxgi.DXGI_FORMAT, _: u32, num_modes: *u32, desc: ?[*]dxgi.DXGI_MODE_DESC) callconv(win_cc) i32 {
+    fn getDisplayModeList(self_raw: *anyopaque, fmt: dxgi.DXGI_FORMAT, _: u32, num_modes: *u32, desc: ?[*]dxgi.DXGI_MODE_DESC) callconv(win_cc) i32 {
+        const self = fromOpaque(self_raw);
+        var avail: u32 = 0;
+        for (standard_modes) |m| {
+            if (m.Width <= self.width and m.Height <= self.height) avail += 1;
+        }
         if (desc == null) {
-            num_modes.* = standard_modes.len;
+            num_modes.* = avail;
             return HResult.S_OK;
         }
-        const count = @min(num_modes.*, standard_modes.len);
-        for (0..count) |i| {
-            desc.?[i] = standard_modes[i];
-            if (fmt != .UNKNOWN) desc.?[i].Format = fmt;
+        const cap = num_modes.*;
+        var written: u32 = 0;
+        for (standard_modes) |m| {
+            if (m.Width <= self.width and m.Height <= self.height) {
+                if (written >= cap) break;
+                desc.?[written] = m;
+                if (fmt != .UNKNOWN) desc.?[written].Format = fmt;
+                written += 1;
+            }
         }
-        num_modes.* = count;
+        num_modes.* = written;
         return HResult.S_OK;
     }
 

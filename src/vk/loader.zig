@@ -59,6 +59,7 @@ pub const PfnCreateDescriptorSetLayout = *const fn (vk.Device, *const vk.Descrip
 pub const PfnDestroyDescriptorSetLayout = *const fn (vk.Device, vk.DescriptorSetLayout, ?*const anyopaque) callconv(vk_cc) void;
 pub const PfnCreateDescriptorPool = *const fn (vk.Device, *const vk.DescriptorPoolCreateInfo, ?*const anyopaque, *vk.DescriptorPool) callconv(vk_cc) vk.Result;
 pub const PfnDestroyDescriptorPool = *const fn (vk.Device, vk.DescriptorPool, ?*const anyopaque) callconv(vk_cc) void;
+pub const PfnResetDescriptorPool = *const fn (vk.Device, vk.DescriptorPool, u32) callconv(vk_cc) vk.Result;
 pub const PfnAllocateDescriptorSets = *const fn (vk.Device, *const vk.DescriptorSetAllocateInfo, [*]vk.DescriptorSet) callconv(vk_cc) vk.Result;
 pub const PfnUpdateDescriptorSets = *const fn (vk.Device, u32, ?[*]const vk.WriteDescriptorSet, u32, ?*const anyopaque) callconv(vk_cc) void;
 pub const PfnCreatePipelineLayout = *const fn (vk.Device, *const vk.PipelineLayoutCreateInfo, ?*const anyopaque, *vk.PipelineLayout) callconv(vk_cc) vk.Result;
@@ -82,6 +83,7 @@ pub const PfnCmdDraw = *const fn (vk.CommandBuffer, u32, u32, u32, u32) callconv
 pub const PfnCmdDrawIndexed = *const fn (vk.CommandBuffer, u32, u32, u32, i32, u32) callconv(vk_cc) void;
 pub const PfnCmdCopyImageToBuffer = *const fn (vk.CommandBuffer, vk.Image, vk.ImageLayout, vk.Buffer, u32, [*]const vk.BufferImageCopy) callconv(vk_cc) void;
 pub const PfnCmdCopyBufferToImage = *const fn (vk.CommandBuffer, vk.Buffer, vk.Image, vk.ImageLayout, u32, [*]const vk.BufferImageCopy) callconv(vk_cc) void;
+pub const PfnCmdBlitImage = *const fn (vk.CommandBuffer, vk.Image, vk.ImageLayout, vk.Image, vk.ImageLayout, u32, [*]const vk.ImageBlit, u32) callconv(vk_cc) void;
 pub const PfnFreeCommandBuffers = *const fn (vk.Device, vk.CommandPool, u32, [*]const vk.CommandBuffer) callconv(vk_cc) void;
 pub const PfnResetCommandBuffer = *const fn (vk.CommandBuffer, u32) callconv(vk_cc) vk.Result;
 pub const PfnCreateSampler = *const fn (vk.Device, *const vk.SamplerCreateInfo, ?*const anyopaque, *vk.Sampler) callconv(vk_cc) vk.Result;
@@ -172,6 +174,7 @@ pub const Loader = struct {
     vkDestroyDescriptorSetLayout: ?PfnDestroyDescriptorSetLayout = null,
     vkCreateDescriptorPool: ?PfnCreateDescriptorPool = null,
     vkDestroyDescriptorPool: ?PfnDestroyDescriptorPool = null,
+    vkResetDescriptorPool: ?PfnResetDescriptorPool = null,
     vkAllocateDescriptorSets: ?PfnAllocateDescriptorSets = null,
     vkUpdateDescriptorSets: ?PfnUpdateDescriptorSets = null,
     vkCreatePipelineLayout: ?PfnCreatePipelineLayout = null,
@@ -195,6 +198,7 @@ pub const Loader = struct {
     vkCmdDrawIndexed: ?PfnCmdDrawIndexed = null,
     vkCmdCopyImageToBuffer: ?PfnCmdCopyImageToBuffer = null,
     vkCmdCopyBufferToImage: ?PfnCmdCopyBufferToImage = null,
+    vkCmdBlitImage: ?PfnCmdBlitImage = null,
     vkFreeCommandBuffers: ?PfnFreeCommandBuffers = null,
     vkResetCommandBuffer: ?PfnResetCommandBuffer = null,
     vkCreateSampler: ?PfnCreateSampler = null,
@@ -269,6 +273,7 @@ pub const Loader = struct {
         self.vkDestroyDescriptorSetLayout = resolveMod(PfnDestroyDescriptorSetLayout, k32.GetProcAddress, mod, "vkDestroyDescriptorSetLayout");
         self.vkCreateDescriptorPool = resolveMod(PfnCreateDescriptorPool, k32.GetProcAddress, mod, "vkCreateDescriptorPool");
         self.vkDestroyDescriptorPool = resolveMod(PfnDestroyDescriptorPool, k32.GetProcAddress, mod, "vkDestroyDescriptorPool");
+        self.vkResetDescriptorPool = resolveMod(PfnResetDescriptorPool, k32.GetProcAddress, mod, "vkResetDescriptorPool");
         self.vkAllocateDescriptorSets = resolveMod(PfnAllocateDescriptorSets, k32.GetProcAddress, mod, "vkAllocateDescriptorSets");
         self.vkUpdateDescriptorSets = resolveMod(PfnUpdateDescriptorSets, k32.GetProcAddress, mod, "vkUpdateDescriptorSets");
         self.vkCreatePipelineLayout = resolveMod(PfnCreatePipelineLayout, k32.GetProcAddress, mod, "vkCreatePipelineLayout");
@@ -292,6 +297,7 @@ pub const Loader = struct {
         self.vkCmdDrawIndexed = resolveMod(PfnCmdDrawIndexed, k32.GetProcAddress, mod, "vkCmdDrawIndexed");
         self.vkCmdCopyImageToBuffer = resolveMod(PfnCmdCopyImageToBuffer, k32.GetProcAddress, mod, "vkCmdCopyImageToBuffer");
         self.vkCmdCopyBufferToImage = resolveMod(PfnCmdCopyBufferToImage, k32.GetProcAddress, mod, "vkCmdCopyBufferToImage");
+        self.vkCmdBlitImage = resolveMod(PfnCmdBlitImage, k32.GetProcAddress, mod, "vkCmdBlitImage");
         self.vkFreeCommandBuffers = resolveMod(PfnFreeCommandBuffers, k32.GetProcAddress, mod, "vkFreeCommandBuffers");
         self.vkResetCommandBuffer = resolveMod(PfnResetCommandBuffer, k32.GetProcAddress, mod, "vkResetCommandBuffer");
         self.vkCreateSampler = resolveMod(PfnCreateSampler, k32.GetProcAddress, mod, "vkCreateSampler");
@@ -342,6 +348,12 @@ pub const Loader = struct {
         }
         if (self.vkCmdPipelineBarrier2 == null) {
             self.vkCmdPipelineBarrier2 = castProc(PfnCmdPipelineBarrier2, gipa(instance, "vkCmdPipelineBarrier2"));
+        }
+        if (self.vkResetDescriptorPool == null) {
+            self.vkResetDescriptorPool = castProc(PfnResetDescriptorPool, gipa(instance, "vkResetDescriptorPool"));
+        }
+        if (self.vkCmdBlitImage == null) {
+            self.vkCmdBlitImage = castProc(PfnCmdBlitImage, gipa(instance, "vkCmdBlitImage"));
         }
     }
 

@@ -1354,6 +1354,27 @@ pub const VulkanBridgeSub = extern struct {
         const br = &dev.inner_dev.bridge_iface;
         br.lpVtbl.FlushForPresent(br, inner_bb);
     }
+
+    fn getVulkanDevice(self_raw: *anyopaque, out_info: *abi.BittersVulkanDeviceInfo) callconv(win_cc) i32 {
+        const dev = owner(self_raw);
+        const br = &dev.inner_dev.bridge_iface;
+        return br.lpVtbl.GetVulkanDevice(br, out_info);
+    }
+
+    fn presentToSwapchainImage(
+        self_raw: *anyopaque,
+        backbuffer_unk: ?*anyopaque,
+        dst_vk_image: u64,
+        dst_width: u32,
+        dst_height: u32,
+        wait_sem: u64,
+        signal_sem: u64,
+    ) callconv(win_cc) i32 {
+        const dev = owner(self_raw);
+        const inner_bb = unwrapResource(backbuffer_unk);
+        const br = &dev.inner_dev.bridge_iface;
+        return br.lpVtbl.PresentToSwapchainImage(br, inner_bb, dst_vk_image, dst_width, dst_height, wait_sem, signal_sem);
+    }
 };
 
 const d3d10_vulkan_bridge_vtbl = abi.IBittersVulkanBridgeVtbl{
@@ -1362,6 +1383,8 @@ const d3d10_vulkan_bridge_vtbl = abi.IBittersVulkanBridgeVtbl{
     .Release = VulkanBridgeSub.release,
     .CreateBackbufferTexture = VulkanBridgeSub.createBackbufferTexture,
     .FlushForPresent = VulkanBridgeSub.flushForPresent,
+    .GetVulkanDevice = VulkanBridgeSub.getVulkanDevice,
+    .PresentToSwapchainImage = VulkanBridgeSub.presentToSwapchainImage,
 };
 
 /// Direct3D 10 / 10.1 COM Device wrapping a real Bitters D3D11 Device + immediate Context.
