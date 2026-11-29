@@ -155,6 +155,20 @@ pub const D3D11_RASTERIZER_DESC = extern struct {
     AntialiasedLineEnable: i32 = 0,
 };
 
+pub const D3D11_RASTERIZER_DESC1 = extern struct {
+    FillMode: u32 = 3, // SOLID
+    CullMode: u32 = 3, // BACK
+    FrontCounterClockwise: i32 = 0,
+    DepthBias: i32 = 0,
+    DepthBiasClamp: f32 = 0,
+    SlopeScaledDepthBias: f32 = 0,
+    DepthClipEnable: i32 = 1,
+    ScissorEnable: i32 = 0,
+    MultisampleEnable: i32 = 0,
+    AntialiasedLineEnable: i32 = 0,
+    ForcedSampleCount: u32 = 0,
+};
+
 pub const D3D11_RENDER_TARGET_BLEND_DESC = extern struct {
     BlendEnable: i32 = 0,
     SrcBlend: u32 = 2,
@@ -166,10 +180,29 @@ pub const D3D11_RENDER_TARGET_BLEND_DESC = extern struct {
     RenderTargetWriteMask: u8 = 0x0F,
 };
 
+pub const D3D11_RENDER_TARGET_BLEND_DESC1 = extern struct {
+    BlendEnable: i32 = 0,
+    LogicOpEnable: i32 = 0,
+    SrcBlend: u32 = 2,
+    DestBlend: u32 = 1,
+    BlendOp: u32 = 1,
+    SrcBlendAlpha: u32 = 2,
+    DestBlendAlpha: u32 = 1,
+    BlendOpAlpha: u32 = 1,
+    LogicOp: u32 = 4, // NOOP
+    RenderTargetWriteMask: u8 = 0x0F,
+};
+
 pub const D3D11_BLEND_DESC = extern struct {
     AlphaToCoverageEnable: i32 = 0,
     IndependentBlendEnable: i32 = 0,
     RenderTarget: [8]D3D11_RENDER_TARGET_BLEND_DESC = @splat(.{}),
+};
+
+pub const D3D11_BLEND_DESC1 = extern struct {
+    AlphaToCoverageEnable: i32 = 0,
+    IndependentBlendEnable: i32 = 0,
+    RenderTarget: [8]D3D11_RENDER_TARGET_BLEND_DESC1 = @splat(.{}),
 };
 
 pub const D3D11_DEPTH_STENCILOP_DESC = extern struct {

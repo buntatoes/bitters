@@ -294,23 +294,78 @@ pub const Opcode = enum(u11) {
     and_op = 1,
     break_op = 2,
     breakc = 3,
+    continue_op = 7,
+    continuec = 8,
+    deriv_rtx = 11,
+    deriv_rty = 12,
+    discard = 13,
+    div = 14,
     dp2 = 15,
     dp3 = 16,
     dp4 = 17,
     else_op = 18,
     endif = 21,
     endloop = 22,
+    eq = 24,
+    exp = 25,
+    frc = 26,
+    ftoi = 27,
+    ftou = 28,
+    ge = 29,
+    iadd = 30,
     if_op = 31,
+    ieq = 32,
+    ige = 33,
+    ilt = 34,
+    imad = 35,
+    imax = 36,
+    imin = 37,
+    imul = 38,
+    ine = 39,
+    ineg = 40,
+    ishl = 41,
+    ishr = 42,
+    itof = 43,
+    ld = 45,
+    log = 47,
     loop = 48,
+    lt = 49,
     mad = 50,
-    max = 51,
-    min = 52,
+    min = 51,
+    max = 52,
     mov = 54,
+    movc = 55,
     mul = 56,
+    ne = 57,
+    nop = 58,
+    not_op = 59,
+    or_op = 60,
+    resinfo = 61,
     ret = 62,
+    retc = 63,
+    round_ne = 64,
+    round_ni = 65,
+    round_pi = 66,
+    round_z = 67,
     rsq = 68,
     sample = 69,
-    sqrt = 76,
+    sample_c = 70,
+    sample_c_lz = 71,
+    sample_l = 72,
+    sample_d = 73,
+    sample_b = 74,
+    sqrt = 75,
+    sincos = 77,
+    udiv = 78,
+    ult = 79,
+    uge = 80,
+    umul = 81,
+    umad = 82,
+    umax = 83,
+    umin = 84,
+    ushr = 85,
+    utof = 86,
+    xor_op = 87,
     dcl_resource = 88,
     dcl_constantbuffer = 89,
     dcl_sampler = 90,
@@ -325,13 +380,29 @@ pub const Opcode = enum(u11) {
     dcl_output_siv = 103,
     dcl_temps = 104,
     dcl_global_flags = 106,
+    deriv_rtx_coarse = 122,
+    deriv_rtx_fine = 123,
+    deriv_rty_coarse = 124,
+    deriv_rty_fine = 125,
+    rcp = 129,
     dcl_thread_group = 155,
     dcl_uav_typed = 156,
     dcl_uav_raw = 157,
     dcl_uav_structured = 158,
+    dcl_resource_raw = 161,
     dcl_resource_structured = 162,
+    ld_raw = 165,
+    store_raw = 166,
     ld_structured = 167,
     store_structured = 168,
+    _,
+};
+
+/// Return type modifier for `resinfo` (`D3D10_SB_RESINFO_INSTRUCTION_RETURN_TYPE`).
+pub const ResinfoReturnType = enum(u2) {
+    float = 0,
+    rcp_float = 1,
+    uint = 2,
     _,
 };
 
@@ -355,6 +426,11 @@ pub const OpcodeToken = packed struct(u32) {
     pub fn resourceDim(self: OpcodeToken) ResourceDim {
         // Bits 11..15 overall = bits 0..4 of `controls`.
         return @enumFromInt(@as(u5, @truncate(self.controls & 0x1F)));
+    }
+
+    pub fn resinfoReturnType(self: OpcodeToken) ResinfoReturnType {
+        // Bits 11..12 overall = bits 0..1 of `controls`.
+        return @enumFromInt(@as(u2, @truncate(self.controls & 0x3)));
     }
 
     pub fn cbDynamicIndexed(self: OpcodeToken) bool {
@@ -512,6 +588,7 @@ pub const Instruction = struct {
     saturate: bool = false,
     test_nonzero: bool = false,
     resource_dim: ResourceDim = .unknown,
+    resinfo_return_type: ResinfoReturnType = .float,
     resource_return_type: [4]u4 = .{ 0, 0, 0, 0 },
     cb_dynamic_indexed: bool = false,
     temp_count: u32 = 0,
@@ -519,7 +596,7 @@ pub const Instruction = struct {
     structured_stride: u32 = 0,
     sys_val_name: SystemValueType = .undefined,
     operand_count: u8 = 0,
-    operands: [6]Operand = @splat(.{}),
+    operands: [8]Operand = @splat(.{}),
 
     pub fn operandSlice(self: *const Instruction) []const Operand {
         return self.operands[0..self.operand_count];
@@ -664,6 +741,7 @@ pub fn decodeModule(allocator: std.mem.Allocator, bytes: []const u8) ParseError!
             .saturate = op_tok.saturate(),
             .test_nonzero = op_tok.testNonZero(),
             .resource_dim = op_tok.resourceDim(),
+            .resinfo_return_type = op_tok.resinfoReturnType(),
             .cb_dynamic_indexed = op_tok.cbDynamicIndexed(),
         };
 
@@ -833,6 +911,29 @@ pub fn appendImm4f(out: *std.ArrayList(u32), allocator: std.mem.Allocator, vals:
 pub fn appendImm1u(out: *std.ArrayList(u32), allocator: std.mem.Allocator, val: u32) !void {
     try out.append(allocator, encodeOperandToken(.immediate32, .one, .mask, 0, 0, false));
     try out.append(allocator, val);
+}
+
+/// Helper to encode a 1-lane immediate32 f32 operand.
+pub fn appendImm1f(out: *std.ArrayList(u32), allocator: std.mem.Allocator, val: f32) !void {
+    try out.append(allocator, encodeOperandToken(.immediate32, .one, .mask, 0, 0, false));
+    try out.append(allocator, @bitCast(val));
+}
+
+/// Helper to encode a 4-lane immediate32 u32 operand.
+pub fn appendImm4u(out: *std.ArrayList(u32), allocator: std.mem.Allocator, vals: [4]u32) !void {
+    try out.append(allocator, encodeOperandToken(.immediate32, .four, .mask, 0, 0, false));
+    for (vals) |v| try out.append(allocator, v);
+}
+
+/// Helper to encode a 4-lane immediate32 i32 operand.
+pub fn appendImm4i(out: *std.ArrayList(u32), allocator: std.mem.Allocator, vals: [4]i32) !void {
+    try out.append(allocator, encodeOperandToken(.immediate32, .four, .mask, 0, 0, false));
+    for (vals) |v| try out.append(allocator, @bitCast(v));
+}
+
+/// Helper to encode a `null` destination operand (for unused dual-output slots).
+pub fn appendNullDst(out: *std.ArrayList(u32), allocator: std.mem.Allocator) !void {
+    try out.append(allocator, encodeOperandToken(.null_reg, .zero, .mask, 0, 0, false));
 }
 
 /// Helper to encode an unindexed register operand (e.g. `vThreadID`).

@@ -1,9 +1,9 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (c) 2026 buntatoes
 //
-// Persistent Vulkan 1.3 / 1.4 GPU device and general-purpose Direct3D 11
-// draw executor (arbitrary DXBC->SPIR-V 1.6 shaders, input layouts, vertex/index/
-// constant buffers, 2D textures + samplers, depth testing, and readback).
+// Persistent Vulkan 1.3 / 1.4 GPU device and frame-batched Direct3D 11 draw executor
+// with persistent GPU buffers/images, shader module & pipeline hash caching,
+// descriptor pooling, and on-demand CPU readback.
 
 const std = @import("std");
 const vk = @import("../vk/types.zig");
@@ -18,15 +18,19 @@ const res = @import("resources.zig");
 pub const MAX_BOUND_VBS = 16;
 pub const MAX_BOUND_CBS = 14;
 pub const MAX_BOUND_SRVS = 8;
+const MAX_DRAWS_PER_BATCH: u32 = 512;
+const DESCRIPTOR_POOL_MAX_SETS: u32 = 4096;
 
 pub const DrawState = struct {
     indexed: bool = false,
     count: u32 = 0,
+    instance_count: u32 = 1,
     start: u32 = 0,
     base_vertex: i32 = 0,
+    first_instance: u32 = 0,
     topology: d3d.D3D_PRIMITIVE_TOPOLOGY = .TRIANGLELIST,
-    vs: *const res.Shader,
-    ps: *const res.Shader,
+    vs: *res.Shader,
+    ps: *res.Shader,
     il: ?*const res.StateObject = null,
     vbs: [MAX_BOUND_VBS]?*res.Buffer = @splat(null),
     vb_strides: [MAX_BOUND_VBS]u32 = @splat(0),
@@ -138,14 +142,47 @@ const TempBuffer = struct {
     size: u64 = 0,
 };
 
-const TempImage = struct {
-    img: vk.Image = vk.NULL_HANDLE,
-    mem: vk.DeviceMemory = vk.NULL_HANDLE,
-    view: vk.ImageView = vk.NULL_HANDLE,
-    staging: TempBuffer = .{},
-    width: u32 = 0,
-    height: u32 = 0,
+const CachedPipeline = struct {
+    dsl: vk.DescriptorSetLayout = vk.NULL_HANDLE,
+    layout: vk.PipelineLayout = vk.NULL_HANDLE,
+    pipeline: vk.Pipeline = vk.NULL_HANDLE,
 };
+
+inline fn mixHash(h: u64, v: u64) u64 {
+    var x = h ^ v;
+    x *%= 0x9E37_79B9_7F4A_7C15;
+    return x ^ (x >> 32);
+}
+
+pub fn computePipelineKey(
+    state: *const DrawState,
+    rt_fmt: vk.Format,
+    has_depth: bool,
+    cb_mask: u32,
+    srv_mask: u32,
+    samp_mask: u32,
+) u64 {
+    var h: u64 = 0xCBF2_9CE4_8422_2325;
+    h = mixHash(h, std.mem.readInt(u64, state.vs.blake3_key[0..8], .little));
+    h = mixHash(h, std.mem.readInt(u64, state.ps.blake3_key[0..8], .little));
+    h = mixHash(h, if (state.il) |il| il.state_hash else 0);
+    h = mixHash(h, if (state.rasterizer) |r| r.state_hash else 0x1111);
+    h = mixHash(h, if (state.depth_stencil) |d| d.state_hash else 0x2222);
+    h = mixHash(h, if (state.blend) |b| b.state_hash else 0x3333);
+    h = mixHash(h, @intFromEnum(state.topology));
+    h = mixHash(h, @intFromEnum(rt_fmt));
+    h = mixHash(h, if (has_depth) 1 else 0);
+    h = mixHash(h, cb_mask);
+    h = mixHash(h, (@as(u64, srv_mask) << 16) | samp_mask);
+    if (state.il) |il| {
+        const n = @min(il.element_count, 16);
+        for (0..n) |i| {
+            const slot = @min(il.input_elements[i].input_slot, MAX_BOUND_VBS - 1);
+            h = mixHash(h, (@as(u64, slot) << 32) | state.vb_strides[slot]);
+        }
+    }
+    return h;
+}
 
 pub const GpuDevice = struct {
     loader: vk_loader.Loader,
@@ -156,8 +193,27 @@ pub const GpuDevice = struct {
     queue: vk.Queue = null,
     queue_family: u32 = 0,
     cmd_pool: vk.CommandPool = vk.NULL_HANDLE,
+    frame_cmd: vk.CommandBuffer = null,
     fence: vk.Fence = vk.NULL_HANDLE,
+    desc_pool: vk.DescriptorPool = vk.NULL_HANDLE,
+    desc_sets_used: u32 = 0,
+    default_sampler: vk.Sampler = vk.NULL_HANDLE,
     vendor_profile: ?vk_vendor.VendorProfile = null,
+
+    // Frame batching state
+    frame_active: bool = false,
+    pending_draws: u32 = 0,
+    frame_tracker: barriers.BarrierTracker,
+    deferred_staging: std.ArrayListUnmanaged(TempBuffer) = .empty,
+
+    // Pipeline cache keyed by combined shader + state + binding-mask hash
+    pipeline_cache: std.AutoHashMapUnmanaged(u64, CachedPipeline) = .{},
+
+    // Counters
+    total_draws: u64 = 0,
+    total_flushes: u64 = 0,
+    pipeline_cache_hits: u64 = 0,
+    pipeline_cache_misses: u64 = 0,
 
     pub fn create() ?*GpuDevice {
         var ldr = vk_loader.Loader.loadSystem() orelse return null;
@@ -167,10 +223,14 @@ pub const GpuDevice = struct {
         const create_dev = ldr.vkCreateDevice orelse return null;
         const get_q = ldr.vkGetDeviceQueue orelse return null;
         const create_cp = ldr.vkCreateCommandPool orelse return null;
+        const alloc_cb = ldr.vkAllocateCommandBuffers orelse return null;
         const create_fence = ldr.vkCreateFence orelse return null;
 
         const self = std.heap.page_allocator.create(GpuDevice) catch return null;
-        self.* = .{ .loader = ldr };
+        self.* = .{
+            .loader = ldr,
+            .frame_tracker = barriers.BarrierTracker.init(std.heap.page_allocator),
+        };
 
         const app_info = vk.ApplicationInfo{
             .pApplicationName = "Bitters D3D11",
@@ -179,6 +239,7 @@ pub const GpuDevice = struct {
         };
         const ici = vk.InstanceCreateInfo{ .pApplicationInfo = &app_info };
         if (create_inst(&ici, null, &self.instance) != .success or self.instance == null) {
+            self.frame_tracker.deinit();
             std.heap.page_allocator.destroy(self);
             return null;
         }
@@ -234,18 +295,74 @@ pub const GpuDevice = struct {
             return null;
         }
 
+        const cbai = vk.CommandBufferAllocateInfo{ .commandPool = self.cmd_pool, .commandBufferCount = 1 };
+        if (alloc_cb(self.dev, &cbai, @ptrCast(&self.frame_cmd)) != .success or self.frame_cmd == null) {
+            self.destroy();
+            return null;
+        }
+
         const fci = vk.FenceCreateInfo{};
         if (create_fence(self.dev, &fci, null, &self.fence) != .success) {
             self.destroy();
             return null;
         }
 
+        if (!self.createDescriptorPool()) {
+            self.destroy();
+            return null;
+        }
+
+        if (self.loader.vkCreateSampler) |cs| {
+            const sci = vk.SamplerCreateInfo{};
+            _ = cs(self.dev, &sci, null, &self.default_sampler);
+        }
+
         return self;
     }
 
+    fn createDescriptorPool(self: *GpuDevice) bool {
+        const create_dp = self.loader.vkCreateDescriptorPool orelse return false;
+        const pool_sizes = [_]vk.DescriptorPoolSize{
+            .{ .type = .uniform_buffer, .descriptorCount = DESCRIPTOR_POOL_MAX_SETS * 4 },
+            .{ .type = .sampled_image, .descriptorCount = DESCRIPTOR_POOL_MAX_SETS * 2 },
+            .{ .type = .sampler, .descriptorCount = DESCRIPTOR_POOL_MAX_SETS * 2 },
+        };
+        const dpci = vk.DescriptorPoolCreateInfo{
+            .maxSets = DESCRIPTOR_POOL_MAX_SETS,
+            .poolSizeCount = pool_sizes.len,
+            .pPoolSizes = &pool_sizes,
+        };
+        if (create_dp(self.dev, &dpci, null, &self.desc_pool) != .success) return false;
+        self.desc_sets_used = 0;
+        return true;
+    }
+
     pub fn destroy(self: *GpuDevice) void {
+        if (self.frame_active) self.flushFrame();
         if (self.dev) |dev| {
             if (self.loader.vkDeviceWaitIdle) |wait| _ = wait(dev);
+            self.reclaimDeferredStaging();
+
+            var it = self.pipeline_cache.valueIterator();
+            while (it.next()) |cp| {
+                if (cp.pipeline != vk.NULL_HANDLE) {
+                    if (self.loader.vkDestroyPipeline) |d| d(dev, cp.pipeline, null);
+                }
+                if (cp.layout != vk.NULL_HANDLE) {
+                    if (self.loader.vkDestroyPipelineLayout) |d| d(dev, cp.layout, null);
+                }
+                if (cp.dsl != vk.NULL_HANDLE) {
+                    if (self.loader.vkDestroyDescriptorSetLayout) |d| d(dev, cp.dsl, null);
+                }
+            }
+            self.pipeline_cache.deinit(std.heap.page_allocator);
+
+            if (self.default_sampler != vk.NULL_HANDLE) {
+                if (self.loader.vkDestroySampler) |d| d(dev, self.default_sampler, null);
+            }
+            if (self.desc_pool != vk.NULL_HANDLE) {
+                if (self.loader.vkDestroyDescriptorPool) |d| d(dev, self.desc_pool, null);
+            }
             if (self.fence != vk.NULL_HANDLE) {
                 if (self.loader.vkDestroyFence) |d| d(dev, self.fence, null);
             }
@@ -257,7 +374,16 @@ pub const GpuDevice = struct {
         if (self.instance) |inst| {
             if (self.loader.vkDestroyInstance) |d| d(inst, null);
         }
+        self.deferred_staging.deinit(std.heap.page_allocator);
+        self.frame_tracker.deinit();
         std.heap.page_allocator.destroy(self);
+    }
+
+    fn reclaimDeferredStaging(self: *GpuDevice) void {
+        for (self.deferred_staging.items) |*tb| {
+            self.destroyTempBuffer(tb);
+        }
+        self.deferred_staging.clearRetainingCapacity();
     }
 
     fn createHostBuffer(self: *GpuDevice, usage: u32, data: ?[]const u8, min_size: u64) !TempBuffer {
@@ -306,80 +432,280 @@ pub const GpuDevice = struct {
         }
     }
 
-    fn createImage2D(self: *GpuDevice, width: u32, height: u32, fmt: vk.Format, usage: u32, aspect: u32) !TempImage {
+    /// Ensures a persistent, persistently-mapped host-coherent VkBuffer exists on a D3D11 Buffer.
+    fn syncPersistentBuffer(self: *GpuDevice, buf: *res.Buffer) !vk.Buffer {
+        const needed: u64 = @max(@as(u64, buf.desc.ByteWidth), 16);
+        if (buf.vk_buffer == vk.NULL_HANDLE or buf.vk_capacity < needed) {
+            const create_buf = self.loader.vkCreateBuffer orelse return error.MissingVulkanFn;
+            const get_req = self.loader.vkGetBufferMemoryRequirements orelse return error.MissingVulkanFn;
+            const alloc_mem = self.loader.vkAllocateMemory orelse return error.MissingVulkanFn;
+            const bind_buf = self.loader.vkBindBufferMemory orelse return error.MissingVulkanFn;
+            const map_mem = self.loader.vkMapMemory orelse return error.MissingVulkanFn;
+
+            const all_usage = vk.BufferUsageFlags.VERTEX_BUFFER |
+                vk.BufferUsageFlags.INDEX_BUFFER |
+                vk.BufferUsageFlags.UNIFORM_BUFFER |
+                vk.BufferUsageFlags.STORAGE_BUFFER |
+                vk.BufferUsageFlags.TRANSFER_SRC |
+                vk.BufferUsageFlags.TRANSFER_DST;
+
+            var vk_buf: vk.Buffer = vk.NULL_HANDLE;
+            const bci = vk.BufferCreateInfo{ .size = needed, .usage = all_usage };
+            if (create_buf(self.dev, &bci, null, &vk_buf) != .success) return error.VkBufferFailed;
+
+            var req = vk.MemoryRequirements{};
+            get_req(self.dev, vk_buf, &req);
+            const host_flags = vk.MemoryPropertyFlags.HOST_VISIBLE | vk.MemoryPropertyFlags.HOST_COHERENT;
+            const mt = findMemoryType(&self.mem_props, req.memoryTypeBits, host_flags) orelse return error.NoHostMemory;
+            var vk_mem: vk.DeviceMemory = vk.NULL_HANDLE;
+            const mai = vk.MemoryAllocateInfo{ .allocationSize = req.size, .memoryTypeIndex = mt };
+            if (alloc_mem(self.dev, &mai, null, &vk_mem) != .success) return error.VkAllocFailed;
+            if (bind_buf(self.dev, vk_buf, vk_mem, 0) != .success) return error.VkBindFailed;
+
+            var mapped: ?*anyopaque = null;
+            if (map_mem(self.dev, vk_mem, 0, needed, 0, &mapped) != .success or mapped == null) return error.VkMapFailed;
+
+            buf.vk_buffer = vk_buf;
+            buf.vk_mem = vk_mem;
+            buf.vk_mapped = @ptrCast(mapped.?);
+            buf.vk_capacity = needed;
+            buf.gpu_dirty = true;
+        }
+
+        if (buf.gpu_dirty) {
+            if (buf.vk_mapped) |dst| {
+                const src = buf.slice();
+                const copy_n = @min(src.len, @as(usize, @intCast(buf.vk_capacity)));
+                if (copy_n > 0) @memcpy(dst[0..copy_n], src[0..copy_n]);
+                if (copy_n < buf.vk_capacity) {
+                    @memset(dst[copy_n..@intCast(buf.vk_capacity)], 0);
+                }
+            }
+            buf.gpu_dirty = false;
+        }
+        return buf.vk_buffer;
+    }
+
+    fn ensurePersistentImage(self: *GpuDevice, tex: *res.Texture2D, is_depth: bool, is_rt_target: bool) !void {
+        if (tex.vk_image != vk.NULL_HANDLE) return;
+
         const create_img = self.loader.vkCreateImage orelse return error.MissingVulkanFn;
         const get_req = self.loader.vkGetImageMemoryRequirements orelse return error.MissingVulkanFn;
         const alloc_mem = self.loader.vkAllocateMemory orelse return error.MissingVulkanFn;
         const bind_img = self.loader.vkBindImageMemory orelse return error.MissingVulkanFn;
         const create_iv = self.loader.vkCreateImageView orelse return error.MissingVulkanFn;
 
-        var ti = TempImage{ .width = width, .height = height };
+        const raw_fmt = dxgi.toVkFormat(tex.desc.Format);
+        const fmt: vk.Format = if (is_depth)
+            .d32_sfloat
+        else if (raw_fmt == .undefined)
+            .r8g8b8a8_unorm
+        else
+            raw_fmt;
+
+        const aspect: u32 = if (is_depth) vk.ImageAspectFlags.DEPTH else vk.ImageAspectFlags.COLOR;
+        const is_rt = is_rt_target or (tex.desc.BindFlags & 0x20) != 0;
+        const usage: u32 = if (is_depth)
+            vk.ImageUsageFlags.DEPTH_STENCIL_ATTACHMENT
+        else if (is_rt)
+            vk.ImageUsageFlags.COLOR_ATTACHMENT | vk.ImageUsageFlags.TRANSFER_SRC | vk.ImageUsageFlags.TRANSFER_DST |
+                (if ((tex.desc.BindFlags & 0x08) != 0) vk.ImageUsageFlags.SAMPLED else 0)
+        else
+            vk.ImageUsageFlags.SAMPLED | vk.ImageUsageFlags.TRANSFER_SRC | vk.ImageUsageFlags.TRANSFER_DST;
+
         const ici = vk.ImageCreateInfo{
             .format = fmt,
-            .extent = .{ .width = width, .height = height, .depth = 1 },
+            .extent = .{ .width = tex.desc.Width, .height = tex.desc.Height, .depth = 1 },
             .usage = usage,
         };
-        if (create_img(self.dev, &ici, null, &ti.img) != .success) return error.VkImageFailed;
-        errdefer self.destroyTempImage(&ti);
+        var img: vk.Image = vk.NULL_HANDLE;
+        if (create_img(self.dev, &ici, null, &img) != .success) return error.VkImageFailed;
 
         var req = vk.MemoryRequirements{};
-        get_req(self.dev, ti.img, &req);
+        get_req(self.dev, img, &req);
         const mt = findMemoryType(&self.mem_props, req.memoryTypeBits, vk.MemoryPropertyFlags.DEVICE_LOCAL) orelse
             findMemoryType(&self.mem_props, req.memoryTypeBits, 0) orelse return error.NoDeviceMemory;
+        var mem: vk.DeviceMemory = vk.NULL_HANDLE;
         const mai = vk.MemoryAllocateInfo{ .allocationSize = req.size, .memoryTypeIndex = mt };
-        if (alloc_mem(self.dev, &mai, null, &ti.mem) != .success) return error.VkAllocFailed;
-        if (bind_img(self.dev, ti.img, ti.mem, 0) != .success) return error.VkBindFailed;
+        if (alloc_mem(self.dev, &mai, null, &mem) != .success) return error.VkAllocFailed;
+        if (bind_img(self.dev, img, mem, 0) != .success) return error.VkBindFailed;
 
         const ivci = vk.ImageViewCreateInfo{
-            .image = ti.img,
+            .image = img,
             .format = fmt,
             .subresourceRange = .{ .aspectMask = aspect, .levelCount = 1, .layerCount = 1 },
         };
-        if (create_iv(self.dev, &ivci, null, &ti.view) != .success) return error.VkImageViewFailed;
-        return ti;
+        var view: vk.ImageView = vk.NULL_HANDLE;
+        if (create_iv(self.dev, &ivci, null, &view) != .success) return error.VkImageViewFailed;
+
+        tex.vk_image = img;
+        tex.vk_mem = mem;
+        tex.vk_view = view;
+        tex.vk_layout = .undefined;
     }
 
-    fn destroyTempImage(self: *GpuDevice, ti: *TempImage) void {
-        if (ti.view != vk.NULL_HANDLE) {
-            if (self.loader.vkDestroyImageView) |d| d(self.dev, ti.view, null);
-            ti.view = vk.NULL_HANDLE;
-        }
-        if (ti.img != vk.NULL_HANDLE) {
-            if (self.loader.vkDestroyImage) |d| d(self.dev, ti.img, null);
-            ti.img = vk.NULL_HANDLE;
-        }
-        if (ti.mem != vk.NULL_HANDLE) {
-            if (self.loader.vkFreeMemory) |f| f(self.dev, ti.mem, null);
-            ti.mem = vk.NULL_HANDLE;
-        }
-        self.destroyTempBuffer(&ti.staging);
+    fn ensureShaderModule(self: *GpuDevice, sh: *res.Shader) !vk.ShaderModule {
+        if (sh.vk_module != vk.NULL_HANDLE) return sh.vk_module;
+        const words = sh.spirvWords();
+        if (words.len == 0) return error.NoSpirv;
+        const create_sh = self.loader.vkCreateShaderModule orelse return error.MissingVulkanFn;
+        const smci = vk.ShaderModuleCreateInfo{ .codeSize = words.len * 4, .pCode = words.ptr };
+        var mod: vk.ShaderModule = vk.NULL_HANDLE;
+        if (create_sh(self.dev, &smci, null, &mod) != .success) return error.VkShaderFailed;
+        sh.vk_module = mod;
+        return mod;
     }
 
-    pub fn executeDraw(self: *GpuDevice, state: *const DrawState) !void {
-        const vs_spv = state.vs.spirvWords();
-        const ps_spv = state.ps.spirvWords();
-        if (vs_spv.len == 0 or ps_spv.len == 0) return error.NoSpirv;
-        if (state.count == 0) return;
+    fn ensureSampler(self: *GpuDevice, so_opt: ?*res.StateObject) vk.Sampler {
+        const so = so_opt orelse return self.default_sampler;
+        if (so.vk_sampler != vk.NULL_HANDLE) return so.vk_sampler;
+        const cs = self.loader.vkCreateSampler orelse return self.default_sampler;
+        const sd = so.sampler_desc;
+        const flt = d3dFilterToVk(sd.Filter);
+        const sci = vk.SamplerCreateInfo{
+            .magFilter = flt.mag,
+            .minFilter = flt.min,
+            .mipmapMode = flt.mip,
+            .addressModeU = d3dAddressModeToVk(sd.AddressU),
+            .addressModeV = d3dAddressModeToVk(sd.AddressV),
+            .addressModeW = d3dAddressModeToVk(sd.AddressW),
+            .mipLodBias = sd.MipLODBias,
+        };
+        var s: vk.Sampler = vk.NULL_HANDLE;
+        if (cs(self.dev, &sci, null, &s) == .success and s != vk.NULL_HANDLE) {
+            so.vk_sampler = s;
+            return s;
+        }
+        return self.default_sampler;
+    }
 
+    fn ensureFrameActive(self: *GpuDevice) !void {
+        if (self.frame_active) return;
+        const begin_cb = self.loader.vkBeginCommandBuffer orelse return error.MissingVulkanFn;
+        if (self.total_flushes > 0) {
+            if (self.loader.vkResetCommandBuffer) |rcb| {
+                _ = rcb(self.frame_cmd, 0);
+            }
+        }
+        const cbbi = vk.CommandBufferBeginInfo{ .flags = 0 };
+        if (begin_cb(self.frame_cmd, &cbbi) != .success) return error.VkBeginCmdFailed;
+        self.frame_active = true;
+        self.pending_draws = 0;
+    }
+
+    /// Submits the currently batched command buffer to the GPU and waits for completion.
+    pub fn flushFrame(self: *GpuDevice) void {
+        if (!self.frame_active) return;
+        const end_cb = self.loader.vkEndCommandBuffer orelse return;
+        const q_submit = self.loader.vkQueueSubmit orelse return;
+        const wait_fences = self.loader.vkWaitForFences orelse return;
+
+        _ = end_cb(self.frame_cmd);
+        if (self.loader.vkResetFences) |rf| _ = rf(self.dev, 1, @ptrCast(&self.fence));
+        const submit = [_]vk.SubmitInfo{.{ .commandBufferCount = 1, .pCommandBuffers = @ptrCast(&self.frame_cmd) }};
+        if (q_submit(self.queue, 1, &submit, self.fence) == .success) {
+            _ = wait_fences(self.dev, 1, @ptrCast(&self.fence), vk.TRUE, std.math.maxInt(u64));
+        }
+
+        self.frame_active = false;
+        self.pending_draws = 0;
+        self.total_flushes += 1;
+        self.reclaimDeferredStaging();
+
+        // Recycle descriptor pool when approaching capacity (safe because GPU is idle after fence wait).
+        if (self.desc_sets_used >= DESCRIPTOR_POOL_MAX_SETS - 256) {
+            if (self.loader.vkDestroyDescriptorPool) |ddp| ddp(self.dev, self.desc_pool, null);
+            self.desc_pool = vk.NULL_HANDLE;
+            _ = self.createDescriptorPool();
+        }
+    }
+
+    /// Ensures any batched GPU draws to `tex` are flushed and copies its VRAM contents into `tex.slice()`.
+    pub fn readbackTextureToCpu(self: *GpuDevice, tex: *res.Texture2D) void {
+        if (!tex.cpu_stale and !self.frame_active) return;
+        if (tex.vk_image == vk.NULL_HANDLE) {
+            self.flushFrame();
+            return;
+        }
+
+        const cmd_copy_i2b = self.loader.vkCmdCopyImageToBuffer orelse {
+            self.flushFrame();
+            return;
+        };
+        const cmd_barrier2 = self.loader.vkCmdPipelineBarrier2 orelse {
+            self.flushFrame();
+            return;
+        };
+        const map_mem = self.loader.vkMapMemory orelse {
+            self.flushFrame();
+            return;
+        };
+        const unmap_mem = self.loader.vkUnmapMemory orelse {
+            self.flushFrame();
+            return;
+        };
+
+        const fb_bytes: u64 = @as(u64, tex.row_pitch) * tex.desc.Height;
+        if (fb_bytes == 0) {
+            self.flushFrame();
+            return;
+        }
+
+        self.ensureFrameActive() catch return;
+
+        var rb_buf = self.createHostBuffer(vk.BufferUsageFlags.TRANSFER_DST, null, fb_bytes) catch {
+            self.flushFrame();
+            return;
+        };
+        defer self.destroyTempBuffer(&rb_buf);
+
+        // Transition image from current tracked layout to TRANSFER_SRC_OPTIMAL and copy to staging.
+        _ = self.frame_tracker.transitionImage(tex.vk_image, vk.ImageAspectFlags.COLOR, .{
+            .layout = .transfer_src_optimal,
+            .stage = vk.PipelineStageFlags2.COPY,
+            .access = vk.AccessFlags2.TRANSFER_READ,
+            .is_write = false,
+        }) catch {};
+        self.frame_tracker.flush(self.frame_cmd, cmd_barrier2);
+
+        const copy_region = [_]vk.BufferImageCopy{.{
+            .imageExtent = .{ .width = tex.desc.Width, .height = tex.desc.Height, .depth = 1 },
+        }};
+        cmd_copy_i2b(self.frame_cmd, tex.vk_image, .transfer_src_optimal, rb_buf.buf, 1, &copy_region);
+        tex.vk_layout = .transfer_src_optimal;
+
+        // Flush the whole frame + readback copy in a single submission!
+        self.flushFrame();
+
+        var mapped: ?*anyopaque = null;
+        if (map_mem(self.dev, rb_buf.mem, 0, fb_bytes, 0, &mapped) == .success and mapped != null) {
+            const src: [*]const u8 = @ptrCast(mapped.?);
+            const dst = tex.slice();
+            const n = @min(dst.len, @as(usize, @intCast(fb_bytes)));
+            @memcpy(dst[0..n], src[0..n]);
+            unmap_mem(self.dev, rb_buf.mem);
+        }
+        tex.cpu_stale = false;
+        tex.gpu_dirty = false;
+        tex.has_contents = true;
+    }
+
+    /// Records a draw call into the active frame command buffer using cached pipelines & persistent GPU resources.
+    pub fn recordDraw(self: *GpuDevice, state: *const DrawState) !void {
+        if (state.count == 0 or state.instance_count == 0) return;
         const width = state.rtv_tex.desc.Width;
         const height = state.rtv_tex.desc.Height;
         if (width == 0 or height == 0) return;
 
-        const create_sh = self.loader.vkCreateShaderModule orelse return error.MissingVulkanFn;
-        const destroy_sh = self.loader.vkDestroyShaderModule orelse return error.MissingVulkanFn;
+        if (self.pending_draws >= MAX_DRAWS_PER_BATCH or self.desc_sets_used >= DESCRIPTOR_POOL_MAX_SETS - 16) {
+            self.flushFrame();
+        }
+
         const create_dsl = self.loader.vkCreateDescriptorSetLayout orelse return error.MissingVulkanFn;
-        const destroy_dsl = self.loader.vkDestroyDescriptorSetLayout orelse return error.MissingVulkanFn;
-        const create_dp = self.loader.vkCreateDescriptorPool orelse return error.MissingVulkanFn;
-        const destroy_dp = self.loader.vkDestroyDescriptorPool orelse return error.MissingVulkanFn;
         const alloc_ds = self.loader.vkAllocateDescriptorSets orelse return error.MissingVulkanFn;
         const update_ds = self.loader.vkUpdateDescriptorSets orelse return error.MissingVulkanFn;
         const create_pl = self.loader.vkCreatePipelineLayout orelse return error.MissingVulkanFn;
-        const destroy_pl = self.loader.vkDestroyPipelineLayout orelse return error.MissingVulkanFn;
         const create_gp = self.loader.vkCreateGraphicsPipelines orelse return error.MissingVulkanFn;
-        const destroy_gp = self.loader.vkDestroyPipeline orelse return error.MissingVulkanFn;
-        const alloc_cb = self.loader.vkAllocateCommandBuffers orelse return error.MissingVulkanFn;
-        const begin_cb = self.loader.vkBeginCommandBuffer orelse return error.MissingVulkanFn;
-        const end_cb = self.loader.vkEndCommandBuffer orelse return error.MissingVulkanFn;
         const cmd_begin_rend = self.loader.vkCmdBeginRendering orelse return error.MissingVulkanFn;
         const cmd_end_rend = self.loader.vkCmdEndRendering orelse return error.MissingVulkanFn;
         const cmd_bind_pipe = self.loader.vkCmdBindPipeline orelse return error.MissingVulkanFn;
@@ -390,77 +716,50 @@ pub const GpuDevice = struct {
         const cmd_ib = self.loader.vkCmdBindIndexBuffer orelse return error.MissingVulkanFn;
         const cmd_draw = self.loader.vkCmdDraw orelse return error.MissingVulkanFn;
         const cmd_draw_idx = self.loader.vkCmdDrawIndexed orelse return error.MissingVulkanFn;
-        const cmd_copy_i2b = self.loader.vkCmdCopyImageToBuffer orelse return error.MissingVulkanFn;
         const cmd_copy_b2i = self.loader.vkCmdCopyBufferToImage orelse return error.MissingVulkanFn;
         const cmd_barrier2 = self.loader.vkCmdPipelineBarrier2 orelse return error.MissingVulkanFn;
-        const q_submit = self.loader.vkQueueSubmit orelse return error.MissingVulkanFn;
-        const wait_fences = self.loader.vkWaitForFences orelse return error.MissingVulkanFn;
-        const map_mem = self.loader.vkMapMemory orelse return error.MissingVulkanFn;
-        const unmap_mem = self.loader.vkUnmapMemory orelse return error.MissingVulkanFn;
 
-        // 1. Shader modules from already-compiled DXBC -> SPIR-V 1.6 words.
-        var vs_mod: vk.ShaderModule = vk.NULL_HANDLE;
-        var ps_mod: vk.ShaderModule = vk.NULL_HANDLE;
-        const vs_smci = vk.ShaderModuleCreateInfo{ .codeSize = vs_spv.len * 4, .pCode = vs_spv.ptr };
-        const ps_smci = vk.ShaderModuleCreateInfo{ .codeSize = ps_spv.len * 4, .pCode = ps_spv.ptr };
-        if (create_sh(self.dev, &vs_smci, null, &vs_mod) != .success) return error.VkShaderFailed;
-        defer destroy_sh(self.dev, vs_mod, null);
-        if (create_sh(self.dev, &ps_smci, null, &ps_mod) != .success) return error.VkShaderFailed;
-        defer destroy_sh(self.dev, ps_mod, null);
+        const vs_mod = try self.ensureShaderModule(state.vs);
+        const ps_mod = try self.ensureShaderModule(state.ps);
 
-        // 2. Upload vertex buffers & index buffer.
-        var vk_vbs: [MAX_BOUND_VBS]TempBuffer = @splat(.{});
-        defer for (&vk_vbs) |*b| self.destroyTempBuffer(b);
+        try self.ensureFrameActive();
+
+        // 1. Sync persistent vertex & index buffers.
         var bound_vb_handles: [MAX_BOUND_VBS]vk.Buffer = @splat(vk.NULL_HANDLE);
         var bound_vb_offs: [MAX_BOUND_VBS]u64 = @splat(0);
         var max_vb_slot: u32 = 0;
-
         for (0..MAX_BOUND_VBS) |s| {
             if (state.vbs[s]) |vb| {
-                vk_vbs[s] = try self.createHostBuffer(vk.BufferUsageFlags.VERTEX_BUFFER, vb.slice(), vb.desc.ByteWidth);
-                bound_vb_handles[s] = vk_vbs[s].buf;
+                bound_vb_handles[s] = try self.syncPersistentBuffer(vb);
                 bound_vb_offs[s] = state.vb_offsets[s];
                 max_vb_slot = @intCast(s + 1);
             }
         }
-
-        var vk_ib = TempBuffer{};
-        defer self.destroyTempBuffer(&vk_ib);
+        var vk_ib: vk.Buffer = vk.NULL_HANDLE;
         if (state.indexed) {
             const ib = state.ib orelse return error.MissingIndexBuffer;
-            vk_ib = try self.createHostBuffer(vk.BufferUsageFlags.INDEX_BUFFER, ib.slice(), ib.desc.ByteWidth);
+            vk_ib = try self.syncPersistentBuffer(ib);
         }
 
-        // 3. Upload constant buffers (b0..b13), sampled textures (t0..t7), and samplers (s0..s7).
+        // 2. Sync persistent CBs, SRV textures, and samplers; build descriptor writes & binding masks.
         var dsl_bindings: [MAX_BOUND_CBS + MAX_BOUND_SRVS * 2]vk.DescriptorSetLayoutBinding = undefined;
         var dsl_count: u32 = 0;
-
-        var vk_cbs: [MAX_BOUND_CBS]TempBuffer = @splat(.{});
-        defer for (&vk_cbs) |*b| self.destroyTempBuffer(b);
-        var cb_infos: [MAX_BOUND_CBS]vk.DescriptorBufferInfo = @splat(.{});
-
-        var vk_srvs: [MAX_BOUND_SRVS]TempImage = @splat(.{});
-        defer for (&vk_srvs) |*im| self.destroyTempImage(im);
-        var srv_infos: [MAX_BOUND_SRVS]vk.DescriptorImageInfo = @splat(.{});
-
-        var vk_samps: [MAX_BOUND_SRVS]vk.Sampler = @splat(vk.NULL_HANDLE);
-        defer for (vk_samps) |s| {
-            if (s != vk.NULL_HANDLE) {
-                if (self.loader.vkDestroySampler) |d| d(self.dev, s, null);
-            }
-        };
-        var samp_infos: [MAX_BOUND_SRVS]vk.DescriptorImageInfo = @splat(.{});
-
         var writes: [MAX_BOUND_CBS + MAX_BOUND_SRVS * 2]vk.WriteDescriptorSet = undefined;
         var write_count: u32 = 0;
-        var ubo_count: u32 = 0;
-        var img_count: u32 = 0;
-        var samp_count: u32 = 0;
+
+        var cb_infos: [MAX_BOUND_CBS]vk.DescriptorBufferInfo = @splat(.{});
+        var srv_infos: [MAX_BOUND_SRVS]vk.DescriptorImageInfo = @splat(.{});
+        var samp_infos: [MAX_BOUND_SRVS]vk.DescriptorImageInfo = @splat(.{});
+
+        var cb_mask: u32 = 0;
+        var srv_mask: u32 = 0;
+        var samp_mask: u32 = 0;
 
         for (0..MAX_BOUND_CBS) |slot| {
             const cb = state.vs_cbs[slot] orelse state.ps_cbs[slot] orelse continue;
-            vk_cbs[slot] = try self.createHostBuffer(vk.BufferUsageFlags.UNIFORM_BUFFER, cb.slice(), cb.desc.ByteWidth);
-            cb_infos[slot] = .{ .buffer = vk_cbs[slot].buf, .offset = 0, .range = vk_cbs[slot].size };
+            const vk_cb = try self.syncPersistentBuffer(cb);
+            cb_mask |= (@as(u32, 1) << @intCast(slot));
+            cb_infos[slot] = .{ .buffer = vk_cb, .offset = 0, .range = cb.vk_capacity };
             dsl_bindings[dsl_count] = .{
                 .binding = ir.BindingBase.cbuffer + @as(u32, @intCast(slot)),
                 .descriptorType = .uniform_buffer,
@@ -475,28 +774,47 @@ pub const GpuDevice = struct {
                 .pBufferInfo = @ptrCast(&cb_infos[slot]),
             };
             write_count += 1;
-            ubo_count += 1;
         }
 
         const Header = extern struct { lpVtbl: usize, tag: res.ResourceTag };
+        var srv_textures: [MAX_BOUND_SRVS]?*res.Texture2D = @splat(null);
         for (0..MAX_BOUND_SRVS) |slot| {
             if (state.ps_srvs[slot]) |srv| {
                 if (srv.resource) |r_unk| {
                     const hdr: *const Header = @ptrCast(@alignCast(r_unk));
                     if (hdr.tag == .texture2d) {
                         const tex: *res.Texture2D = @ptrCast(@alignCast(r_unk));
-                        const vk_fmt = dxgi.toVkFormat(tex.desc.Format);
-                        const use_fmt: vk.Format = if (vk_fmt == .undefined) .r8g8b8a8_unorm else vk_fmt;
-                        vk_srvs[slot] = try self.createImage2D(
-                            tex.desc.Width,
-                            tex.desc.Height,
-                            use_fmt,
-                            vk.ImageUsageFlags.SAMPLED | vk.ImageUsageFlags.TRANSFER_DST,
-                            vk.ImageAspectFlags.COLOR,
-                        );
-                        vk_srvs[slot].staging = try self.createHostBuffer(vk.BufferUsageFlags.TRANSFER_SRC, tex.slice(), tex.slice().len);
+                        try self.ensurePersistentImage(tex, false, false);
+                        srv_textures[slot] = tex;
+                        srv_mask |= (@as(u32, 1) << @intCast(slot));
+
+                        if (tex.gpu_dirty) {
+                            const stg = try self.createHostBuffer(vk.BufferUsageFlags.TRANSFER_SRC, tex.slice(), tex.slice().len);
+                            try self.deferred_staging.append(std.heap.page_allocator, stg);
+                            _ = try self.frame_tracker.transitionImage(tex.vk_image, vk.ImageAspectFlags.COLOR, .{
+                                .layout = .transfer_dst_optimal,
+                                .stage = vk.PipelineStageFlags2.COPY,
+                                .access = vk.AccessFlags2.TRANSFER_WRITE,
+                                .is_write = true,
+                            });
+                            self.frame_tracker.flush(self.frame_cmd, cmd_barrier2);
+                            const region = [_]vk.BufferImageCopy{.{
+                                .imageExtent = .{ .width = tex.desc.Width, .height = tex.desc.Height, .depth = 1 },
+                            }};
+                            cmd_copy_b2i(self.frame_cmd, stg.buf, tex.vk_image, .transfer_dst_optimal, 1, &region);
+                            tex.gpu_dirty = false;
+                            tex.vk_layout = .transfer_dst_optimal;
+                        }
+                        _ = try self.frame_tracker.transitionImage(tex.vk_image, vk.ImageAspectFlags.COLOR, .{
+                            .layout = .shader_read_only_optimal,
+                            .stage = vk.PipelineStageFlags2.FRAGMENT_SHADER,
+                            .access = vk.AccessFlags2.SHADER_SAMPLED_READ,
+                            .is_write = false,
+                        });
+                        tex.vk_layout = .shader_read_only_optimal;
+
                         srv_infos[slot] = .{
-                            .imageView = vk_srvs[slot].view,
+                            .imageView = tex.vk_view,
                             .imageLayout = .shader_read_only_optimal,
                         };
                         dsl_bindings[dsl_count] = .{
@@ -513,332 +831,225 @@ pub const GpuDevice = struct {
                             .pImageInfo = @ptrCast(&srv_infos[slot]),
                         };
                         write_count += 1;
-                        img_count += 1;
                     }
                 }
             }
 
-            const want_sampler = state.ps_samplers[slot] != null or vk_srvs[slot].img != vk.NULL_HANDLE;
-            if (want_sampler) {
-                if (self.loader.vkCreateSampler) |create_samp| {
-                    const sd: d3d.D3D11_SAMPLER_DESC = if (state.ps_samplers[slot]) |so| so.sampler_desc else .{};
-                    const flt = d3dFilterToVk(sd.Filter);
-                    const sci = vk.SamplerCreateInfo{
-                        .magFilter = flt.mag,
-                        .minFilter = flt.min,
-                        .mipmapMode = flt.mip,
-                        .addressModeU = d3dAddressModeToVk(sd.AddressU),
-                        .addressModeV = d3dAddressModeToVk(sd.AddressV),
-                        .addressModeW = d3dAddressModeToVk(sd.AddressW),
-                        .mipLodBias = sd.MipLODBias,
+            if (state.ps_samplers[slot] != null or srv_textures[slot] != null) {
+                const vk_s = self.ensureSampler(state.ps_samplers[slot]);
+                if (vk_s != vk.NULL_HANDLE) {
+                    samp_mask |= (@as(u32, 1) << @intCast(slot));
+                    samp_infos[slot] = .{ .sampler = vk_s };
+                    dsl_bindings[dsl_count] = .{
+                        .binding = ir.BindingBase.sampler + @as(u32, @intCast(slot)),
+                        .descriptorType = .sampler,
+                        .descriptorCount = 1,
+                        .stageFlags = vk.ShaderStageFlags.FRAGMENT | vk.ShaderStageFlags.VERTEX,
                     };
-                    if (create_samp(self.dev, &sci, null, &vk_samps[slot]) == .success) {
-                        samp_infos[slot] = .{ .sampler = vk_samps[slot] };
-                        dsl_bindings[dsl_count] = .{
-                            .binding = ir.BindingBase.sampler + @as(u32, @intCast(slot)),
-                            .descriptorType = .sampler,
-                            .descriptorCount = 1,
-                            .stageFlags = vk.ShaderStageFlags.FRAGMENT | vk.ShaderStageFlags.VERTEX,
-                        };
-                        dsl_count += 1;
-                        writes[write_count] = .{
-                            .dstBinding = ir.BindingBase.sampler + @as(u32, @intCast(slot)),
-                            .descriptorCount = 1,
-                            .descriptorType = .sampler,
-                            .pImageInfo = @ptrCast(&samp_infos[slot]),
-                        };
-                        write_count += 1;
-                        samp_count += 1;
-                    }
+                    dsl_count += 1;
+                    writes[write_count] = .{
+                        .dstBinding = ir.BindingBase.sampler + @as(u32, @intCast(slot)),
+                        .descriptorCount = 1,
+                        .descriptorType = .sampler,
+                        .pImageInfo = @ptrCast(&samp_infos[slot]),
+                    };
+                    write_count += 1;
                 }
             }
         }
 
-        // 4. Descriptor set layout, pool, set, and pipeline layout.
-        var dsl: vk.DescriptorSetLayout = vk.NULL_HANDLE;
-        var dpool: vk.DescriptorPool = vk.NULL_HANDLE;
-        var dset: vk.DescriptorSet = vk.NULL_HANDLE;
-
-        if (dsl_count > 0) {
-            const dsl_ci = vk.DescriptorSetLayoutCreateInfo{
-                .bindingCount = dsl_count,
-                .pBindings = &dsl_bindings,
-            };
-            if (create_dsl(self.dev, &dsl_ci, null, &dsl) != .success) return error.VkDslFailed;
-        }
-        defer if (dsl != vk.NULL_HANDLE) destroy_dsl(self.dev, dsl, null);
-
-        if (dsl_count > 0) {
-            var pool_sizes: [3]vk.DescriptorPoolSize = undefined;
-            var ps_count: u32 = 0;
-            if (ubo_count > 0) {
-                pool_sizes[ps_count] = .{ .type = .uniform_buffer, .descriptorCount = ubo_count };
-                ps_count += 1;
-            }
-            if (img_count > 0) {
-                pool_sizes[ps_count] = .{ .type = .sampled_image, .descriptorCount = img_count };
-                ps_count += 1;
-            }
-            if (samp_count > 0) {
-                pool_sizes[ps_count] = .{ .type = .sampler, .descriptorCount = samp_count };
-                ps_count += 1;
-            }
-            const dpci = vk.DescriptorPoolCreateInfo{
-                .maxSets = 1,
-                .poolSizeCount = ps_count,
-                .pPoolSizes = &pool_sizes,
-            };
-            if (create_dp(self.dev, &dpci, null, &dpool) != .success) return error.VkDpoolFailed;
-        }
-        defer if (dpool != vk.NULL_HANDLE) destroy_dp(self.dev, dpool, null);
-
-        if (dsl_count > 0) {
-            const dsai = vk.DescriptorSetAllocateInfo{
-                .descriptorPool = dpool,
-                .descriptorSetCount = 1,
-                .pSetLayouts = @ptrCast(&dsl),
-            };
-            if (alloc_ds(self.dev, &dsai, @ptrCast(&dset)) != .success) return error.VkAllocDsFailed;
-            for (0..write_count) |i| writes[i].dstSet = dset;
-            update_ds(self.dev, write_count, &writes, 0, null);
-        }
-
-        const plci = vk.PipelineLayoutCreateInfo{
-            .setLayoutCount = if (dsl != vk.NULL_HANDLE) 1 else 0,
-            .pSetLayouts = if (dsl != vk.NULL_HANDLE) @ptrCast(&dsl) else null,
-        };
-        var pipe_layout: vk.PipelineLayout = vk.NULL_HANDLE;
-        if (create_pl(self.dev, &plci, null, &pipe_layout) != .success) return error.VkPipeLayoutFailed;
-        defer destroy_pl(self.dev, pipe_layout, null);
-
-        // 5. Render target color image (+ optional depth image) and staging buffers.
+        // 3. Ensure persistent RTV color image (+ optional DSV depth image) exist in VRAM.
+        try self.ensurePersistentImage(state.rtv_tex, false, true);
         const raw_rt_fmt = dxgi.toVkFormat(state.rtv_tex.desc.Format);
         const rt_fmt: vk.Format = if (raw_rt_fmt == .undefined) .r8g8b8a8_unorm else raw_rt_fmt;
-        var color_img = try self.createImage2D(
-            width,
-            height,
-            rt_fmt,
-            vk.ImageUsageFlags.COLOR_ATTACHMENT | vk.ImageUsageFlags.TRANSFER_SRC | vk.ImageUsageFlags.TRANSFER_DST,
-            vk.ImageAspectFlags.COLOR,
-        );
-        defer self.destroyTempImage(&color_img);
 
-        const fb_bytes: u64 = @as(u64, state.rtv_tex.row_pitch) * height;
-        var readback_buf = try self.createHostBuffer(vk.BufferUsageFlags.TRANSFER_DST, null, fb_bytes);
-        defer self.destroyTempBuffer(&readback_buf);
-
-        const need_color_upload = !state.rtv_tex.pending_clear and state.rtv_tex.has_contents;
-        if (need_color_upload) {
-            color_img.staging = try self.createHostBuffer(vk.BufferUsageFlags.TRANSFER_SRC, state.rtv_tex.slice(), fb_bytes);
-        }
-
-        var has_depth = false;
-        var depth_vk_img: vk.Image = vk.NULL_HANDLE;
-        var depth_vk_view: vk.ImageView = vk.NULL_HANDLE;
-        var depth_prev_layout: vk.ImageLayout = .undefined;
-        var depth_load_op: vk.AttachmentLoadOp = .clear;
-        if (state.dsv_tex) |dtex| {
-            has_depth = true;
-            if (dtex.vk_image == vk.NULL_HANDLE) {
-                const ti = try self.createImage2D(
-                    width,
-                    height,
-                    .d32_sfloat,
-                    vk.ImageUsageFlags.DEPTH_STENCIL_ATTACHMENT,
-                    vk.ImageAspectFlags.DEPTH,
-                );
-                dtex.vk_image = ti.img;
-                dtex.vk_mem = ti.mem;
-                dtex.vk_view = ti.view;
-                dtex.vk_layout = .undefined;
-            }
-            depth_vk_img = dtex.vk_image;
-            depth_vk_view = dtex.vk_view;
-            depth_prev_layout = dtex.vk_layout;
-            depth_load_op = if (!dtex.pending_clear and dtex.has_contents and dtex.vk_layout != .undefined) .load else .clear;
-        }
-
-        // 6. Vertex input layout from ID3D11InputLayout + bound VB strides.
-        var v_bindings: [MAX_BOUND_VBS]vk.VertexInputBindingDescription = undefined;
-        var v_bind_count: u32 = 0;
-        var slot_used: [MAX_BOUND_VBS]bool = @splat(false);
-        var v_attrs: [16]vk.VertexInputAttributeDescription = undefined;
-        var v_attr_count: u32 = 0;
-
-        if (state.il) |il| {
-            const n = @min(il.element_count, 16);
-            for (0..n) |i| {
-                const elem = il.input_elements[i];
-                const slot = @min(elem.input_slot, MAX_BOUND_VBS - 1);
-                const vk_afmt = dxgi.toVkFormat(elem.format);
-                v_attrs[v_attr_count] = .{
-                    .location = elem.location,
-                    .binding = slot,
-                    .format = if (vk_afmt == .undefined) .r32g32b32a32_sfloat else vk_afmt,
-                    .offset = elem.byte_offset,
-                };
-                v_attr_count += 1;
-                if (!slot_used[slot]) {
-                    slot_used[slot] = true;
-                    v_bindings[v_bind_count] = .{
-                        .binding = slot,
-                        .stride = if (state.vb_strides[slot] > 0) state.vb_strides[slot] else 32,
-                        .inputRate = elem.instance_step,
-                    };
-                    v_bind_count += 1;
-                }
-            }
-        }
-
-        const stages = [_]vk.PipelineShaderStageCreateInfo{
-            .{ .stage = vk.ShaderStageFlags.VERTEX, .module = vs_mod, .pName = "main" },
-            .{ .stage = vk.ShaderStageFlags.FRAGMENT, .module = ps_mod, .pName = "main" },
-        };
-        const vi = vk.PipelineVertexInputStateCreateInfo{
-            .vertexBindingDescriptionCount = v_bind_count,
-            .pVertexBindingDescriptions = if (v_bind_count > 0) &v_bindings else null,
-            .vertexAttributeDescriptionCount = v_attr_count,
-            .pVertexAttributeDescriptions = if (v_attr_count > 0) &v_attrs else null,
-        };
-        const ia = vk.PipelineInputAssemblyStateCreateInfo{
-            .topology = d3dTopologyToVk(state.topology),
-        };
-        const vp_state = vk.PipelineViewportStateCreateInfo{ .viewportCount = 1, .scissorCount = 1 };
-
-        const rs_desc: d3d.D3D11_RASTERIZER_DESC = if (state.rasterizer) |r| r.rasterizer_desc else .{ .CullMode = 1 };
-        const rs = vk.PipelineRasterizationStateCreateInfo{
-            .polygonMode = if (rs_desc.FillMode == 2) 1 else 0,
-            .cullMode = d3dCullModeToVk(rs_desc.CullMode),
-            // Negative viewport height flips clip Y, so D3D CW front maps to Vulkan CCW.
-            .frontFace = if (rs_desc.FrontCounterClockwise != 0) 1 else 0,
-        };
-        const ms = vk.PipelineMultisampleStateCreateInfo{};
-
-        const ds_desc: d3d.D3D11_DEPTH_STENCIL_DESC = if (state.depth_stencil) |d| d.depth_stencil_desc else .{
-            .DepthEnable = if (has_depth) 1 else 0,
-            .DepthWriteMask = if (has_depth) 1 else 0,
-            .DepthFunc = 2,
-        };
-        const ds = vk.PipelineDepthStencilStateCreateInfo{
-            .depthTestEnable = if (has_depth and ds_desc.DepthEnable != 0) vk.TRUE else vk.FALSE,
-            .depthWriteEnable = if (has_depth and ds_desc.DepthWriteMask != 0) vk.TRUE else vk.FALSE,
-            .depthCompareOp = d3dCompareFuncToVk(ds_desc.DepthFunc),
-        };
-
-        const rt_blend = if (state.blend) |b| b.blend_desc.RenderTarget[0] else d3d.D3D11_RENDER_TARGET_BLEND_DESC{};
-        const cb_att = [_]vk.PipelineColorBlendAttachmentState{.{
-            .blendEnable = if (rt_blend.BlendEnable != 0) vk.TRUE else vk.FALSE,
-            .srcColorBlendFactor = d3dBlendFactorToVk(rt_blend.SrcBlend),
-            .dstColorBlendFactor = d3dBlendFactorToVk(rt_blend.DestBlend),
-            .srcAlphaBlendFactor = d3dBlendFactorToVk(rt_blend.SrcBlendAlpha),
-            .dstAlphaBlendFactor = d3dBlendFactorToVk(rt_blend.DestBlendAlpha),
-            .colorWriteMask = rt_blend.RenderTargetWriteMask,
-        }};
-        const cb_state = vk.PipelineColorBlendStateCreateInfo{
-            .attachmentCount = 1,
-            .pAttachments = &cb_att,
-        };
-        const dyn_states = [_]vk.DynamicState{ .viewport, .scissor };
-        const dyn = vk.PipelineDynamicStateCreateInfo{ .dynamicStateCount = 2, .pDynamicStates = &dyn_states };
-
-        const color_fmts = [_]vk.Format{rt_fmt};
-        const pipe_rend = vk.PipelineRenderingCreateInfo{
-            .colorAttachmentCount = 1,
-            .pColorAttachmentFormats = &color_fmts,
-            .depthAttachmentFormat = if (has_depth) .d32_sfloat else .undefined,
-        };
-        const gpci = [_]vk.GraphicsPipelineCreateInfo{.{
-            .pNext = &pipe_rend,
-            .stageCount = 2,
-            .pStages = &stages,
-            .pVertexInputState = &vi,
-            .pInputAssemblyState = &ia,
-            .pViewportState = &vp_state,
-            .pRasterizationState = &rs,
-            .pMultisampleState = &ms,
-            .pDepthStencilState = &ds,
-            .pColorBlendState = &cb_state,
-            .pDynamicState = &dyn,
-            .layout = pipe_layout,
-        }};
-        var pipeline: vk.Pipeline = vk.NULL_HANDLE;
-        if (create_gp(self.dev, vk.NULL_HANDLE, 1, &gpci, null, @ptrCast(&pipeline)) != .success) return error.VkPipelineFailed;
-        defer destroy_gp(self.dev, pipeline, null);
-
-        // 7. Record Vulkan 1.3 Dynamic Rendering + Sync2 command buffer.
-        const cbai = vk.CommandBufferAllocateInfo{ .commandPool = self.cmd_pool, .commandBufferCount = 1 };
-        var cmd_buf: vk.CommandBuffer = null;
-        if (alloc_cb(self.dev, &cbai, @ptrCast(&cmd_buf)) != .success or cmd_buf == null) return error.VkCmdBufFailed;
-        defer if (self.loader.vkFreeCommandBuffers) |free_cb| free_cb(self.dev, self.cmd_pool, 1, @ptrCast(&cmd_buf));
-
-        const cbbi = vk.CommandBufferBeginInfo{};
-        if (begin_cb(cmd_buf, &cbbi) != .success) return error.VkBeginCmdFailed;
-
-        var tracker = barriers.BarrierTracker.init(std.heap.page_allocator);
-        defer tracker.deinit();
-
-        // Upload bound SRV textures to GPU images.
-        for (0..MAX_BOUND_SRVS) |slot| {
-            if (vk_srvs[slot].img != vk.NULL_HANDLE) {
-                _ = try tracker.transitionImage(vk_srvs[slot].img, vk.ImageAspectFlags.COLOR, .{
-                    .layout = .transfer_dst_optimal,
-                    .stage = vk.PipelineStageFlags2.COPY,
-                    .access = vk.AccessFlags2.TRANSFER_WRITE,
-                    .is_write = true,
-                });
-            }
-        }
-        if (need_color_upload) {
-            _ = try tracker.transitionImage(color_img.img, vk.ImageAspectFlags.COLOR, .{
+        if (!state.rtv_tex.pending_clear and state.rtv_tex.gpu_dirty and state.rtv_tex.has_contents) {
+            const stg = try self.createHostBuffer(vk.BufferUsageFlags.TRANSFER_SRC, state.rtv_tex.slice(), state.rtv_tex.slice().len);
+            try self.deferred_staging.append(std.heap.page_allocator, stg);
+            _ = try self.frame_tracker.transitionImage(state.rtv_tex.vk_image, vk.ImageAspectFlags.COLOR, .{
                 .layout = .transfer_dst_optimal,
                 .stage = vk.PipelineStageFlags2.COPY,
                 .access = vk.AccessFlags2.TRANSFER_WRITE,
                 .is_write = true,
             });
-        }
-        tracker.flush(cmd_buf, cmd_barrier2);
-
-        for (0..MAX_BOUND_SRVS) |slot| {
-            if (vk_srvs[slot].img != vk.NULL_HANDLE) {
-                const region = [_]vk.BufferImageCopy{.{
-                    .imageExtent = .{ .width = vk_srvs[slot].width, .height = vk_srvs[slot].height, .depth = 1 },
-                }};
-                cmd_copy_b2i(cmd_buf, vk_srvs[slot].staging.buf, vk_srvs[slot].img, .transfer_dst_optimal, 1, &region);
-                _ = try tracker.transitionImage(vk_srvs[slot].img, vk.ImageAspectFlags.COLOR, .{
-                    .layout = .shader_read_only_optimal,
-                    .stage = vk.PipelineStageFlags2.FRAGMENT_SHADER,
-                    .access = vk.AccessFlags2.SHADER_SAMPLED_READ,
-                    .is_write = false,
-                });
-            }
-        }
-        if (need_color_upload) {
+            self.frame_tracker.flush(self.frame_cmd, cmd_barrier2);
             const region = [_]vk.BufferImageCopy{.{
                 .imageExtent = .{ .width = width, .height = height, .depth = 1 },
             }};
-            cmd_copy_b2i(cmd_buf, color_img.staging.buf, color_img.img, .transfer_dst_optimal, 1, &region);
+            cmd_copy_b2i(self.frame_cmd, stg.buf, state.rtv_tex.vk_image, .transfer_dst_optimal, 1, &region);
+            state.rtv_tex.gpu_dirty = false;
+            state.rtv_tex.vk_layout = .transfer_dst_optimal;
         }
 
-        _ = try tracker.transitionImage(color_img.img, vk.ImageAspectFlags.COLOR, .{
-            .layout = .color_attachment_optimal,
-            .stage = vk.PipelineStageFlags2.COLOR_ATTACHMENT_OUTPUT,
-            .access = vk.AccessFlags2.COLOR_ATTACHMENT_WRITE | vk.AccessFlags2.COLOR_ATTACHMENT_READ,
-            .is_write = true,
-        });
-        if (has_depth and depth_prev_layout != .depth_stencil_attachment_optimal) {
-            _ = try tracker.transitionImage(depth_vk_img, vk.ImageAspectFlags.DEPTH, .{
+        const has_depth = state.dsv_tex != null;
+        if (state.dsv_tex) |dtex| {
+            try self.ensurePersistentImage(dtex, true, false);
+            _ = try self.frame_tracker.transitionImage(dtex.vk_image, vk.ImageAspectFlags.DEPTH, .{
                 .layout = .depth_stencil_attachment_optimal,
                 .stage = vk.PipelineStageFlags2.EARLY_FRAGMENT_TESTS | vk.PipelineStageFlags2.LATE_FRAGMENT_TESTS,
                 .access = vk.AccessFlags2.DEPTH_STENCIL_ATTACHMENT_WRITE | vk.AccessFlags2.DEPTH_STENCIL_ATTACHMENT_READ,
                 .is_write = true,
             });
         }
-        tracker.flush(cmd_buf, cmd_barrier2);
 
-        const color_load: vk.AttachmentLoadOp = if (need_color_upload) .load else .clear;
+        _ = try self.frame_tracker.transitionImage(state.rtv_tex.vk_image, vk.ImageAspectFlags.COLOR, .{
+            .layout = .color_attachment_optimal,
+            .stage = vk.PipelineStageFlags2.COLOR_ATTACHMENT_OUTPUT,
+            .access = vk.AccessFlags2.COLOR_ATTACHMENT_WRITE | vk.AccessFlags2.COLOR_ATTACHMENT_READ,
+            .is_write = true,
+        });
+        self.frame_tracker.flush(self.frame_cmd, cmd_barrier2);
+
+        // 4. Lookup or build cached VkPipeline + VkPipelineLayout + VkDescriptorSetLayout!
+        const pkey = computePipelineKey(state, rt_fmt, has_depth, cb_mask, srv_mask, samp_mask);
+        const cached: CachedPipeline = if (self.pipeline_cache.get(pkey)) |hit| blk: {
+            self.pipeline_cache_hits += 1;
+            break :blk hit;
+        } else blk: {
+            self.pipeline_cache_misses += 1;
+
+            var dsl: vk.DescriptorSetLayout = vk.NULL_HANDLE;
+            if (dsl_count > 0) {
+                const dsl_ci = vk.DescriptorSetLayoutCreateInfo{
+                    .bindingCount = dsl_count,
+                    .pBindings = &dsl_bindings,
+                };
+                if (create_dsl(self.dev, &dsl_ci, null, &dsl) != .success) return error.VkDslFailed;
+            }
+
+            const plci = vk.PipelineLayoutCreateInfo{
+                .setLayoutCount = if (dsl != vk.NULL_HANDLE) 1 else 0,
+                .pSetLayouts = if (dsl != vk.NULL_HANDLE) @ptrCast(&dsl) else null,
+            };
+            var pipe_layout: vk.PipelineLayout = vk.NULL_HANDLE;
+            if (create_pl(self.dev, &plci, null, &pipe_layout) != .success) return error.VkPipeLayoutFailed;
+
+            var v_bindings: [MAX_BOUND_VBS]vk.VertexInputBindingDescription = undefined;
+            var v_bind_count: u32 = 0;
+            var slot_used: [MAX_BOUND_VBS]bool = @splat(false);
+            var v_attrs: [16]vk.VertexInputAttributeDescription = undefined;
+            var v_attr_count: u32 = 0;
+
+            if (state.il) |il| {
+                const n = @min(il.element_count, 16);
+                for (0..n) |i| {
+                    const elem = il.input_elements[i];
+                    const slot = @min(elem.input_slot, MAX_BOUND_VBS - 1);
+                    const vk_afmt = dxgi.toVkFormat(elem.format);
+                    v_attrs[v_attr_count] = .{
+                        .location = elem.location,
+                        .binding = slot,
+                        .format = if (vk_afmt == .undefined) .r32g32b32a32_sfloat else vk_afmt,
+                        .offset = elem.byte_offset,
+                    };
+                    v_attr_count += 1;
+                    if (!slot_used[slot]) {
+                        slot_used[slot] = true;
+                        v_bindings[v_bind_count] = .{
+                            .binding = slot,
+                            .stride = if (state.vb_strides[slot] > 0) state.vb_strides[slot] else 32,
+                            .inputRate = elem.instance_step,
+                        };
+                        v_bind_count += 1;
+                    }
+                }
+            }
+
+            const stages = [_]vk.PipelineShaderStageCreateInfo{
+                .{ .stage = vk.ShaderStageFlags.VERTEX, .module = vs_mod, .pName = "main" },
+                .{ .stage = vk.ShaderStageFlags.FRAGMENT, .module = ps_mod, .pName = "main" },
+            };
+            const vi = vk.PipelineVertexInputStateCreateInfo{
+                .vertexBindingDescriptionCount = v_bind_count,
+                .pVertexBindingDescriptions = if (v_bind_count > 0) &v_bindings else null,
+                .vertexAttributeDescriptionCount = v_attr_count,
+                .pVertexAttributeDescriptions = if (v_attr_count > 0) &v_attrs else null,
+            };
+            const ia = vk.PipelineInputAssemblyStateCreateInfo{ .topology = d3dTopologyToVk(state.topology) };
+            const vp_state = vk.PipelineViewportStateCreateInfo{ .viewportCount = 1, .scissorCount = 1 };
+
+            const rs_desc: d3d.D3D11_RASTERIZER_DESC = if (state.rasterizer) |r| r.rasterizer_desc else .{ .CullMode = 1 };
+            const rs = vk.PipelineRasterizationStateCreateInfo{
+                .polygonMode = if (rs_desc.FillMode == 2) 1 else 0,
+                .cullMode = d3dCullModeToVk(rs_desc.CullMode),
+                .frontFace = if (rs_desc.FrontCounterClockwise != 0) 1 else 0,
+            };
+            const ms = vk.PipelineMultisampleStateCreateInfo{};
+
+            const ds_desc: d3d.D3D11_DEPTH_STENCIL_DESC = if (state.depth_stencil) |d| d.depth_stencil_desc else .{
+                .DepthEnable = if (has_depth) 1 else 0,
+                .DepthWriteMask = if (has_depth) 1 else 0,
+                .DepthFunc = 2,
+            };
+            const ds = vk.PipelineDepthStencilStateCreateInfo{
+                .depthTestEnable = if (has_depth and ds_desc.DepthEnable != 0) vk.TRUE else vk.FALSE,
+                .depthWriteEnable = if (has_depth and ds_desc.DepthWriteMask != 0) vk.TRUE else vk.FALSE,
+                .depthCompareOp = d3dCompareFuncToVk(ds_desc.DepthFunc),
+            };
+
+            const rt_blend = if (state.blend) |b| b.blend_desc.RenderTarget[0] else d3d.D3D11_RENDER_TARGET_BLEND_DESC{};
+            const cb_att = [_]vk.PipelineColorBlendAttachmentState{.{
+                .blendEnable = if (rt_blend.BlendEnable != 0) vk.TRUE else vk.FALSE,
+                .srcColorBlendFactor = d3dBlendFactorToVk(rt_blend.SrcBlend),
+                .dstColorBlendFactor = d3dBlendFactorToVk(rt_blend.DestBlend),
+                .srcAlphaBlendFactor = d3dBlendFactorToVk(rt_blend.SrcBlendAlpha),
+                .dstAlphaBlendFactor = d3dBlendFactorToVk(rt_blend.DestBlendAlpha),
+                .colorWriteMask = rt_blend.RenderTargetWriteMask,
+            }};
+            const cb_state = vk.PipelineColorBlendStateCreateInfo{ .attachmentCount = 1, .pAttachments = &cb_att };
+            const dyn_states = [_]vk.DynamicState{ .viewport, .scissor };
+            const dyn = vk.PipelineDynamicStateCreateInfo{ .dynamicStateCount = 2, .pDynamicStates = &dyn_states };
+
+            const color_fmts = [_]vk.Format{rt_fmt};
+            const pipe_rend = vk.PipelineRenderingCreateInfo{
+                .colorAttachmentCount = 1,
+                .pColorAttachmentFormats = &color_fmts,
+                .depthAttachmentFormat = if (has_depth) .d32_sfloat else .undefined,
+            };
+            const gpci = [_]vk.GraphicsPipelineCreateInfo{.{
+                .pNext = &pipe_rend,
+                .stageCount = 2,
+                .pStages = &stages,
+                .pVertexInputState = &vi,
+                .pInputAssemblyState = &ia,
+                .pViewportState = &vp_state,
+                .pRasterizationState = &rs,
+                .pMultisampleState = &ms,
+                .pDepthStencilState = &ds,
+                .pColorBlendState = &cb_state,
+                .pDynamicState = &dyn,
+                .layout = pipe_layout,
+            }};
+            var pipeline: vk.Pipeline = vk.NULL_HANDLE;
+            if (create_gp(self.dev, vk.NULL_HANDLE, 1, &gpci, null, @ptrCast(&pipeline)) != .success) return error.VkPipelineFailed;
+
+            const entry = CachedPipeline{ .dsl = dsl, .layout = pipe_layout, .pipeline = pipeline };
+            try self.pipeline_cache.put(std.heap.page_allocator, pkey, entry);
+            break :blk entry;
+        };
+
+        // 5. Allocate & update descriptor set from persistent frame pool.
+        var dset: vk.DescriptorSet = vk.NULL_HANDLE;
+        if (cached.dsl != vk.NULL_HANDLE and write_count > 0) {
+            const dsai = vk.DescriptorSetAllocateInfo{
+                .descriptorPool = self.desc_pool,
+                .descriptorSetCount = 1,
+                .pSetLayouts = @ptrCast(&cached.dsl),
+            };
+            if (alloc_ds(self.dev, &dsai, @ptrCast(&dset)) != .success) return error.VkAllocDsFailed;
+            self.desc_sets_used += 1;
+            for (0..write_count) |i| writes[i].dstSet = dset;
+            update_ds(self.dev, write_count, &writes, 0, null);
+        }
+
+        // 6. Record Dynamic Rendering draw into active frame command buffer (NO submit/stall!).
+        const color_load: vk.AttachmentLoadOp = if (state.rtv_tex.pending_clear or state.rtv_tex.vk_layout == .undefined)
+            .clear
+        else
+            .load;
         const clear_rgba: [4]f32 = if (state.rtv_tex.pending_clear) state.rtv_tex.clear_color else .{ 0, 0, 0, 1 };
         const color_att = [_]vk.RenderingAttachmentInfo{.{
-            .imageView = color_img.view,
+            .imageView = state.rtv_tex.vk_view,
             .imageLayout = .color_attachment_optimal,
             .loadOp = color_load,
             .storeOp = .store,
@@ -846,9 +1057,9 @@ pub const GpuDevice = struct {
         }};
 
         var depth_att = vk.RenderingAttachmentInfo{
-            .imageView = depth_vk_view,
+            .imageView = if (state.dsv_tex) |dt| dt.vk_view else vk.NULL_HANDLE,
             .imageLayout = .depth_stencil_attachment_optimal,
-            .loadOp = depth_load_op,
+            .loadOp = if (state.dsv_tex) |dt| (if (dt.pending_clear or dt.vk_layout == .undefined) .clear else .load) else .clear,
             .storeOp = .store,
             .clearValue = .{ .depthStencil = .{
                 .depth = if (state.dsv_tex) |dt| dt.clear_depth else 1.0,
@@ -863,8 +1074,8 @@ pub const GpuDevice = struct {
             .pColorAttachments = &color_att,
             .pDepthAttachment = if (has_depth) &depth_att else null,
         };
-        cmd_begin_rend(cmd_buf, &rend_info);
-        cmd_bind_pipe(cmd_buf, 0, pipeline);
+        cmd_begin_rend(self.frame_cmd, &rend_info);
+        cmd_bind_pipe(self.frame_cmd, 0, cached.pipeline);
 
         const d3d_vp = state.viewport orelse d3d.D3D11_VIEWPORT{
             .TopLeftX = 0,
@@ -889,69 +1100,46 @@ pub const GpuDevice = struct {
                 .height = @intCast(@max(r.bottom - r.top, 1)),
             },
         } else .{ .extent = .{ .width = width, .height = height } }};
-        cmd_vp(cmd_buf, 0, 1, &vp);
-        cmd_sc(cmd_buf, 0, 1, &sc);
+        cmd_vp(self.frame_cmd, 0, 1, &vp);
+        cmd_sc(self.frame_cmd, 0, 1, &sc);
 
         if (dset != vk.NULL_HANDLE) {
-            cmd_bind_ds(cmd_buf, 0, pipe_layout, 0, 1, @ptrCast(&dset), 0, null);
+            cmd_bind_ds(self.frame_cmd, 0, cached.layout, 0, 1, @ptrCast(&dset), 0, null);
         }
         if (max_vb_slot > 0) {
             for (0..max_vb_slot) |s| {
                 if (bound_vb_handles[s] != vk.NULL_HANDLE) {
-                    cmd_vb(cmd_buf, @intCast(s), 1, @ptrCast(&bound_vb_handles[s]), @ptrCast(&bound_vb_offs[s]));
+                    cmd_vb(self.frame_cmd, @intCast(s), 1, @ptrCast(&bound_vb_handles[s]), @ptrCast(&bound_vb_offs[s]));
                 }
             }
         }
         if (state.indexed) {
             const idx_ty: vk.IndexType = if (state.ib_format == .R32_UINT) .uint32 else .uint16;
-            cmd_ib(cmd_buf, vk_ib.buf, state.ib_offset, idx_ty);
-            cmd_draw_idx(cmd_buf, state.count, 1, state.start, state.base_vertex, 0);
+            cmd_ib(self.frame_cmd, vk_ib, state.ib_offset, idx_ty);
+            cmd_draw_idx(self.frame_cmd, state.count, state.instance_count, state.start, state.base_vertex, state.first_instance);
         } else {
-            cmd_draw(cmd_buf, state.count, 1, state.start, 0);
+            cmd_draw(self.frame_cmd, state.count, state.instance_count, state.start, state.first_instance);
         }
-        cmd_end_rend(cmd_buf);
+        cmd_end_rend(self.frame_cmd);
 
-        // Read back color framebuffer to host-visible staging buffer.
-        _ = try tracker.transitionImage(color_img.img, vk.ImageAspectFlags.COLOR, .{
-            .layout = .transfer_src_optimal,
-            .stage = vk.PipelineStageFlags2.COPY,
-            .access = vk.AccessFlags2.TRANSFER_READ,
-            .is_write = false,
-        });
-        tracker.flush(cmd_buf, cmd_barrier2);
-
-        const copy_color = [_]vk.BufferImageCopy{.{
-            .imageExtent = .{ .width = width, .height = height, .depth = 1 },
-        }};
-        cmd_copy_i2b(cmd_buf, color_img.img, .transfer_src_optimal, readback_buf.buf, 1, &copy_color);
-        _ = end_cb(cmd_buf);
-
-        if (self.loader.vkResetFences) |rf| _ = rf(self.dev, 1, @ptrCast(&self.fence));
-        const submit = [_]vk.SubmitInfo{.{ .commandBufferCount = 1, .pCommandBuffers = @ptrCast(&cmd_buf) }};
-        if (q_submit(self.queue, 1, &submit, self.fence) != .success) return error.VkSubmitFailed;
-        _ = wait_fences(self.dev, 1, @ptrCast(&self.fence), vk.TRUE, std.math.maxInt(u64));
-
-        // Copy rendered framebuffer back to D3D11 Texture2D backing memory.
-        var mapped: ?*anyopaque = null;
-        if (map_mem(self.dev, readback_buf.mem, 0, fb_bytes, 0, &mapped) == .success and mapped != null) {
-            const src: [*]const u8 = @ptrCast(mapped.?);
-            const dst = state.rtv_tex.slice();
-            const n = @min(dst.len, @as(usize, @intCast(fb_bytes)));
-            @memcpy(dst[0..n], src[0..n]);
-            unmap_mem(self.dev, readback_buf.mem);
-        }
+        state.rtv_tex.vk_layout = .color_attachment_optimal;
         state.rtv_tex.pending_clear = false;
         state.rtv_tex.has_contents = true;
+        state.rtv_tex.cpu_stale = true;
+        state.rtv_tex.gpu_dirty = false;
 
         if (state.dsv_tex) |dtex| {
             dtex.vk_layout = .depth_stencil_attachment_optimal;
             dtex.pending_clear = false;
             dtex.has_contents = true;
         }
+
+        self.pending_draws += 1;
+        self.total_draws += 1;
     }
 };
 
-test "D3D11 to Vulkan pipeline state conversions" {
+test "D3D11 to Vulkan pipeline state conversions and cache key determinism" {
     try std.testing.expectEqual(@as(u32, 3), d3dTopologyToVk(.TRIANGLELIST));
     try std.testing.expectEqual(@as(u32, 4), d3dTopologyToVk(.TRIANGLESTRIP));
     try std.testing.expectEqual(@as(u32, 2), d3dCullModeToVk(3));
@@ -962,4 +1150,14 @@ test "D3D11 to Vulkan pipeline state conversions" {
     try std.testing.expectEqual(@as(u32, 1), flt.min);
     try std.testing.expectEqual(@as(u32, 1), flt.mag);
     try std.testing.expectEqual(@as(u32, 1), flt.mip);
+
+    var vs = res.Shader{ .kind = .vertex };
+    var ps = res.Shader{ .kind = .pixel };
+    var rt = res.Texture2D{};
+    const s1 = DrawState{ .vs = &vs, .ps = &ps, .rtv_tex = &rt };
+    const k1 = computePipelineKey(&s1, .r8g8b8a8_unorm, true, 1, 1, 1);
+    const k2 = computePipelineKey(&s1, .r8g8b8a8_unorm, true, 1, 1, 1);
+    const k3 = computePipelineKey(&s1, .b8g8r8a8_unorm, true, 1, 1, 1);
+    try std.testing.expectEqual(k1, k2);
+    try std.testing.expect(k1 != k3);
 }

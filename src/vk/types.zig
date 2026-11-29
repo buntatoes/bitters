@@ -376,12 +376,13 @@ pub const ExtensionProperties = extern struct {
 };
 
 pub const PhysicalDeviceLimits = extern struct {
-    // 504 bytes of standard Vulkan 1.0 VkPhysicalDeviceLimits (padded cleanly to exact ABI size).
+    // 504 bytes of standard Vulkan 1.0 VkPhysicalDeviceLimits (8-byte aligned due to VkDeviceSize fields).
     maxImageDimension1D: u32 = 0,
     maxImageDimension2D: u32 = 0,
     maxImageDimension3D: u32 = 0,
     maxImageDimensionCube: u32 = 0,
-    _rest: [488]u8 = @splat(0),
+    _rest_head: [480]u8 = @splat(0),
+    _align_tail: u64 = 0,
 };
 
 pub const PhysicalDeviceSparseProperties = extern struct {
@@ -1062,4 +1063,8 @@ test "Vulkan ABI struct sizes and API version packing" {
     try std.testing.expectEqual(@as(usize, 8), @sizeOf(Image));
     try std.testing.expectEqual(@as(usize, 8), @sizeOf(SwapchainKHR));
     try std.testing.expectEqual(@as(usize, 504), @sizeOf(PhysicalDeviceLimits));
+    try std.testing.expectEqual(@as(usize, 8), @alignOf(PhysicalDeviceLimits));
+    try std.testing.expectEqual(@as(usize, 296), @offsetOf(PhysicalDeviceProperties, "limits"));
+    try std.testing.expectEqual(@as(usize, 800), @offsetOf(PhysicalDeviceProperties, "sparseProperties"));
+    try std.testing.expectEqual(@as(usize, 824), @sizeOf(PhysicalDeviceProperties));
 }

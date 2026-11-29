@@ -109,10 +109,14 @@ pub const IID = struct {
     pub const IDXGIFactory6 = Guid.from(0xC1B6694F, 0xFF09, 0x44A9, 0xB0, 0x3C, 0x77, 0x90, 0x0A, 0x0A, 0x1D, 0x17);
     pub const IDXGIDevice = Guid.from(0x54EC77FA, 0x1377, 0x44E6, 0x8C, 0x32, 0x88, 0xFD, 0x5F, 0x44, 0xC8, 0x4C);
     pub const IDXGIDevice1 = Guid.from(0x77DB970F, 0x6276, 0x48BA, 0xBA, 0x28, 0x07, 0x01, 0x43, 0xB4, 0x39, 0x2C);
+    pub const IDXGIDevice2 = Guid.from(0x05008617, 0xFBFD, 0x4051, 0xA7, 0x90, 0x14, 0x48, 0x84, 0xB4, 0xF6, 0xA9);
+    pub const IDXGIDevice3 = Guid.from(0x6007896C, 0x3244, 0x4AFD, 0xBF, 0x18, 0xA6, 0xD3, 0xBE, 0xDA, 0x50, 0x23);
 
     // Direct3D 11 core interfaces
     pub const ID3D11Device = Guid.from(0xDB6F6DDB, 0xAC77, 0x4E88, 0x82, 0x53, 0x81, 0x9D, 0xF9, 0xBB, 0xF1, 0x40);
+    pub const ID3D11Device1 = Guid.from(0xA04BFB29, 0x08EF, 0x43D6, 0xA4, 0x9C, 0xA9, 0xBD, 0xBD, 0xCB, 0xE6, 0x86);
     pub const ID3D11DeviceContext = Guid.from(0xC0BFA96C, 0xE089, 0x44FB, 0x8E, 0xAF, 0x26, 0xF8, 0x79, 0x61, 0x90, 0xDA);
+    pub const ID3D11DeviceContext1 = Guid.from(0xBB2C6FAA, 0xB5FB, 0x4082, 0x8E, 0x6B, 0x38, 0x8B, 0x8C, 0xFA, 0x90, 0xE1);
     pub const ID3D11Resource = Guid.from(0xDC8E63F3, 0xD12B, 0x4952, 0xB4, 0x7B, 0x5E, 0x45, 0x02, 0x6A, 0x86, 0x2D);
     pub const ID3D11Buffer = Guid.from(0x48570B85, 0xD1EE, 0x4FCD, 0xA2, 0x50, 0xEB, 0x35, 0x07, 0x22, 0xB0, 0x37);
     pub const ID3D11Texture1D = Guid.from(0xF8FB5C27, 0xC6B3, 0x4F75, 0xA4, 0xC8, 0x43, 0x9A, 0xF2, 0xEF, 0x56, 0x4C);
@@ -144,6 +148,39 @@ pub const IUnknownVtbl = extern struct {
 
 pub const IUnknown = extern struct {
     lpVtbl: *const IUnknownVtbl,
+};
+
+/// Descriptor returned by IBittersVulkanBridge::CreateBackbufferTexture across DLL boundaries.
+pub const BittersBackbufferInfo = extern struct {
+    texture_unk: ?*IUnknown = null,
+    pixels_ptr: ?[*]const u8 = null,
+    pixels_len: usize = 0,
+    row_pitch: u32 = 0,
+    is_rgba: u32 = 0,
+};
+
+/// Internal cross-DLL COM interface implemented by Bitters D3D11 Device so dxgi.dll
+/// SwapChain instances can allocate backbuffer textures and trigger GPU flush/readback on Present.
+pub const IBittersVulkanBridgeVtbl = extern struct {
+    // IUnknown (0..2)
+    QueryInterface: *const fn (self: *anyopaque, riid: *const Guid, ppv: *?*anyopaque) callconv(win_cc) i32,
+    AddRef: *const fn (self: *anyopaque) callconv(win_cc) u32,
+    Release: *const fn (self: *anyopaque) callconv(win_cc) u32,
+    // IBittersVulkanBridge (3..4)
+    CreateBackbufferTexture: *const fn (
+        self: *anyopaque,
+        width: u32,
+        height: u32,
+        dxgi_format: u32,
+        sample_count: u32,
+        sample_quality: u32,
+        out_info: *BittersBackbufferInfo,
+    ) callconv(win_cc) i32,
+    FlushForPresent: *const fn (self: *anyopaque, backbuffer_unk: ?*anyopaque) callconv(win_cc) void,
+};
+
+pub const IBittersVulkanBridge = extern struct {
+    lpVtbl: *const IBittersVulkanBridgeVtbl,
 };
 
 /// Lock-free atomic COM reference counter mixin (extern-layout safe for COM structs).
@@ -208,6 +245,10 @@ test "COM Guid layout, IID uniqueness, and ComRefCount lifecycle" {
     assertVtableSlot(IUnknownVtbl, "QueryInterface", 0);
     assertVtableSlot(IUnknownVtbl, "AddRef", 1);
     assertVtableSlot(IUnknownVtbl, "Release", 2);
+
+    assertVtableCount(IBittersVulkanBridgeVtbl, 5);
+    assertVtableSlot(IBittersVulkanBridgeVtbl, "CreateBackbufferTexture", 3);
+    assertVtableSlot(IBittersVulkanBridgeVtbl, "FlushForPresent", 4);
 
     var rc = ComRefCount{};
     try std.testing.expectEqual(@as(u32, 1), rc.load());

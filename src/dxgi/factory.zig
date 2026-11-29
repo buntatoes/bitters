@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (c) 2026 buntatoes
 //
-// IDXGIFactory / IDXGIFactory1 / IDXGIFactory2 COM implementation backed by Vulkan 1.3/1.4.
+// IDXGIFactory through IDXGIFactory6 COM implementation backed by Vulkan 1.3/1.4.
 
 const std = @import("std");
 const abi = @import("../com/abi.zig");
@@ -14,7 +14,7 @@ const swapchain_mod = @import("swapchain.zig");
 const win_cc = abi.win_cc;
 const HResult = abi.HResult;
 
-pub const IDXGIFactory2Vtbl = extern struct {
+pub const IDXGIFactory6Vtbl = extern struct {
     // IUnknown (0..2)
     QueryInterface: *const fn (*anyopaque, *const abi.Guid, *?*anyopaque) callconv(win_cc) i32,
     AddRef: *const fn (*anyopaque) callconv(win_cc) u32,
@@ -45,17 +45,33 @@ pub const IDXGIFactory2Vtbl = extern struct {
     RegisterOcclusionStatusEvent: *const fn (*anyopaque, ?*anyopaque, *u32) callconv(win_cc) i32,
     UnregisterOcclusionStatus: *const fn (*anyopaque, u32) callconv(win_cc) void,
     CreateSwapChainForComposition: *const fn (*anyopaque, ?*anyopaque, *const dxgi.DXGI_SWAP_CHAIN_DESC1, ?*anyopaque, *?*anyopaque) callconv(win_cc) i32,
+    // IDXGIFactory3 (25)
+    GetCreationFlags: *const fn (*anyopaque) callconv(win_cc) u32,
+    // IDXGIFactory4 (26..27)
+    EnumAdapterByLuid: *const fn (*anyopaque, dxgi.LUID, *const abi.Guid, *?*anyopaque) callconv(win_cc) i32,
+    EnumWarpAdapter: *const fn (*anyopaque, *const abi.Guid, *?*anyopaque) callconv(win_cc) i32,
+    // IDXGIFactory5 (28)
+    CheckFeatureSupport: *const fn (*anyopaque, u32, ?*anyopaque, u32) callconv(win_cc) i32,
+    // IDXGIFactory6 (29)
+    EnumAdapterByGpuPreference: *const fn (*anyopaque, u32, u32, *const abi.Guid, *?*anyopaque) callconv(win_cc) i32,
 };
 
+pub const IDXGIFactory2Vtbl = IDXGIFactory6Vtbl;
+
 comptime {
-    abi.assertVtableCount(IDXGIFactory2Vtbl, 25);
-    abi.assertVtableSlot(IDXGIFactory2Vtbl, "EnumAdapters", 7);
-    abi.assertVtableSlot(IDXGIFactory2Vtbl, "MakeWindowAssociation", 8);
-    abi.assertVtableSlot(IDXGIFactory2Vtbl, "CreateSwapChain", 10);
-    abi.assertVtableSlot(IDXGIFactory2Vtbl, "EnumAdapters1", 12);
-    abi.assertVtableSlot(IDXGIFactory2Vtbl, "IsCurrent", 13);
-    abi.assertVtableSlot(IDXGIFactory2Vtbl, "CreateSwapChainForHwnd", 15);
-    abi.assertVtableSlot(IDXGIFactory2Vtbl, "CreateSwapChainForComposition", 24);
+    abi.assertVtableCount(IDXGIFactory6Vtbl, 30);
+    abi.assertVtableSlot(IDXGIFactory6Vtbl, "EnumAdapters", 7);
+    abi.assertVtableSlot(IDXGIFactory6Vtbl, "MakeWindowAssociation", 8);
+    abi.assertVtableSlot(IDXGIFactory6Vtbl, "CreateSwapChain", 10);
+    abi.assertVtableSlot(IDXGIFactory6Vtbl, "EnumAdapters1", 12);
+    abi.assertVtableSlot(IDXGIFactory6Vtbl, "IsCurrent", 13);
+    abi.assertVtableSlot(IDXGIFactory6Vtbl, "CreateSwapChainForHwnd", 15);
+    abi.assertVtableSlot(IDXGIFactory6Vtbl, "CreateSwapChainForComposition", 24);
+    abi.assertVtableSlot(IDXGIFactory6Vtbl, "GetCreationFlags", 25);
+    abi.assertVtableSlot(IDXGIFactory6Vtbl, "EnumAdapterByLuid", 26);
+    abi.assertVtableSlot(IDXGIFactory6Vtbl, "EnumWarpAdapter", 27);
+    abi.assertVtableSlot(IDXGIFactory6Vtbl, "CheckFeatureSupport", 28);
+    abi.assertVtableSlot(IDXGIFactory6Vtbl, "EnumAdapterByGpuPreference", 29);
 }
 
 pub const MAX_ADAPTERS: usize = 8;
@@ -167,7 +183,11 @@ pub const Factory = extern struct {
             riid.eql(abi.IID.IDXGIObject) or
             riid.eql(abi.IID.IDXGIFactory) or
             riid.eql(abi.IID.IDXGIFactory1) or
-            riid.eql(abi.IID.IDXGIFactory2))
+            riid.eql(abi.IID.IDXGIFactory2) or
+            riid.eql(abi.IID.IDXGIFactory3) or
+            riid.eql(abi.IID.IDXGIFactory4) or
+            riid.eql(abi.IID.IDXGIFactory5) or
+            riid.eql(abi.IID.IDXGIFactory6))
         {
             _ = self.refs.addRef();
             ppv.* = self;
@@ -346,9 +366,62 @@ pub const Factory = extern struct {
         pp.* = null;
         return HResult.E_NOTIMPL;
     }
+
+    fn getCreationFlags(_: *anyopaque) callconv(win_cc) u32 {
+        return 0;
+    }
+
+    fn enumAdapterByLuid(self_raw: *anyopaque, luid: dxgi.LUID, riid: *const abi.Guid, pp_adapter: *?*anyopaque) callconv(win_cc) i32 {
+        const self = fromOpaque(self_raw);
+        var match_idx: u32 = 0;
+        for (0..self.state.adapter_count) |i| {
+            if (self.state.adapters[i].luid_low == luid.LowPart and luid.HighPart == 0) {
+                match_idx = @intCast(i);
+                break;
+            }
+        }
+        var ad_raw: ?*anyopaque = null;
+        const hr = self.enumAdaptersCommon(match_idx, &ad_raw);
+        if (HResult.failed(hr) or ad_raw == null) {
+            pp_adapter.* = null;
+            return hr;
+        }
+        const ad: *adapter_mod.Adapter = @ptrCast(@alignCast(ad_raw.?));
+        const qhr = ad.lpVtbl.QueryInterface(ad, riid, pp_adapter);
+        _ = ad.lpVtbl.Release(ad);
+        return qhr;
+    }
+
+    fn enumWarpAdapter(self_raw: *anyopaque, riid: *const abi.Guid, pp_adapter: *?*anyopaque) callconv(win_cc) i32 {
+        return enumAdapterByGpuPreference(self_raw, 0, 0, riid, pp_adapter);
+    }
+
+    fn checkFeatureSupport(_: *anyopaque, feature: u32, support_data: ?*anyopaque, support_data_size: u32) callconv(win_cc) i32 {
+        // DXGI_FEATURE_PRESENT_ALLOW_TEARING (0)
+        if (feature == 0 and support_data != null and support_data_size >= @sizeOf(i32)) {
+            const out: *i32 = @ptrCast(@alignCast(support_data.?));
+            out.* = 0;
+            return HResult.S_OK;
+        }
+        return HResult.E_INVALIDARG;
+    }
+
+    fn enumAdapterByGpuPreference(self_raw: *anyopaque, adapter_idx: u32, _: u32, riid: *const abi.Guid, pp_adapter: *?*anyopaque) callconv(win_cc) i32 {
+        const self = fromOpaque(self_raw);
+        var ad_raw: ?*anyopaque = null;
+        const hr = self.enumAdaptersCommon(adapter_idx, &ad_raw);
+        if (HResult.failed(hr) or ad_raw == null) {
+            pp_adapter.* = null;
+            return hr;
+        }
+        const ad: *adapter_mod.Adapter = @ptrCast(@alignCast(ad_raw.?));
+        const qhr = ad.lpVtbl.QueryInterface(ad, riid, pp_adapter);
+        _ = ad.lpVtbl.Release(ad);
+        return qhr;
+    }
 };
 
-const factory_vtbl = IDXGIFactory2Vtbl{
+const factory_vtbl = IDXGIFactory6Vtbl{
     .QueryInterface = Factory.queryInterface,
     .AddRef = Factory.addRef,
     .Release = Factory.release,
@@ -374,6 +447,11 @@ const factory_vtbl = IDXGIFactory2Vtbl{
     .RegisterOcclusionStatusEvent = Factory.registerOcclusionStatusEvent,
     .UnregisterOcclusionStatus = Factory.unregisterOcclusionStatus,
     .CreateSwapChainForComposition = Factory.createSwapChainForComposition,
+    .GetCreationFlags = Factory.getCreationFlags,
+    .EnumAdapterByLuid = Factory.enumAdapterByLuid,
+    .EnumWarpAdapter = Factory.enumWarpAdapter,
+    .CheckFeatureSupport = Factory.checkFeatureSupport,
+    .EnumAdapterByGpuPreference = Factory.enumAdapterByGpuPreference,
 };
 
 pub fn createFactoryCommon(riid: *const abi.Guid, pp_factory: *?*anyopaque) i32 {

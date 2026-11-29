@@ -20,7 +20,7 @@ pub export fn DllMain(_: ?*anyopaque, _: u32, _: ?*anyopaque) callconv(win_cc) a
 }
 
 pub export fn D3D11CreateDevice(
-    _: ?*anyopaque,
+    p_adapter: ?*anyopaque,
     _: u32,
     _: ?*anyopaque,
     flags: u32,
@@ -31,11 +31,11 @@ pub export fn D3D11CreateDevice(
     p_feature_level: ?*u32,
     pp_context: ?*?*anyopaque,
 ) callconv(win_cc) i32 {
-    return d3d_dev.createDeviceCommon(flags, feature_levels, feature_level_count, pp_device, p_feature_level, pp_context);
+    return d3d_dev.createDeviceWithAdapter(p_adapter, flags, feature_levels, feature_level_count, pp_device, p_feature_level, pp_context);
 }
 
 pub export fn D3D11CreateDeviceAndSwapChain(
-    _: ?*anyopaque,
+    p_adapter: ?*anyopaque,
     _: u32,
     _: ?*anyopaque,
     flags: u32,
@@ -48,7 +48,8 @@ pub export fn D3D11CreateDeviceAndSwapChain(
     p_feature_level: ?*u32,
     pp_context: ?*?*anyopaque,
 ) callconv(win_cc) i32 {
-    return d3d_dev.createDeviceAndSwapChainCommon(
+    return d3d_dev.createDeviceAndSwapChainWithAdapter(
+        p_adapter,
         flags,
         feature_levels,
         feature_level_count,
@@ -57,6 +58,32 @@ pub export fn D3D11CreateDeviceAndSwapChain(
         pp_device,
         p_feature_level,
         pp_context,
+    );
+}
+
+pub export fn D3D11On12CreateDevice(
+    p_device: ?*anyopaque,
+    flags: u32,
+    feature_levels: ?[*]const u32,
+    feature_level_count: u32,
+    pp_command_queues: ?[*]const ?*anyopaque,
+    num_queues: u32,
+    node_mask: u32,
+    pp_device: ?*?*anyopaque,
+    pp_immediate_context: ?*?*anyopaque,
+    p_chosen_feature_level: ?*u32,
+) callconv(win_cc) i32 {
+    return d3d_dev.createDeviceOn12Common(
+        p_device,
+        flags,
+        feature_levels,
+        feature_level_count,
+        pp_command_queues,
+        num_queues,
+        node_mask,
+        pp_device,
+        pp_immediate_context,
+        p_chosen_feature_level,
     );
 }
 

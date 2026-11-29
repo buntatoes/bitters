@@ -51,26 +51,73 @@ pub const SpvOp = enum(u16) {
     sampled_image = 86,
     image_sample_implicit_lod = 87,
     image_sample_explicit_lod = 88,
+    image_sample_dref_implicit_lod = 89,
+    image_sample_dref_explicit_lod = 90,
+    image_fetch = 95,
+    image_query_size_lod = 103,
+    image_query_levels = 106,
+    convert_f_to_u = 109,
+    convert_f_to_s = 110,
+    convert_s_to_f = 111,
+    convert_u_to_f = 112,
     bitcast = 124,
+    s_negate = 126,
     f_negate = 127,
     i_add = 128,
     f_add = 129,
     i_mul = 132,
     f_mul = 133,
+    u_div = 134,
+    f_div = 136,
+    u_mod = 137,
     dot = 148,
+    u_mul_extended = 151,
+    s_mul_extended = 152,
+    select = 169,
     i_equal = 170,
     i_not_equal = 171,
+    u_greater_than_equal = 174,
+    s_greater_than_equal = 175,
+    u_less_than = 176,
+    s_less_than = 177,
+    f_ord_equal = 180,
+    f_unord_not_equal = 183,
+    f_ord_less_than = 184,
+    f_ord_greater_than_equal = 190,
     shift_right_logical = 194,
+    shift_right_arithmetic = 195,
+    shift_left_logical = 196,
+    bitwise_or = 197,
+    bitwise_xor = 198,
+    bitwise_and = 199,
+    not = 200,
+    dpdx = 207,
+    dpdy = 208,
+    dpdx_fine = 210,
+    dpdy_fine = 211,
+    dpdx_coarse = 212,
+    dpdy_coarse = 213,
     loop_merge = 246,
     selection_merge = 247,
     label = 248,
     branch = 249,
     branch_conditional = 250,
+    kill = 252,
     ret = 253,
+    demote_to_helper_invocation = 5380,
 };
 
 pub const Capability = struct {
     pub const shader: u32 = 1;
+    pub const image_query: u32 = 50;
+    pub const derivative_control: u32 = 51;
+    pub const demote_to_helper_invocation: u32 = 5379;
+};
+
+pub const ImageOperands = struct {
+    pub const bias: u32 = 0x01;
+    pub const lod: u32 = 0x02;
+    pub const grad: u32 = 0x04;
 };
 
 pub const AddressingModel = struct {
@@ -125,11 +172,25 @@ pub const BuiltIn = struct {
 };
 
 pub const GlslStd450 = struct {
+    pub const round_even: u32 = 2;
+    pub const trunc: u32 = 3;
     pub const f_abs: u32 = 4;
+    pub const s_abs: u32 = 5;
+    pub const floor: u32 = 8;
+    pub const ceil: u32 = 9;
+    pub const fract: u32 = 10;
+    pub const sin: u32 = 13;
+    pub const cos: u32 = 14;
+    pub const exp2: u32 = 29;
+    pub const log2: u32 = 30;
     pub const sqrt: u32 = 31;
     pub const inverse_sqrt: u32 = 32;
     pub const f_min: u32 = 37;
+    pub const u_min: u32 = 38;
+    pub const s_min: u32 = 39;
     pub const f_max: u32 = 40;
+    pub const u_max: u32 = 41;
+    pub const s_max: u32 = 42;
     pub const f_clamp: u32 = 43;
     pub const fma: u32 = 50;
 };
@@ -167,12 +228,17 @@ const Emitter = struct {
     ty_u32: u32 = 0,
     ty_i32: u32 = 0,
     ty_f32: u32 = 0,
+    ty_vec4b: u32 = 0,
     ty_vec2f: u32 = 0,
     ty_vec3f: u32 = 0,
     ty_vec4f: u32 = 0,
+    ty_vec2u: u32 = 0,
     ty_vec3u: u32 = 0,
     ty_vec4u: u32 = 0,
+    ty_vec2i: u32 = 0,
     ty_vec4i: u32 = 0,
+    ty_struct_vec4i_x2: u32 = 0,
+    ty_struct_vec4u_x2: u32 = 0,
     ty_img_2d: u32 = 0,
     ty_sampler: u32 = 0,
     ty_sampled_img_2d: u32 = 0,
@@ -185,6 +251,7 @@ const Emitter = struct {
     const_i32_map: std.AutoHashMapUnmanaged(u32, u32) = .empty,
     const_vec4f_map: std.AutoHashMapUnmanaged([4]u32, u32) = .empty,
     const_vec4u_map: std.AutoHashMapUnmanaged([4]u32, u32) = .empty,
+    const_vec4i_map: std.AutoHashMapUnmanaged([4]u32, u32) = .empty,
     const_true_id: u32 = 0,
     const_false_id: u32 = 0,
 
@@ -204,6 +271,7 @@ const Emitter = struct {
         self.const_i32_map.deinit(self.allocator);
         self.const_vec4f_map.deinit(self.allocator);
         self.const_vec4u_map.deinit(self.allocator);
+        self.const_vec4i_map.deinit(self.allocator);
     }
 
     fn allocId(self: *Emitter) u32 {
@@ -295,6 +363,9 @@ const Emitter = struct {
         self.ty_f32 = self.allocId();
         try self.emitInst(&self.sec_types_globals, .type_float, &.{ self.ty_f32, 32 });
 
+        self.ty_vec4b = self.allocId();
+        try self.emitInst(&self.sec_types_globals, .type_vector, &.{ self.ty_vec4b, self.ty_bool, 4 });
+
         self.ty_vec2f = self.allocId();
         try self.emitInst(&self.sec_types_globals, .type_vector, &.{ self.ty_vec2f, self.ty_f32, 2 });
 
@@ -304,11 +375,17 @@ const Emitter = struct {
         self.ty_vec4f = self.allocId();
         try self.emitInst(&self.sec_types_globals, .type_vector, &.{ self.ty_vec4f, self.ty_f32, 4 });
 
+        self.ty_vec2u = self.allocId();
+        try self.emitInst(&self.sec_types_globals, .type_vector, &.{ self.ty_vec2u, self.ty_u32, 2 });
+
         self.ty_vec3u = self.allocId();
         try self.emitInst(&self.sec_types_globals, .type_vector, &.{ self.ty_vec3u, self.ty_u32, 3 });
 
         self.ty_vec4u = self.allocId();
         try self.emitInst(&self.sec_types_globals, .type_vector, &.{ self.ty_vec4u, self.ty_u32, 4 });
+
+        self.ty_vec2i = self.allocId();
+        try self.emitInst(&self.sec_types_globals, .type_vector, &.{ self.ty_vec2i, self.ty_i32, 2 });
 
         self.ty_vec4i = self.allocId();
         try self.emitInst(&self.sec_types_globals, .type_vector, &.{ self.ty_vec4i, self.ty_i32, 4 });
@@ -317,12 +394,32 @@ const Emitter = struct {
         try self.emitInst(&self.sec_types_globals, .type_function, &.{ self.ty_fn_void, self.ty_void });
     }
 
+    fn getStructVec4iX2Type(self: *Emitter) !u32 {
+        if (self.ty_struct_vec4i_x2 == 0) {
+            self.ty_struct_vec4i_x2 = self.allocId();
+            try self.emitInst(&self.sec_types_globals, .type_struct, &.{
+                self.ty_struct_vec4i_x2, self.ty_vec4i, self.ty_vec4i,
+            });
+        }
+        return self.ty_struct_vec4i_x2;
+    }
+
+    fn getStructVec4uX2Type(self: *Emitter) !u32 {
+        if (self.ty_struct_vec4u_x2 == 0) {
+            self.ty_struct_vec4u_x2 = self.allocId();
+            try self.emitInst(&self.sec_types_globals, .type_struct, &.{
+                self.ty_struct_vec4u_x2, self.ty_vec4u, self.ty_vec4u,
+            });
+        }
+        return self.ty_struct_vec4u_x2;
+    }
+
     fn getImage2dType(self: *Emitter) !u32 {
         if (self.ty_img_2d == 0) {
             self.ty_img_2d = self.allocId();
-            // OpTypeImage %id %f32 Dim2D(1) Depth(0) Arrayed(0) MS(0) Sampled(1) FormatUnknown(0)
+            // OpTypeImage %id %f32 Dim2D(1) Depth(2=unspecified) Arrayed(0) MS(0) Sampled(1) FormatUnknown(0)
             try self.emitInst(&self.sec_types_globals, .type_image, &.{
-                self.ty_img_2d, self.ty_f32, 1, 0, 0, 0, 1, 0,
+                self.ty_img_2d, self.ty_f32, 1, 2, 0, 0, 1, 0,
             });
         }
         return self.ty_img_2d;
@@ -355,13 +452,21 @@ const Emitter = struct {
                 .u32 => self.ty_u32,
             },
             .vector => |v| switch (v.elem) {
+                .bool => self.ty_vec4b,
                 .f32 => switch (v.count) {
                     2 => self.ty_vec2f,
                     3 => self.ty_vec3f,
                     else => self.ty_vec4f,
                 },
-                .u32 => if (v.count == 3) self.ty_vec3u else self.ty_vec4u,
-                .i32 => self.ty_vec4i,
+                .u32 => switch (v.count) {
+                    2 => self.ty_vec2u,
+                    3 => self.ty_vec3u,
+                    else => self.ty_vec4u,
+                },
+                .i32 => switch (v.count) {
+                    2 => self.ty_vec2i,
+                    else => self.ty_vec4i,
+                },
                 else => self.ty_vec4f,
             },
         };
@@ -447,6 +552,50 @@ const Emitter = struct {
         try self.const_vec4u_map.put(self.allocator, vals, id);
         return id;
     }
+
+    fn getConstVec4i(self: *Emitter, vals: [4]i32) !u32 {
+        const key = [4]u32{
+            @bitCast(vals[0]),
+            @bitCast(vals[1]),
+            @bitCast(vals[2]),
+            @bitCast(vals[3]),
+        };
+        if (self.const_vec4i_map.get(key)) |id| return id;
+        const c0 = try self.getConstI32(vals[0]);
+        const c1 = try self.getConstI32(vals[1]);
+        const c2 = try self.getConstI32(vals[2]);
+        const c3 = try self.getConstI32(vals[3]);
+        const id = self.allocId();
+        try self.emitInst(&self.sec_types_globals, .constant_composite, &.{ self.ty_vec4i, id, c0, c1, c2, c3 });
+        try self.const_vec4i_map.put(self.allocator, key, id);
+        return id;
+    }
+
+    fn loadSampledImage2d(self: *Emitter, tex_var: u32, samp_var: u32) !u32 {
+        const img_ty = try self.getImage2dType();
+        const samp_ty = try self.getSamplerType();
+        const si_ty = try self.getSampledImage2dType();
+
+        const img_val = self.allocId();
+        try self.emitInst(&self.sec_func, .load, &.{ img_ty, img_val, tex_var });
+
+        const samp_val = self.allocId();
+        try self.emitInst(&self.sec_func, .load, &.{ samp_ty, samp_val, samp_var });
+
+        const si_val = self.allocId();
+        try self.emitInst(&self.sec_func, .sampled_image, &.{ si_ty, si_val, img_val, samp_val });
+        return si_val;
+    }
+
+    fn emitCmpMask(self: *Emitter, cmp_op: SpvOp, lhs: u32, rhs: u32) !u32 {
+        const cmp = self.allocId();
+        try self.emitInst(&self.sec_func, cmp_op, &.{ self.ty_vec4b, cmp, lhs, rhs });
+        const all_ones = try self.getConstVec4u(.{ 0xFFFF_FFFF, 0xFFFF_FFFF, 0xFFFF_FFFF, 0xFFFF_FFFF });
+        const all_zeros = try self.getConstVec4u(.{ 0, 0, 0, 0 });
+        const res = self.allocId();
+        try self.emitInst(&self.sec_func, .select, &.{ self.ty_vec4u, res, cmp, all_ones, all_zeros });
+        return res;
+    }
 };
 
 /// Emits a spec-compliant SPIR-V 1.6 binary word stream from `ir_mod`.
@@ -454,8 +603,30 @@ pub fn emitSpirv(allocator: std.mem.Allocator, ir_mod: *const ir.IrModule) ![]u3
     var em = Emitter{ .allocator = allocator };
     defer em.deinit();
 
-    // 1. Capabilities
+    // 1. Capabilities (scan live instructions for optional capabilities)
+    var needs_image_query = false;
+    var needs_deriv_control = false;
+    var needs_demote = false;
+    for (ir_mod.blocks.items) |blk| {
+        for (blk.insts.items) |vid| {
+            switch (ir_mod.values.items[vid].op) {
+                .resinfo_2d => needs_image_query = true,
+                .ddx_coarse, .ddx_fine, .ddy_coarse, .ddy_fine => needs_deriv_control = true,
+                .demote => needs_demote = true,
+                else => {},
+            }
+        }
+    }
     try em.emitInst(&em.sec_caps, .capability, &.{Capability.shader});
+    if (needs_image_query) {
+        try em.emitInst(&em.sec_caps, .capability, &.{Capability.image_query});
+    }
+    if (needs_deriv_control) {
+        try em.emitInst(&em.sec_caps, .capability, &.{Capability.derivative_control});
+    }
+    if (needs_demote) {
+        try em.emitInst(&em.sec_caps, .capability, &.{Capability.demote_to_helper_invocation});
+    }
 
     // 2. Extended instruction imports
     em.glsl_ext_id = try em.emitExtInstImport("GLSL.std.450");
@@ -646,6 +817,7 @@ pub fn emitSpirv(allocator: std.mem.Allocator, ir_mod: *const ir.IrModule) ![]u3
                 .const_bool => |v| val_ids[vid] = try em.getConstBool(v),
                 .const_vec4f => |v| val_ids[vid] = try em.getConstVec4f(v),
                 .const_vec4u => |v| val_ids[vid] = try em.getConstVec4u(v),
+                .const_vec4i => |v| val_ids[vid] = try em.getConstVec4i(v),
 
                 .load_input => |li| {
                     const res_ty = em.mapIrType(inst.ty);
@@ -677,19 +849,10 @@ pub fn emitSpirv(allocator: std.mem.Allocator, ir_mod: *const ir.IrModule) ![]u3
                     val_ids[vid] = res;
                 },
                 .sample_2d => |s| {
-                    const img_ty = try em.getImage2dType();
-                    const samp_ty = try em.getSamplerType();
-                    const si_ty = try em.getSampledImage2dType();
-
-                    const img_val = em.allocId();
-                    try em.emitInst(&em.sec_func, .load, &.{ img_ty, img_val, binding_res[s.texture_binding].var_id });
-
-                    const samp_val = em.allocId();
-                    try em.emitInst(&em.sec_func, .load, &.{ samp_ty, samp_val, binding_res[s.sampler_binding].var_id });
-
-                    const si_val = em.allocId();
-                    try em.emitInst(&em.sec_func, .sampled_image, &.{ si_ty, si_val, img_val, samp_val });
-
+                    const si_val = try em.loadSampledImage2d(
+                        binding_res[s.texture_binding].var_id,
+                        binding_res[s.sampler_binding].var_id,
+                    );
                     const res = em.allocId();
                     if (ir_mod.stage == .fragment) {
                         try em.emitInst(&em.sec_func, .image_sample_implicit_lod, &.{
@@ -697,10 +860,152 @@ pub fn emitSpirv(allocator: std.mem.Allocator, ir_mod: *const ir.IrModule) ![]u3
                         });
                     } else {
                         const lod0 = try em.getConstF32(0.0);
-                        // ImageOperands::Lod = 0x02
                         try em.emitInst(&em.sec_func, .image_sample_explicit_lod, &.{
-                            em.ty_vec4f, res, si_val, val_ids[s.coord], 2, lod0,
+                            em.ty_vec4f, res, si_val, val_ids[s.coord], ImageOperands.lod, lod0,
                         });
+                    }
+                    val_ids[vid] = res;
+                },
+                .sample_2d_lod => |s| {
+                    const si_val = try em.loadSampledImage2d(
+                        binding_res[s.texture_binding].var_id,
+                        binding_res[s.sampler_binding].var_id,
+                    );
+                    const res = em.allocId();
+                    try em.emitInst(&em.sec_func, .image_sample_explicit_lod, &.{
+                        em.ty_vec4f, res, si_val, val_ids[s.coord], ImageOperands.lod, val_ids[s.lod],
+                    });
+                    val_ids[vid] = res;
+                },
+                .sample_2d_bias => |s| {
+                    const si_val = try em.loadSampledImage2d(
+                        binding_res[s.texture_binding].var_id,
+                        binding_res[s.sampler_binding].var_id,
+                    );
+                    const res = em.allocId();
+                    if (ir_mod.stage == .fragment) {
+                        try em.emitInst(&em.sec_func, .image_sample_implicit_lod, &.{
+                            em.ty_vec4f, res, si_val, val_ids[s.coord], ImageOperands.bias, val_ids[s.bias],
+                        });
+                    } else {
+                        try em.emitInst(&em.sec_func, .image_sample_explicit_lod, &.{
+                            em.ty_vec4f, res, si_val, val_ids[s.coord], ImageOperands.lod, val_ids[s.bias],
+                        });
+                    }
+                    val_ids[vid] = res;
+                },
+                .sample_2d_grad => |s| {
+                    const si_val = try em.loadSampledImage2d(
+                        binding_res[s.texture_binding].var_id,
+                        binding_res[s.sampler_binding].var_id,
+                    );
+                    const res = em.allocId();
+                    try em.emitInst(&em.sec_func, .image_sample_explicit_lod, &.{
+                        em.ty_vec4f, res, si_val, val_ids[s.coord], ImageOperands.grad, val_ids[s.ddx], val_ids[s.ddy],
+                    });
+                    val_ids[vid] = res;
+                },
+                .sample_2d_dref => |s| {
+                    const si_val = try em.loadSampledImage2d(
+                        binding_res[s.texture_binding].var_id,
+                        binding_res[s.sampler_binding].var_id,
+                    );
+                    const res = em.allocId();
+                    if (ir_mod.stage == .fragment) {
+                        try em.emitInst(&em.sec_func, .image_sample_dref_implicit_lod, &.{
+                            em.ty_f32, res, si_val, val_ids[s.coord], val_ids[s.dref],
+                        });
+                    } else {
+                        const lod0 = try em.getConstF32(0.0);
+                        try em.emitInst(&em.sec_func, .image_sample_dref_explicit_lod, &.{
+                            em.ty_f32, res, si_val, val_ids[s.coord], val_ids[s.dref], ImageOperands.lod, lod0,
+                        });
+                    }
+                    val_ids[vid] = res;
+                },
+                .sample_2d_dref_lz => |s| {
+                    const si_val = try em.loadSampledImage2d(
+                        binding_res[s.texture_binding].var_id,
+                        binding_res[s.sampler_binding].var_id,
+                    );
+                    const lod0 = try em.getConstF32(0.0);
+                    const res = em.allocId();
+                    try em.emitInst(&em.sec_func, .image_sample_dref_explicit_lod, &.{
+                        em.ty_f32, res, si_val, val_ids[s.coord], val_ids[s.dref], ImageOperands.lod, lod0,
+                    });
+                    val_ids[vid] = res;
+                },
+                .texel_fetch_2d => |f| {
+                    const img_ty = try em.getImage2dType();
+                    const img_val = em.allocId();
+                    try em.emitInst(&em.sec_func, .load, &.{ img_ty, img_val, binding_res[f.texture_binding].var_id });
+
+                    const res = em.allocId();
+                    try em.emitInst(&em.sec_func, .image_fetch, &.{
+                        em.ty_vec4f, res, img_val, val_ids[f.coord], ImageOperands.lod, val_ids[f.lod],
+                    });
+                    val_ids[vid] = res;
+                },
+                .resinfo_2d => |ri| {
+                    const img_ty = try em.getImage2dType();
+                    const img_val = em.allocId();
+                    try em.emitInst(&em.sec_func, .load, &.{ img_ty, img_val, binding_res[ri.texture_binding].var_id });
+
+                    const size_xy = em.allocId();
+                    try em.emitInst(&em.sec_func, .image_query_size_lod, &.{
+                        em.ty_vec2u, size_xy, img_val, val_ids[ri.mip_level],
+                    });
+                    const levels = em.allocId();
+                    try em.emitInst(&em.sec_func, .image_query_levels, &.{ em.ty_u32, levels, img_val });
+
+                    const w_u = em.allocId();
+                    try em.emitInst(&em.sec_func, .composite_extract, &.{ em.ty_u32, w_u, size_xy, 0 });
+                    const h_u = em.allocId();
+                    try em.emitInst(&em.sec_func, .composite_extract, &.{ em.ty_u32, h_u, size_xy, 1 });
+
+                    const res = em.allocId();
+                    switch (ri.return_type) {
+                        .uint => {
+                            const w_f = em.allocId();
+                            try em.emitInst(&em.sec_func, .bitcast, &.{ em.ty_f32, w_f, w_u });
+                            const h_f = em.allocId();
+                            try em.emitInst(&em.sec_func, .bitcast, &.{ em.ty_f32, h_f, h_u });
+                            const z_f = try em.getConstF32(0.0);
+                            const l_f = em.allocId();
+                            try em.emitInst(&em.sec_func, .bitcast, &.{ em.ty_f32, l_f, levels });
+                            try em.emitInst(&em.sec_func, .composite_construct, &.{
+                                em.ty_vec4f, res, w_f, h_f, z_f, l_f,
+                            });
+                        },
+                        .rcp_float => {
+                            const one = try em.getConstF32(1.0);
+                            const z_f = try em.getConstF32(0.0);
+                            const wf = em.allocId();
+                            try em.emitInst(&em.sec_func, .convert_u_to_f, &.{ em.ty_f32, wf, w_u });
+                            const hf = em.allocId();
+                            try em.emitInst(&em.sec_func, .convert_u_to_f, &.{ em.ty_f32, hf, h_u });
+                            const lf = em.allocId();
+                            try em.emitInst(&em.sec_func, .convert_u_to_f, &.{ em.ty_f32, lf, levels });
+                            const rw = em.allocId();
+                            try em.emitInst(&em.sec_func, .f_div, &.{ em.ty_f32, rw, one, wf });
+                            const rh = em.allocId();
+                            try em.emitInst(&em.sec_func, .f_div, &.{ em.ty_f32, rh, one, hf });
+                            try em.emitInst(&em.sec_func, .composite_construct, &.{
+                                em.ty_vec4f, res, rw, rh, z_f, lf,
+                            });
+                        },
+                        else => {
+                            const z_f = try em.getConstF32(0.0);
+                            const wf = em.allocId();
+                            try em.emitInst(&em.sec_func, .convert_u_to_f, &.{ em.ty_f32, wf, w_u });
+                            const hf = em.allocId();
+                            try em.emitInst(&em.sec_func, .convert_u_to_f, &.{ em.ty_f32, hf, h_u });
+                            const lf = em.allocId();
+                            try em.emitInst(&em.sec_func, .convert_u_to_f, &.{ em.ty_f32, lf, levels });
+                            try em.emitInst(&em.sec_func, .composite_construct, &.{
+                                em.ty_vec4f, res, wf, hf, z_f, lf,
+                            });
+                        },
                     }
                     val_ids[vid] = res;
                 },
@@ -782,18 +1087,114 @@ pub fn emitSpirv(allocator: std.mem.Allocator, ir_mod: *const ir.IrModule) ![]u3
                         out_offset += 1;
                     }
                 },
+                .load_raw => |lr| {
+                    const br = binding_res[lr.binding_index];
+                    const c0 = try em.getConstU32(0);
+                    const c_shift2 = try em.getConstU32(2);
+                    const ptr_ssbo_u32 = try em.getPtrType(.storage_buffer, em.ty_u32);
+
+                    const base_word = em.allocId();
+                    try em.emitInst(&em.sec_func, .shift_right_logical, &.{ em.ty_u32, base_word, val_ids[lr.byte_offset], c_shift2 });
+
+                    var lanes: [4]u32 = undefined;
+                    var lane: u32 = 0;
+                    while (lane < 4) : (lane += 1) {
+                        const word_idx = if (lane == 0) base_word else blk_idx: {
+                            const c_lane = try em.getConstU32(lane);
+                            const id = em.allocId();
+                            try em.emitInst(&em.sec_func, .i_add, &.{ em.ty_u32, id, base_word, c_lane });
+                            break :blk_idx id;
+                        };
+                        const ptr = em.allocId();
+                        try em.emitInst(&em.sec_func, .access_chain, &.{ ptr_ssbo_u32, ptr, br.var_id, c0, word_idx });
+                        const u_val = em.allocId();
+                        try em.emitInst(&em.sec_func, .load, &.{ em.ty_u32, u_val, ptr });
+                        const f_val = em.allocId();
+                        try em.emitInst(&em.sec_func, .bitcast, &.{ em.ty_f32, f_val, u_val });
+                        lanes[lane] = f_val;
+                    }
+
+                    const res = em.allocId();
+                    try em.emitInst(&em.sec_func, .composite_construct, &.{
+                        em.ty_vec4f, res, lanes[0], lanes[1], lanes[2], lanes[3],
+                    });
+                    val_ids[vid] = res;
+                },
+                .store_raw => |sr| {
+                    const br = binding_res[sr.binding_index];
+                    const c0 = try em.getConstU32(0);
+                    const c_shift2 = try em.getConstU32(2);
+                    const ptr_ssbo_u32 = try em.getPtrType(.storage_buffer, em.ty_u32);
+
+                    const base_word = em.allocId();
+                    try em.emitInst(&em.sec_func, .shift_right_logical, &.{ em.ty_u32, base_word, val_ids[sr.byte_offset], c_shift2 });
+
+                    var lane: u32 = 0;
+                    var out_offset: u32 = 0;
+                    while (lane < 4) : (lane += 1) {
+                        if ((sr.write_mask & (@as(u4, 1) << @intCast(lane))) == 0) continue;
+                        const word_idx = if (out_offset == 0) base_word else blk_idx: {
+                            const c_off = try em.getConstU32(out_offset);
+                            const id = em.allocId();
+                            try em.emitInst(&em.sec_func, .i_add, &.{ em.ty_u32, id, base_word, c_off });
+                            break :blk_idx id;
+                        };
+                        const f_val = em.allocId();
+                        try em.emitInst(&em.sec_func, .composite_extract, &.{ em.ty_f32, f_val, val_ids[sr.value], lane });
+                        const u_val = em.allocId();
+                        try em.emitInst(&em.sec_func, .bitcast, &.{ em.ty_u32, u_val, f_val });
+                        const ptr = em.allocId();
+                        try em.emitInst(&em.sec_func, .access_chain, &.{ ptr_ssbo_u32, ptr, br.var_id, c0, word_idx });
+                        try em.emitInst(&em.sec_func, .store, &.{ ptr, u_val });
+                        out_offset += 1;
+                    }
+                },
+                .demote => {
+                    try em.emitInst(&em.sec_func, .demote_to_helper_invocation, &.{});
+                },
+                .ddx => |v| {
+                    const res = em.allocId();
+                    try em.emitInst(&em.sec_func, .dpdx, &.{ em.ty_vec4f, res, val_ids[v] });
+                    val_ids[vid] = res;
+                },
+                .ddx_coarse => |v| {
+                    const res = em.allocId();
+                    try em.emitInst(&em.sec_func, .dpdx_coarse, &.{ em.ty_vec4f, res, val_ids[v] });
+                    val_ids[vid] = res;
+                },
+                .ddx_fine => |v| {
+                    const res = em.allocId();
+                    try em.emitInst(&em.sec_func, .dpdx_fine, &.{ em.ty_vec4f, res, val_ids[v] });
+                    val_ids[vid] = res;
+                },
+                .ddy => |v| {
+                    const res = em.allocId();
+                    try em.emitInst(&em.sec_func, .dpdy, &.{ em.ty_vec4f, res, val_ids[v] });
+                    val_ids[vid] = res;
+                },
+                .ddy_coarse => |v| {
+                    const res = em.allocId();
+                    try em.emitInst(&em.sec_func, .dpdy_coarse, &.{ em.ty_vec4f, res, val_ids[v] });
+                    val_ids[vid] = res;
+                },
+                .ddy_fine => |v| {
+                    const res = em.allocId();
+                    try em.emitInst(&em.sec_func, .dpdy_fine, &.{ em.ty_vec4f, res, val_ids[v] });
+                    val_ids[vid] = res;
+                },
                 .swizzle => |sw| {
                     const src = val_ids[sw.src];
+                    const res_ty = em.mapIrType(inst.ty);
                     const res = em.allocId();
                     switch (sw.out_count) {
                         2 => try em.emitInst(&em.sec_func, .vector_shuffle, &.{
-                            em.ty_vec2f, res, src, src, sw.swizzle[0], sw.swizzle[1],
+                            res_ty, res, src, src, sw.swizzle[0], sw.swizzle[1],
                         }),
                         3 => try em.emitInst(&em.sec_func, .vector_shuffle, &.{
-                            em.ty_vec3f, res, src, src, sw.swizzle[0], sw.swizzle[1], sw.swizzle[2],
+                            res_ty, res, src, src, sw.swizzle[0], sw.swizzle[1], sw.swizzle[2],
                         }),
                         else => try em.emitInst(&em.sec_func, .vector_shuffle, &.{
-                            em.ty_vec4f, res, src, src, sw.swizzle[0], sw.swizzle[1], sw.swizzle[2], sw.swizzle[3],
+                            res_ty, res, src, src, sw.swizzle[0], sw.swizzle[1], sw.swizzle[2], sw.swizzle[3],
                         }),
                     }
                     val_ids[vid] = res;
@@ -854,6 +1255,61 @@ pub fn emitSpirv(allocator: std.mem.Allocator, ir_mod: *const ir.IrModule) ![]u3
                     try em.emitInst(&em.sec_func, .bitcast, &.{ em.ty_f32, res, val_ids[v] });
                     val_ids[vid] = res;
                 },
+                .bitcast_u32_to_i32 => |v| {
+                    const res = em.allocId();
+                    try em.emitInst(&em.sec_func, .bitcast, &.{ em.ty_i32, res, val_ids[v] });
+                    val_ids[vid] = res;
+                },
+                .bitcast_vec4f_to_vec4u => |v| {
+                    const res = em.allocId();
+                    try em.emitInst(&em.sec_func, .bitcast, &.{ em.ty_vec4u, res, val_ids[v] });
+                    val_ids[vid] = res;
+                },
+                .bitcast_vec4f_to_vec4i => |v| {
+                    const res = em.allocId();
+                    try em.emitInst(&em.sec_func, .bitcast, &.{ em.ty_vec4i, res, val_ids[v] });
+                    val_ids[vid] = res;
+                },
+                .bitcast_vec4u_to_vec4f => |v| {
+                    const res = em.allocId();
+                    try em.emitInst(&em.sec_func, .bitcast, &.{ em.ty_vec4f, res, val_ids[v] });
+                    val_ids[vid] = res;
+                },
+                .bitcast_vec4i_to_vec4f => |v| {
+                    const res = em.allocId();
+                    try em.emitInst(&em.sec_func, .bitcast, &.{ em.ty_vec4f, res, val_ids[v] });
+                    val_ids[vid] = res;
+                },
+                .bitcast_vec4u_to_vec4i => |v| {
+                    const res = em.allocId();
+                    try em.emitInst(&em.sec_func, .bitcast, &.{ em.ty_vec4i, res, val_ids[v] });
+                    val_ids[vid] = res;
+                },
+                .bitcast_vec4i_to_vec4u => |v| {
+                    const res = em.allocId();
+                    try em.emitInst(&em.sec_func, .bitcast, &.{ em.ty_vec4u, res, val_ids[v] });
+                    val_ids[vid] = res;
+                },
+                .ftoi => |v| {
+                    const res = em.allocId();
+                    try em.emitInst(&em.sec_func, .convert_f_to_s, &.{ em.ty_vec4i, res, val_ids[v] });
+                    val_ids[vid] = res;
+                },
+                .ftou => |v| {
+                    const res = em.allocId();
+                    try em.emitInst(&em.sec_func, .convert_f_to_u, &.{ em.ty_vec4u, res, val_ids[v] });
+                    val_ids[vid] = res;
+                },
+                .itof => |v| {
+                    const res = em.allocId();
+                    try em.emitInst(&em.sec_func, .convert_s_to_f, &.{ em.ty_vec4f, res, val_ids[v] });
+                    val_ids[vid] = res;
+                },
+                .utof => |v| {
+                    const res = em.allocId();
+                    try em.emitInst(&em.sec_func, .convert_u_to_f, &.{ em.ty_vec4f, res, val_ids[v] });
+                    val_ids[vid] = res;
+                },
                 .fadd => |b| {
                     const res = em.allocId();
                     try em.emitInst(&em.sec_func, .f_add, &.{ em.ty_vec4f, res, val_ids[b.lhs], val_ids[b.rhs] });
@@ -862,6 +1318,11 @@ pub fn emitSpirv(allocator: std.mem.Allocator, ir_mod: *const ir.IrModule) ![]u3
                 .fmul => |b| {
                     const res = em.allocId();
                     try em.emitInst(&em.sec_func, .f_mul, &.{ em.ty_vec4f, res, val_ids[b.lhs], val_ids[b.rhs] });
+                    val_ids[vid] = res;
+                },
+                .fdiv => |b| {
+                    const res = em.allocId();
+                    try em.emitInst(&em.sec_func, .f_div, &.{ em.ty_vec4f, res, val_ids[b.lhs], val_ids[b.rhs] });
                     val_ids[vid] = res;
                 },
                 .fmad => |m| {
@@ -920,6 +1381,69 @@ pub fn emitSpirv(allocator: std.mem.Allocator, ir_mod: *const ir.IrModule) ![]u3
                     });
                     val_ids[vid] = res;
                 },
+                .fsin => |v| {
+                    const res = em.allocId();
+                    try em.emitInst(&em.sec_func, .ext_inst, &.{
+                        em.ty_vec4f, res, em.glsl_ext_id, GlslStd450.sin, val_ids[v],
+                    });
+                    val_ids[vid] = res;
+                },
+                .fcos => |v| {
+                    const res = em.allocId();
+                    try em.emitInst(&em.sec_func, .ext_inst, &.{
+                        em.ty_vec4f, res, em.glsl_ext_id, GlslStd450.cos, val_ids[v],
+                    });
+                    val_ids[vid] = res;
+                },
+                .flog2 => |v| {
+                    const res = em.allocId();
+                    try em.emitInst(&em.sec_func, .ext_inst, &.{
+                        em.ty_vec4f, res, em.glsl_ext_id, GlslStd450.log2, val_ids[v],
+                    });
+                    val_ids[vid] = res;
+                },
+                .fexp2 => |v| {
+                    const res = em.allocId();
+                    try em.emitInst(&em.sec_func, .ext_inst, &.{
+                        em.ty_vec4f, res, em.glsl_ext_id, GlslStd450.exp2, val_ids[v],
+                    });
+                    val_ids[vid] = res;
+                },
+                .ffrc => |v| {
+                    const res = em.allocId();
+                    try em.emitInst(&em.sec_func, .ext_inst, &.{
+                        em.ty_vec4f, res, em.glsl_ext_id, GlslStd450.fract, val_ids[v],
+                    });
+                    val_ids[vid] = res;
+                },
+                .fround_ne => |v| {
+                    const res = em.allocId();
+                    try em.emitInst(&em.sec_func, .ext_inst, &.{
+                        em.ty_vec4f, res, em.glsl_ext_id, GlslStd450.round_even, val_ids[v],
+                    });
+                    val_ids[vid] = res;
+                },
+                .fround_ni => |v| {
+                    const res = em.allocId();
+                    try em.emitInst(&em.sec_func, .ext_inst, &.{
+                        em.ty_vec4f, res, em.glsl_ext_id, GlslStd450.floor, val_ids[v],
+                    });
+                    val_ids[vid] = res;
+                },
+                .fround_pi => |v| {
+                    const res = em.allocId();
+                    try em.emitInst(&em.sec_func, .ext_inst, &.{
+                        em.ty_vec4f, res, em.glsl_ext_id, GlslStd450.ceil, val_ids[v],
+                    });
+                    val_ids[vid] = res;
+                },
+                .fround_z => |v| {
+                    const res = em.allocId();
+                    try em.emitInst(&em.sec_func, .ext_inst, &.{
+                        em.ty_vec4f, res, em.glsl_ext_id, GlslStd450.trunc, val_ids[v],
+                    });
+                    val_ids[vid] = res;
+                },
                 .dp2 => |b| {
                     const a2 = em.allocId();
                     try em.emitInst(&em.sec_func, .vector_shuffle, &.{ em.ty_vec2f, a2, val_ids[b.lhs], val_ids[b.lhs], 0, 1 });
@@ -943,6 +1467,22 @@ pub fn emitSpirv(allocator: std.mem.Allocator, ir_mod: *const ir.IrModule) ![]u3
                     try em.emitInst(&em.sec_func, .dot, &.{ em.ty_f32, res, val_ids[b.lhs], val_ids[b.rhs] });
                     val_ids[vid] = res;
                 },
+                .movc => |m| {
+                    const cond_u = em.allocId();
+                    try em.emitInst(&em.sec_func, .bitcast, &.{ em.ty_vec4u, cond_u, val_ids[m.cond] });
+                    const zero_u = try em.getConstVec4u(.{ 0, 0, 0, 0 });
+                    const mask_b = em.allocId();
+                    try em.emitInst(&em.sec_func, .i_not_equal, &.{ em.ty_vec4b, mask_b, cond_u, zero_u });
+                    const res = em.allocId();
+                    try em.emitInst(&em.sec_func, .select, &.{
+                        em.ty_vec4f, res, mask_b, val_ids[m.true_val], val_ids[m.false_val],
+                    });
+                    val_ids[vid] = res;
+                },
+                .feq => |b| val_ids[vid] = try em.emitCmpMask(.f_ord_equal, val_ids[b.lhs], val_ids[b.rhs]),
+                .fne => |b| val_ids[vid] = try em.emitCmpMask(.f_unord_not_equal, val_ids[b.lhs], val_ids[b.rhs]),
+                .flt => |b| val_ids[vid] = try em.emitCmpMask(.f_ord_less_than, val_ids[b.lhs], val_ids[b.rhs]),
+                .fge => |b| val_ids[vid] = try em.emitCmpMask(.f_ord_greater_than_equal, val_ids[b.lhs], val_ids[b.rhs]),
                 .uadd => |b| {
                     const res = em.allocId();
                     try em.emitInst(&em.sec_func, .i_add, &.{ em.ty_u32, res, val_ids[b.lhs], val_ids[b.rhs] });
@@ -951,6 +1491,128 @@ pub fn emitSpirv(allocator: std.mem.Allocator, ir_mod: *const ir.IrModule) ![]u3
                 .umul => |b| {
                     const res = em.allocId();
                     try em.emitInst(&em.sec_func, .i_mul, &.{ em.ty_u32, res, val_ids[b.lhs], val_ids[b.rhs] });
+                    val_ids[vid] = res;
+                },
+                .iadd => |b| {
+                    const res = em.allocId();
+                    try em.emitInst(&em.sec_func, .i_add, &.{ em.ty_vec4i, res, val_ids[b.lhs], val_ids[b.rhs] });
+                    val_ids[vid] = res;
+                },
+                .imul_lo => |b| {
+                    const res = em.allocId();
+                    try em.emitInst(&em.sec_func, .i_mul, &.{ em.ty_vec4i, res, val_ids[b.lhs], val_ids[b.rhs] });
+                    val_ids[vid] = res;
+                },
+                .smul_hi => |b| {
+                    const st_ty = try em.getStructVec4iX2Type();
+                    const pair = em.allocId();
+                    try em.emitInst(&em.sec_func, .s_mul_extended, &.{ st_ty, pair, val_ids[b.lhs], val_ids[b.rhs] });
+                    const hi = em.allocId();
+                    try em.emitInst(&em.sec_func, .composite_extract, &.{ em.ty_vec4i, hi, pair, 1 });
+                    val_ids[vid] = hi;
+                },
+                .umul_lo => |b| {
+                    const res = em.allocId();
+                    try em.emitInst(&em.sec_func, .i_mul, &.{ em.ty_vec4u, res, val_ids[b.lhs], val_ids[b.rhs] });
+                    val_ids[vid] = res;
+                },
+                .umul_hi => |b| {
+                    const st_ty = try em.getStructVec4uX2Type();
+                    const pair = em.allocId();
+                    try em.emitInst(&em.sec_func, .u_mul_extended, &.{ st_ty, pair, val_ids[b.lhs], val_ids[b.rhs] });
+                    const hi = em.allocId();
+                    try em.emitInst(&em.sec_func, .composite_extract, &.{ em.ty_vec4u, hi, pair, 1 });
+                    val_ids[vid] = hi;
+                },
+                .udiv => |b| {
+                    const res = em.allocId();
+                    try em.emitInst(&em.sec_func, .u_div, &.{ em.ty_vec4u, res, val_ids[b.lhs], val_ids[b.rhs] });
+                    val_ids[vid] = res;
+                },
+                .umod => |b| {
+                    const res = em.allocId();
+                    try em.emitInst(&em.sec_func, .u_mod, &.{ em.ty_vec4u, res, val_ids[b.lhs], val_ids[b.rhs] });
+                    val_ids[vid] = res;
+                },
+                .ishl => |b| {
+                    const res = em.allocId();
+                    try em.emitInst(&em.sec_func, .shift_left_logical, &.{ em.ty_vec4u, res, val_ids[b.lhs], val_ids[b.rhs] });
+                    val_ids[vid] = res;
+                },
+                .ishr => |b| {
+                    const res = em.allocId();
+                    try em.emitInst(&em.sec_func, .shift_right_arithmetic, &.{ em.ty_vec4i, res, val_ids[b.lhs], val_ids[b.rhs] });
+                    val_ids[vid] = res;
+                },
+                .ushr => |b| {
+                    const res = em.allocId();
+                    try em.emitInst(&em.sec_func, .shift_right_logical, &.{ em.ty_vec4u, res, val_ids[b.lhs], val_ids[b.rhs] });
+                    val_ids[vid] = res;
+                },
+                .bit_and => |b| {
+                    const res = em.allocId();
+                    try em.emitInst(&em.sec_func, .bitwise_and, &.{ em.ty_vec4u, res, val_ids[b.lhs], val_ids[b.rhs] });
+                    val_ids[vid] = res;
+                },
+                .bit_or => |b| {
+                    const res = em.allocId();
+                    try em.emitInst(&em.sec_func, .bitwise_or, &.{ em.ty_vec4u, res, val_ids[b.lhs], val_ids[b.rhs] });
+                    val_ids[vid] = res;
+                },
+                .bit_xor => |b| {
+                    const res = em.allocId();
+                    try em.emitInst(&em.sec_func, .bitwise_xor, &.{ em.ty_vec4u, res, val_ids[b.lhs], val_ids[b.rhs] });
+                    val_ids[vid] = res;
+                },
+                .bit_not => |v| {
+                    const res = em.allocId();
+                    try em.emitInst(&em.sec_func, .not, &.{ em.ty_vec4u, res, val_ids[v] });
+                    val_ids[vid] = res;
+                },
+                .ineg => |v| {
+                    const res = em.allocId();
+                    try em.emitInst(&em.sec_func, .s_negate, &.{ em.ty_vec4i, res, val_ids[v] });
+                    val_ids[vid] = res;
+                },
+                .iabs => |v| {
+                    const res = em.allocId();
+                    try em.emitInst(&em.sec_func, .ext_inst, &.{
+                        em.ty_vec4i, res, em.glsl_ext_id, GlslStd450.s_abs, val_ids[v],
+                    });
+                    val_ids[vid] = res;
+                },
+                .ieq => |b| val_ids[vid] = try em.emitCmpMask(.i_equal, val_ids[b.lhs], val_ids[b.rhs]),
+                .ine => |b| val_ids[vid] = try em.emitCmpMask(.i_not_equal, val_ids[b.lhs], val_ids[b.rhs]),
+                .ilt => |b| val_ids[vid] = try em.emitCmpMask(.s_less_than, val_ids[b.lhs], val_ids[b.rhs]),
+                .ige => |b| val_ids[vid] = try em.emitCmpMask(.s_greater_than_equal, val_ids[b.lhs], val_ids[b.rhs]),
+                .ult => |b| val_ids[vid] = try em.emitCmpMask(.u_less_than, val_ids[b.lhs], val_ids[b.rhs]),
+                .uge => |b| val_ids[vid] = try em.emitCmpMask(.u_greater_than_equal, val_ids[b.lhs], val_ids[b.rhs]),
+                .imin => |b| {
+                    const res = em.allocId();
+                    try em.emitInst(&em.sec_func, .ext_inst, &.{
+                        em.ty_vec4i, res, em.glsl_ext_id, GlslStd450.s_min, val_ids[b.lhs], val_ids[b.rhs],
+                    });
+                    val_ids[vid] = res;
+                },
+                .imax => |b| {
+                    const res = em.allocId();
+                    try em.emitInst(&em.sec_func, .ext_inst, &.{
+                        em.ty_vec4i, res, em.glsl_ext_id, GlslStd450.s_max, val_ids[b.lhs], val_ids[b.rhs],
+                    });
+                    val_ids[vid] = res;
+                },
+                .umin => |b| {
+                    const res = em.allocId();
+                    try em.emitInst(&em.sec_func, .ext_inst, &.{
+                        em.ty_vec4u, res, em.glsl_ext_id, GlslStd450.u_min, val_ids[b.lhs], val_ids[b.rhs],
+                    });
+                    val_ids[vid] = res;
+                },
+                .umax => |b| {
+                    const res = em.allocId();
+                    try em.emitInst(&em.sec_func, .ext_inst, &.{
+                        em.ty_vec4u, res, em.glsl_ext_id, GlslStd450.u_max, val_ids[b.lhs], val_ids[b.rhs],
+                    });
                     val_ids[vid] = res;
                 },
                 .test_nonzero => |v| {
@@ -1343,4 +2005,702 @@ test "Emit & spirv-val validate Compute Shader (thread group + structured SRV/UA
     defer allocator.free(spv);
 
     try validateWithSpirvVal(allocator, spv, "cs_structured_loop");
+}
+
+test "Emit & spirv-val validate Pixel Shader (sample_l, sample_b, sample_d, sample_c, sample_c_lz, ld, resinfo)" {
+    const dxbc = @import("dxbc.zig");
+    const allocator = std.testing.allocator;
+    var words: std.ArrayList(u32) = .empty;
+    defer words.deinit(allocator);
+
+    // dcl_temps 10
+    try words.append(allocator, dxbc.encodeOpcodeToken(.dcl_temps, 2, 0));
+    try words.append(allocator, 10);
+
+    // dcl_resource_texture2d t0, t1
+    inline for ([_]u32{ 0, 1 }) |slot| {
+        const s = words.items.len;
+        try words.append(allocator, 0);
+        try dxbc.appendSlotOperand(&words, allocator, .resource, slot);
+        try words.append(allocator, 0x5555);
+        words.items[s] = dxbc.encodeOpcodeToken(.dcl_resource, @intCast(words.items.len - s), @intFromEnum(dxbc.ResourceDim.texture2d));
+    }
+
+    // dcl_sampler s0, s1
+    inline for ([_]u32{ 0, 1 }) |slot| {
+        const s = words.items.len;
+        try words.append(allocator, 0);
+        try dxbc.appendSlotOperand(&words, allocator, .sampler, slot);
+        words.items[s] = dxbc.encodeOpcodeToken(.dcl_sampler, @intCast(words.items.len - s), 0);
+    }
+
+    // sample_l r0, v0, t0, s0, v0.z
+    {
+        const s = words.items.len;
+        try words.append(allocator, 0);
+        try dxbc.appendDstReg(&words, allocator, .temp, 0, 0xF);
+        try dxbc.appendSrcReg(&words, allocator, .input, 0, dxbc.SWIZZLE_XYZW, false, false);
+        try dxbc.appendSlotOperand(&words, allocator, .resource, 0);
+        try dxbc.appendSlotOperand(&words, allocator, .sampler, 0);
+        try dxbc.appendSrcReg(&words, allocator, .input, 0, dxbc.packSwizzle(2, 2, 2, 2), false, false);
+        words.items[s] = dxbc.encodeOpcodeToken(.sample_l, @intCast(words.items.len - s), 0);
+    }
+
+    // sample_b r1, v0, t0, s0, v0.w
+    {
+        const s = words.items.len;
+        try words.append(allocator, 0);
+        try dxbc.appendDstReg(&words, allocator, .temp, 1, 0xF);
+        try dxbc.appendSrcReg(&words, allocator, .input, 0, dxbc.SWIZZLE_XYZW, false, false);
+        try dxbc.appendSlotOperand(&words, allocator, .resource, 0);
+        try dxbc.appendSlotOperand(&words, allocator, .sampler, 0);
+        try dxbc.appendSrcReg(&words, allocator, .input, 0, dxbc.packSwizzle(3, 3, 3, 3), false, false);
+        words.items[s] = dxbc.encodeOpcodeToken(.sample_b, @intCast(words.items.len - s), 0);
+    }
+
+    // sample_d r2, v0, t0, s0, v1, v1
+    {
+        const s = words.items.len;
+        try words.append(allocator, 0);
+        try dxbc.appendDstReg(&words, allocator, .temp, 2, 0xF);
+        try dxbc.appendSrcReg(&words, allocator, .input, 0, dxbc.SWIZZLE_XYZW, false, false);
+        try dxbc.appendSlotOperand(&words, allocator, .resource, 0);
+        try dxbc.appendSlotOperand(&words, allocator, .sampler, 0);
+        try dxbc.appendSrcReg(&words, allocator, .input, 1, dxbc.SWIZZLE_XYZW, false, false);
+        try dxbc.appendSrcReg(&words, allocator, .input, 1, dxbc.packSwizzle(2, 3, 0, 1), false, false);
+        words.items[s] = dxbc.encodeOpcodeToken(.sample_d, @intCast(words.items.len - s), 0);
+    }
+
+    // sample_c r3, v0, t1, s1, v0.z
+    {
+        const s = words.items.len;
+        try words.append(allocator, 0);
+        try dxbc.appendDstReg(&words, allocator, .temp, 3, 0xF);
+        try dxbc.appendSrcReg(&words, allocator, .input, 0, dxbc.SWIZZLE_XYZW, false, false);
+        try dxbc.appendSlotOperand(&words, allocator, .resource, 1);
+        try dxbc.appendSlotOperand(&words, allocator, .sampler, 1);
+        try dxbc.appendSrcReg(&words, allocator, .input, 0, dxbc.packSwizzle(2, 2, 2, 2), false, false);
+        words.items[s] = dxbc.encodeOpcodeToken(.sample_c, @intCast(words.items.len - s), 0);
+    }
+
+    // sample_c_lz r4, v0, t1, s1, v0.w
+    {
+        const s = words.items.len;
+        try words.append(allocator, 0);
+        try dxbc.appendDstReg(&words, allocator, .temp, 4, 0xF);
+        try dxbc.appendSrcReg(&words, allocator, .input, 0, dxbc.SWIZZLE_XYZW, false, false);
+        try dxbc.appendSlotOperand(&words, allocator, .resource, 1);
+        try dxbc.appendSlotOperand(&words, allocator, .sampler, 1);
+        try dxbc.appendSrcReg(&words, allocator, .input, 0, dxbc.packSwizzle(3, 3, 3, 3), false, false);
+        words.items[s] = dxbc.encodeOpcodeToken(.sample_c_lz, @intCast(words.items.len - s), 0);
+    }
+
+    // ftoi r5, v0; ld r6, r5, t0
+    {
+        const s = words.items.len;
+        try words.append(allocator, 0);
+        try dxbc.appendDstReg(&words, allocator, .temp, 5, 0xF);
+        try dxbc.appendSrcReg(&words, allocator, .input, 0, dxbc.SWIZZLE_XYZW, false, false);
+        words.items[s] = dxbc.encodeOpcodeToken(.ftoi, @intCast(words.items.len - s), 0);
+    }
+    {
+        const s = words.items.len;
+        try words.append(allocator, 0);
+        try dxbc.appendDstReg(&words, allocator, .temp, 6, 0xF);
+        try dxbc.appendSrcReg(&words, allocator, .temp, 5, dxbc.SWIZZLE_XYZW, false, false);
+        try dxbc.appendSlotOperand(&words, allocator, .resource, 0);
+        words.items[s] = dxbc.encodeOpcodeToken(.ld, @intCast(words.items.len - s), 0);
+    }
+
+    // resinfo (float), resinfo_rcpFloat, resinfo_uint
+    inline for (.{ .{ 7, 0 }, .{ 8, 1 }, .{ 9, 2 } }) |pair| {
+        const s = words.items.len;
+        try words.append(allocator, 0);
+        try dxbc.appendDstReg(&words, allocator, .temp, pair[0], 0xF);
+        try dxbc.appendImm1u(&words, allocator, 0);
+        try dxbc.appendSlotOperand(&words, allocator, .resource, 0);
+        words.items[s] = dxbc.encodeOpcodeToken(.resinfo, @intCast(words.items.len - s), pair[1]);
+    }
+
+    // utof r9, r9 (convert uint resinfo result to float before accumulating)
+    {
+        const s = words.items.len;
+        try words.append(allocator, 0);
+        try dxbc.appendDstReg(&words, allocator, .temp, 9, 0xF);
+        try dxbc.appendSrcReg(&words, allocator, .temp, 9, dxbc.SWIZZLE_XYZW, false, false);
+        words.items[s] = dxbc.encodeOpcodeToken(.utof, @intCast(words.items.len - s), 0);
+    }
+
+    // Accumulate r0 + r1 + r2 + r3 + r4 + r6 + r7 + r8 + r9 into r0
+    inline for ([_]u32{ 1, 2, 3, 4, 6, 7, 8, 9 }) |reg| {
+        const s = words.items.len;
+        try words.append(allocator, 0);
+        try dxbc.appendDstReg(&words, allocator, .temp, 0, 0xF);
+        try dxbc.appendSrcReg(&words, allocator, .temp, 0, dxbc.SWIZZLE_XYZW, false, false);
+        try dxbc.appendSrcReg(&words, allocator, .temp, reg, dxbc.SWIZZLE_XYZW, false, false);
+        words.items[s] = dxbc.encodeOpcodeToken(.add, @intCast(words.items.len - s), 0);
+    }
+
+    // mov o0, r0; ret
+    {
+        const s = words.items.len;
+        try words.append(allocator, 0);
+        try dxbc.appendDstReg(&words, allocator, .output, 0, 0xF);
+        try dxbc.appendSrcReg(&words, allocator, .temp, 0, dxbc.SWIZZLE_XYZW, false, false);
+        words.items[s] = dxbc.encodeOpcodeToken(.mov, @intCast(words.items.len - s), 0);
+    }
+    try words.append(allocator, dxbc.encodeOpcodeToken(.ret, 1, 0));
+
+    const bin = try dxbc.buildTestDxbc(
+        allocator,
+        .pixel,
+        5,
+        0,
+        &.{
+            .{ .semantic_name = "TEXCOORD", .semantic_index = 0, .register = 0 },
+            .{ .semantic_name = "TEXCOORD", .semantic_index = 1, .register = 1 },
+        },
+        &.{.{ .semantic_name = "SV_Target", .system_value_type = .target, .register = 0 }},
+        words.items,
+    );
+    defer allocator.free(bin);
+
+    var mod = try dxbc.decodeModule(allocator, bin);
+    defer mod.deinit(allocator);
+    var ir_mod = try ir.lowerDxbcToIr(allocator, &mod);
+    defer ir_mod.deinit(allocator);
+    _ = try ir.optimize(allocator, &ir_mod);
+
+    const spv = try emitSpirv(allocator, &ir_mod);
+    defer allocator.free(spv);
+    try validateWithSpirvVal(allocator, spv, "ps_tex_sampling_suite");
+}
+
+test "Emit & spirv-val validate Pixel Shader (discard_nz, discard_z, coarse/fine derivatives)" {
+    const dxbc = @import("dxbc.zig");
+    const allocator = std.testing.allocator;
+    var words: std.ArrayList(u32) = .empty;
+    defer words.deinit(allocator);
+
+    try words.append(allocator, dxbc.encodeOpcodeToken(.dcl_temps, 2, 0));
+    try words.append(allocator, 7);
+
+    // lt r0.x, v0.w, l(0.5); discard_nz r0.x
+    {
+        const s = words.items.len;
+        try words.append(allocator, 0);
+        try dxbc.appendDstReg(&words, allocator, .temp, 0, 0x1);
+        try dxbc.appendSrcReg(&words, allocator, .input, 0, dxbc.packSwizzle(3, 3, 3, 3), false, false);
+        try dxbc.appendImm1f(&words, allocator, 0.5);
+        words.items[s] = dxbc.encodeOpcodeToken(.lt, @intCast(words.items.len - s), 0);
+    }
+    {
+        const s = words.items.len;
+        try words.append(allocator, 0);
+        try dxbc.appendSrcReg(&words, allocator, .temp, 0, dxbc.packSwizzle(0, 0, 0, 0), false, false);
+        words.items[s] = dxbc.encodeOpcodeToken(.discard, @intCast(words.items.len - s), 1 << 7);
+    }
+
+    // discard_z v0.z
+    {
+        const s = words.items.len;
+        try words.append(allocator, 0);
+        try dxbc.appendSrcReg(&words, allocator, .input, 0, dxbc.packSwizzle(2, 2, 2, 2), false, false);
+        words.items[s] = dxbc.encodeOpcodeToken(.discard, @intCast(words.items.len - s), 0);
+    }
+
+    // All 6 derivative ops: deriv_rtx/y, coarse, fine
+    const deriv_ops = [_]dxbc.Opcode{
+        .deriv_rtx,
+        .deriv_rtx_coarse,
+        .deriv_rtx_fine,
+        .deriv_rty,
+        .deriv_rty_coarse,
+        .deriv_rty_fine,
+    };
+    for (deriv_ops, 0..) |op, i| {
+        const s = words.items.len;
+        try words.append(allocator, 0);
+        try dxbc.appendDstReg(&words, allocator, .temp, @intCast(1 + i), 0xF);
+        try dxbc.appendSrcReg(&words, allocator, .input, 0, dxbc.SWIZZLE_XYZW, false, false);
+        words.items[s] = dxbc.encodeOpcodeToken(op, @intCast(words.items.len - s), 0);
+    }
+
+    // Sum r1..r6 into r1
+    inline for ([_]u32{ 2, 3, 4, 5, 6 }) |reg| {
+        const s = words.items.len;
+        try words.append(allocator, 0);
+        try dxbc.appendDstReg(&words, allocator, .temp, 1, 0xF);
+        try dxbc.appendSrcReg(&words, allocator, .temp, 1, dxbc.SWIZZLE_XYZW, false, false);
+        try dxbc.appendSrcReg(&words, allocator, .temp, reg, dxbc.SWIZZLE_XYZW, false, false);
+        words.items[s] = dxbc.encodeOpcodeToken(.add, @intCast(words.items.len - s), 0);
+    }
+
+    // mov o0, r1; ret
+    {
+        const s = words.items.len;
+        try words.append(allocator, 0);
+        try dxbc.appendDstReg(&words, allocator, .output, 0, 0xF);
+        try dxbc.appendSrcReg(&words, allocator, .temp, 1, dxbc.SWIZZLE_XYZW, false, false);
+        words.items[s] = dxbc.encodeOpcodeToken(.mov, @intCast(words.items.len - s), 0);
+    }
+    try words.append(allocator, dxbc.encodeOpcodeToken(.ret, 1, 0));
+
+    const bin = try dxbc.buildTestDxbc(
+        allocator,
+        .pixel,
+        5,
+        0,
+        &.{.{ .semantic_name = "TEXCOORD", .register = 0 }},
+        &.{.{ .semantic_name = "SV_Target", .system_value_type = .target, .register = 0 }},
+        words.items,
+    );
+    defer allocator.free(bin);
+
+    var mod = try dxbc.decodeModule(allocator, bin);
+    defer mod.deinit(allocator);
+    var ir_mod = try ir.lowerDxbcToIr(allocator, &mod);
+    defer ir_mod.deinit(allocator);
+    _ = try ir.optimize(allocator, &ir_mod);
+
+    const spv = try emitSpirv(allocator, &ir_mod);
+    defer allocator.free(spv);
+    try validateWithSpirvVal(allocator, spv, "ps_discard_derivatives");
+}
+
+test "Emit & spirv-val validate Compute Shader (integer, bitwise, conversions, comparisons, min/max, ld_raw/store_raw)" {
+    const dxbc = @import("dxbc.zig");
+    const allocator = std.testing.allocator;
+    var words: std.ArrayList(u32) = .empty;
+    defer words.deinit(allocator);
+
+    // dcl_thread_group 32, 1, 1
+    try words.append(allocator, dxbc.encodeOpcodeToken(.dcl_thread_group, 4, 0));
+    try words.appendSlice(allocator, &.{ 32, 1, 1 });
+
+    // dcl_temps 12
+    try words.append(allocator, dxbc.encodeOpcodeToken(.dcl_temps, 2, 0));
+    try words.append(allocator, 12);
+
+    // dcl_resource_raw t0; dcl_uav_raw u0
+    {
+        const s = words.items.len;
+        try words.append(allocator, 0);
+        try dxbc.appendSlotOperand(&words, allocator, .resource, 0);
+        words.items[s] = dxbc.encodeOpcodeToken(.dcl_resource_raw, @intCast(words.items.len - s), 0);
+    }
+    {
+        const s = words.items.len;
+        try words.append(allocator, 0);
+        try dxbc.appendSlotOperand(&words, allocator, .unordered_access_view, 0);
+        words.items[s] = dxbc.encodeOpcodeToken(.dcl_uav_raw, @intCast(words.items.len - s), 0);
+    }
+
+    // ld_raw r0, vThreadID.x, t0
+    {
+        const s = words.items.len;
+        try words.append(allocator, 0);
+        try dxbc.appendDstReg(&words, allocator, .temp, 0, 0xF);
+        try dxbc.appendSpecialSrc(&words, allocator, .input_thread_id, dxbc.packSwizzle(0, 0, 0, 0));
+        try dxbc.appendSlotOperand(&words, allocator, .resource, 0);
+        words.items[s] = dxbc.encodeOpcodeToken(.ld_raw, @intCast(words.items.len - s), 0);
+    }
+
+    // ftoi r1, r0; ftou r2, r0; itof r3, r1; utof r4, r2
+    inline for (.{
+        .{ dxbc.Opcode.ftoi, 1, 0 },
+        .{ dxbc.Opcode.ftou, 2, 0 },
+        .{ dxbc.Opcode.itof, 3, 1 },
+        .{ dxbc.Opcode.utof, 4, 2 },
+    }) |cfg| {
+        const s = words.items.len;
+        try words.append(allocator, 0);
+        try dxbc.appendDstReg(&words, allocator, .temp, cfg[1], 0xF);
+        try dxbc.appendSrcReg(&words, allocator, .temp, cfg[2], dxbc.SWIZZLE_XYZW, false, false);
+        words.items[s] = dxbc.encodeOpcodeToken(cfg[0], @intCast(words.items.len - s), 0);
+    }
+
+    // iadd r5, r1, -r2 (integer subtract via neg modifier!)
+    {
+        const s = words.items.len;
+        try words.append(allocator, 0);
+        try dxbc.appendDstReg(&words, allocator, .temp, 5, 0xF);
+        try dxbc.appendSrcReg(&words, allocator, .temp, 1, dxbc.SWIZZLE_XYZW, false, false);
+        try dxbc.appendSrcReg(&words, allocator, .temp, 2, dxbc.SWIZZLE_XYZW, true, false);
+        words.items[s] = dxbc.encodeOpcodeToken(.iadd, @intCast(words.items.len - s), 0);
+    }
+
+    // imul r6, r7, r1, r5 (both hi and lo)
+    {
+        const s = words.items.len;
+        try words.append(allocator, 0);
+        try dxbc.appendDstReg(&words, allocator, .temp, 6, 0xF);
+        try dxbc.appendDstReg(&words, allocator, .temp, 7, 0xF);
+        try dxbc.appendSrcReg(&words, allocator, .temp, 1, dxbc.SWIZZLE_XYZW, false, false);
+        try dxbc.appendSrcReg(&words, allocator, .temp, 5, dxbc.SWIZZLE_XYZW, false, false);
+        words.items[s] = dxbc.encodeOpcodeToken(.imul, @intCast(words.items.len - s), 0);
+    }
+
+    // umul r8, r9, r2, r7 (both hi and lo)
+    {
+        const s = words.items.len;
+        try words.append(allocator, 0);
+        try dxbc.appendDstReg(&words, allocator, .temp, 8, 0xF);
+        try dxbc.appendDstReg(&words, allocator, .temp, 9, 0xF);
+        try dxbc.appendSrcReg(&words, allocator, .temp, 2, dxbc.SWIZZLE_XYZW, false, false);
+        try dxbc.appendSrcReg(&words, allocator, .temp, 7, dxbc.SWIZZLE_XYZW, false, false);
+        words.items[s] = dxbc.encodeOpcodeToken(.umul, @intCast(words.items.len - s), 0);
+    }
+
+    // udiv r10, r11, r9, l(3, 5, 7, 11) (both quot and rem)
+    {
+        const s = words.items.len;
+        try words.append(allocator, 0);
+        try dxbc.appendDstReg(&words, allocator, .temp, 10, 0xF);
+        try dxbc.appendDstReg(&words, allocator, .temp, 11, 0xF);
+        try dxbc.appendSrcReg(&words, allocator, .temp, 9, dxbc.SWIZZLE_XYZW, false, false);
+        try dxbc.appendImm4u(&words, allocator, .{ 3, 5, 7, 11 });
+        words.items[s] = dxbc.encodeOpcodeToken(.udiv, @intCast(words.items.len - s), 0);
+    }
+
+    // Shifts, bitwise, unary not/ineg, comparisons, min/max folded into r6
+    const bin_int_ops = [_]dxbc.Opcode{
+        .ishl,
+        .ishr,
+        .ushr,
+        .and_op,
+        .or_op,
+        .xor_op,
+        .ieq,
+        .ine,
+        .ilt,
+        .ige,
+        .ult,
+        .uge,
+        .imin,
+        .imax,
+        .umin,
+        .umax,
+    };
+    for (bin_int_ops) |op| {
+        const s = words.items.len;
+        try words.append(allocator, 0);
+        try dxbc.appendDstReg(&words, allocator, .temp, 5, 0xF);
+        try dxbc.appendSrcReg(&words, allocator, .temp, 6, dxbc.SWIZZLE_XYZW, false, false);
+        try dxbc.appendSrcReg(&words, allocator, .temp, 10, dxbc.SWIZZLE_XYZW, false, false);
+        words.items[s] = dxbc.encodeOpcodeToken(op, @intCast(words.items.len - s), 0);
+
+        const s2 = words.items.len;
+        try words.append(allocator, 0);
+        try dxbc.appendDstReg(&words, allocator, .temp, 6, 0xF);
+        try dxbc.appendSrcReg(&words, allocator, .temp, 6, dxbc.SWIZZLE_XYZW, false, false);
+        try dxbc.appendSrcReg(&words, allocator, .temp, 5, dxbc.SWIZZLE_XYZW, false, false);
+        words.items[s2] = dxbc.encodeOpcodeToken(.xor_op, @intCast(words.items.len - s2), 0);
+    }
+
+    // not r6, r6; ineg r6, r6; iadd r6, r6, r8; iadd r6, r6, r11
+    inline for ([_]dxbc.Opcode{ .not_op, .ineg }) |op| {
+        const s = words.items.len;
+        try words.append(allocator, 0);
+        try dxbc.appendDstReg(&words, allocator, .temp, 6, 0xF);
+        try dxbc.appendSrcReg(&words, allocator, .temp, 6, dxbc.SWIZZLE_XYZW, false, false);
+        words.items[s] = dxbc.encodeOpcodeToken(op, @intCast(words.items.len - s), 0);
+    }
+    inline for ([_]u32{ 3, 4, 8, 11 }) |reg| {
+        const s = words.items.len;
+        try words.append(allocator, 0);
+        try dxbc.appendDstReg(&words, allocator, .temp, 6, 0xF);
+        try dxbc.appendSrcReg(&words, allocator, .temp, 6, dxbc.SWIZZLE_XYZW, false, false);
+        try dxbc.appendSrcReg(&words, allocator, .temp, reg, dxbc.SWIZZLE_XYZW, false, false);
+        words.items[s] = dxbc.encodeOpcodeToken(.iadd, @intCast(words.items.len - s), 0);
+    }
+
+    // store_raw u0.xyzw, vThreadID.x, r6.xyzw
+    {
+        const s = words.items.len;
+        try words.append(allocator, 0);
+        try dxbc.appendDstReg(&words, allocator, .unordered_access_view, 0, 0xF);
+        try dxbc.appendSpecialSrc(&words, allocator, .input_thread_id, dxbc.packSwizzle(0, 0, 0, 0));
+        try dxbc.appendSrcReg(&words, allocator, .temp, 6, dxbc.SWIZZLE_XYZW, false, false);
+        words.items[s] = dxbc.encodeOpcodeToken(.store_raw, @intCast(words.items.len - s), 0);
+    }
+    try words.append(allocator, dxbc.encodeOpcodeToken(.ret, 1, 0));
+
+    const bin = try dxbc.buildTestDxbc(allocator, .compute, 5, 0, &.{}, &.{}, words.items);
+    defer allocator.free(bin);
+
+    var mod = try dxbc.decodeModule(allocator, bin);
+    defer mod.deinit(allocator);
+    var ir_mod = try ir.lowerDxbcToIr(allocator, &mod);
+    defer ir_mod.deinit(allocator);
+    _ = try ir.optimize(allocator, &ir_mod);
+
+    const spv = try emitSpirv(allocator, &ir_mod);
+    defer allocator.free(spv);
+    try validateWithSpirvVal(allocator, spv, "cs_int_bitwise_raw");
+}
+
+test "Emit & spirv-val validate Pixel Shader (movc, sincos, log, exp, frc, round_ne/ni/pi/z, div, rcp, float compares)" {
+    const dxbc = @import("dxbc.zig");
+    const allocator = std.testing.allocator;
+    var words: std.ArrayList(u32) = .empty;
+    defer words.deinit(allocator);
+
+    try words.append(allocator, dxbc.encodeOpcodeToken(.dcl_temps, 2, 0));
+    try words.append(allocator, 12);
+
+    // sincos r0, r1, v0
+    {
+        const s = words.items.len;
+        try words.append(allocator, 0);
+        try dxbc.appendDstReg(&words, allocator, .temp, 0, 0xF);
+        try dxbc.appendDstReg(&words, allocator, .temp, 1, 0xF);
+        try dxbc.appendSrcReg(&words, allocator, .input, 0, dxbc.SWIZZLE_XYZW, false, false);
+        words.items[s] = dxbc.encodeOpcodeToken(.sincos, @intCast(words.items.len - s), 0);
+    }
+
+    // sincos null, r2, v1 (single-output cosine with null sin dest)
+    {
+        const s = words.items.len;
+        try words.append(allocator, 0);
+        try dxbc.appendNullDst(&words, allocator);
+        try dxbc.appendDstReg(&words, allocator, .temp, 2, 0xF);
+        try dxbc.appendSrcReg(&words, allocator, .input, 1, dxbc.SWIZZLE_XYZW, false, false);
+        words.items[s] = dxbc.encodeOpcodeToken(.sincos, @intCast(words.items.len - s), 0);
+    }
+
+    // Unary math ops: log, exp, frc, round_ne, round_ni, round_pi, round_z, rcp
+    const unary_ops = [_]struct { op: dxbc.Opcode, dst: u32 }{
+        .{ .op = .log, .dst = 3 },
+        .{ .op = .exp, .dst = 4 },
+        .{ .op = .frc, .dst = 5 },
+        .{ .op = .round_ne, .dst = 6 },
+        .{ .op = .round_ni, .dst = 7 },
+        .{ .op = .round_pi, .dst = 8 },
+        .{ .op = .round_z, .dst = 9 },
+        .{ .op = .rcp, .dst = 10 },
+    };
+    for (unary_ops) |u| {
+        const s = words.items.len;
+        try words.append(allocator, 0);
+        try dxbc.appendDstReg(&words, allocator, .temp, u.dst, 0xF);
+        try dxbc.appendSrcReg(&words, allocator, .input, 0, dxbc.SWIZZLE_XYZW, false, true);
+        words.items[s] = dxbc.encodeOpcodeToken(u.op, @intCast(words.items.len - s), 0);
+    }
+
+    // div r11, r0, r1
+    {
+        const s = words.items.len;
+        try words.append(allocator, 0);
+        try dxbc.appendDstReg(&words, allocator, .temp, 11, 0xF);
+        try dxbc.appendSrcReg(&words, allocator, .temp, 0, dxbc.SWIZZLE_XYZW, false, false);
+        try dxbc.appendSrcReg(&words, allocator, .temp, 1, dxbc.SWIZZLE_XYZW, false, false);
+        words.items[s] = dxbc.encodeOpcodeToken(.div, @intCast(words.items.len - s), 0);
+    }
+
+    // Float comparisons (eq, ne, lt, ge) + movc selection chain
+    inline for (.{
+        .{ dxbc.Opcode.eq, 2, 3 },
+        .{ dxbc.Opcode.ne, 4, 5 },
+        .{ dxbc.Opcode.lt, 6, 7 },
+        .{ dxbc.Opcode.ge, 8, 9 },
+    }) |cfg| {
+        const s = words.items.len;
+        try words.append(allocator, 0);
+        try dxbc.appendDstReg(&words, allocator, .temp, 0, 0xF);
+        try dxbc.appendSrcReg(&words, allocator, .temp, cfg[1], dxbc.SWIZZLE_XYZW, false, false);
+        try dxbc.appendSrcReg(&words, allocator, .temp, cfg[2], dxbc.SWIZZLE_XYZW, false, false);
+        words.items[s] = dxbc.encodeOpcodeToken(cfg[0], @intCast(words.items.len - s), 0);
+
+        const sm = words.items.len;
+        try words.append(allocator, 0);
+        try dxbc.appendDstReg(&words, allocator, .temp, 11, 0xF);
+        try dxbc.appendSrcReg(&words, allocator, .temp, 0, dxbc.SWIZZLE_XYZW, false, false);
+        try dxbc.appendSrcReg(&words, allocator, .temp, cfg[1], dxbc.SWIZZLE_XYZW, false, false);
+        try dxbc.appendSrcReg(&words, allocator, .temp, 11, dxbc.SWIZZLE_XYZW, false, false);
+        words.items[sm] = dxbc.encodeOpcodeToken(.movc, @intCast(words.items.len - sm), 0);
+    }
+
+    // add r11, r11, r10; mov_sat o0, r11; ret
+    {
+        const s = words.items.len;
+        try words.append(allocator, 0);
+        try dxbc.appendDstReg(&words, allocator, .temp, 11, 0xF);
+        try dxbc.appendSrcReg(&words, allocator, .temp, 11, dxbc.SWIZZLE_XYZW, false, false);
+        try dxbc.appendSrcReg(&words, allocator, .temp, 10, dxbc.SWIZZLE_XYZW, false, false);
+        words.items[s] = dxbc.encodeOpcodeToken(.add, @intCast(words.items.len - s), 0);
+    }
+    {
+        const s = words.items.len;
+        try words.append(allocator, 0);
+        try dxbc.appendDstReg(&words, allocator, .output, 0, 0xF);
+        try dxbc.appendSrcReg(&words, allocator, .temp, 11, dxbc.SWIZZLE_XYZW, false, false);
+        words.items[s] = dxbc.encodeOpcodeToken(.mov, @intCast(words.items.len - s), 1 << 2);
+    }
+    try words.append(allocator, dxbc.encodeOpcodeToken(.ret, 1, 0));
+
+    const bin = try dxbc.buildTestDxbc(
+        allocator,
+        .pixel,
+        5,
+        0,
+        &.{
+            .{ .semantic_name = "TEXCOORD", .semantic_index = 0, .register = 0 },
+            .{ .semantic_name = "TEXCOORD", .semantic_index = 1, .register = 1 },
+        },
+        &.{.{ .semantic_name = "SV_Target", .system_value_type = .target, .register = 0 }},
+        words.items,
+    );
+    defer allocator.free(bin);
+
+    var mod = try dxbc.decodeModule(allocator, bin);
+    defer mod.deinit(allocator);
+    var ir_mod = try ir.lowerDxbcToIr(allocator, &mod);
+    defer ir_mod.deinit(allocator);
+    _ = try ir.optimize(allocator, &ir_mod);
+
+    const spv = try emitSpirv(allocator, &ir_mod);
+    defer allocator.free(spv);
+    try validateWithSpirvVal(allocator, spv, "ps_math_movc_sincos");
+}
+
+test "Emit & spirv-val validate Vertex Shader (explicit-LOD texture sample/dref/ld/resinfo + imad/umad + retc)" {
+    const dxbc = @import("dxbc.zig");
+    const allocator = std.testing.allocator;
+    var words: std.ArrayList(u32) = .empty;
+    defer words.deinit(allocator);
+
+    try words.append(allocator, dxbc.encodeOpcodeToken(.dcl_temps, 2, 0));
+    try words.append(allocator, 6);
+
+    // dcl_resource_texture2d t0; dcl_sampler s0
+    {
+        const s = words.items.len;
+        try words.append(allocator, 0);
+        try dxbc.appendSlotOperand(&words, allocator, .resource, 0);
+        try words.append(allocator, 0x5555);
+        words.items[s] = dxbc.encodeOpcodeToken(.dcl_resource, @intCast(words.items.len - s), @intFromEnum(dxbc.ResourceDim.texture2d));
+    }
+    {
+        const s = words.items.len;
+        try words.append(allocator, 0);
+        try dxbc.appendSlotOperand(&words, allocator, .sampler, 0);
+        words.items[s] = dxbc.encodeOpcodeToken(.dcl_sampler, @intCast(words.items.len - s), 0);
+    }
+
+    // sample_l r0, v0, t0, s0, l(1.0)
+    {
+        const s = words.items.len;
+        try words.append(allocator, 0);
+        try dxbc.appendDstReg(&words, allocator, .temp, 0, 0xF);
+        try dxbc.appendSrcReg(&words, allocator, .input, 0, dxbc.SWIZZLE_XYZW, false, false);
+        try dxbc.appendSlotOperand(&words, allocator, .resource, 0);
+        try dxbc.appendSlotOperand(&words, allocator, .sampler, 0);
+        try dxbc.appendImm1f(&words, allocator, 1.0);
+        words.items[s] = dxbc.encodeOpcodeToken(.sample_l, @intCast(words.items.len - s), 0);
+    }
+
+    // sample_b r1, v0, t0, s0, l(0.5) (non-fragment explicit-LOD fallback)
+    {
+        const s = words.items.len;
+        try words.append(allocator, 0);
+        try dxbc.appendDstReg(&words, allocator, .temp, 1, 0xF);
+        try dxbc.appendSrcReg(&words, allocator, .input, 0, dxbc.SWIZZLE_XYZW, false, false);
+        try dxbc.appendSlotOperand(&words, allocator, .resource, 0);
+        try dxbc.appendSlotOperand(&words, allocator, .sampler, 0);
+        try dxbc.appendImm1f(&words, allocator, 0.5);
+        words.items[s] = dxbc.encodeOpcodeToken(.sample_b, @intCast(words.items.len - s), 0);
+    }
+
+    // sample_c r2, v0, t0, s0, l(0.5) (non-fragment DrefExplicitLod fallback)
+    {
+        const s = words.items.len;
+        try words.append(allocator, 0);
+        try dxbc.appendDstReg(&words, allocator, .temp, 2, 0xF);
+        try dxbc.appendSrcReg(&words, allocator, .input, 0, dxbc.SWIZZLE_XYZW, false, false);
+        try dxbc.appendSlotOperand(&words, allocator, .resource, 0);
+        try dxbc.appendSlotOperand(&words, allocator, .sampler, 0);
+        try dxbc.appendImm1f(&words, allocator, 0.5);
+        words.items[s] = dxbc.encodeOpcodeToken(.sample_c, @intCast(words.items.len - s), 0);
+    }
+
+    // ftoi r3, r0; imad r4, r3, l(2, 2, 2, 2), l(1, 1, 1, 1); umad r5, r4, l(3, 3, 3, 3), r3; itof r5, r5
+    {
+        const s = words.items.len;
+        try words.append(allocator, 0);
+        try dxbc.appendDstReg(&words, allocator, .temp, 3, 0xF);
+        try dxbc.appendSrcReg(&words, allocator, .temp, 0, dxbc.SWIZZLE_XYZW, false, false);
+        words.items[s] = dxbc.encodeOpcodeToken(.ftoi, @intCast(words.items.len - s), 0);
+    }
+    {
+        const s = words.items.len;
+        try words.append(allocator, 0);
+        try dxbc.appendDstReg(&words, allocator, .temp, 4, 0xF);
+        try dxbc.appendSrcReg(&words, allocator, .temp, 3, dxbc.SWIZZLE_XYZW, false, false);
+        try dxbc.appendImm4i(&words, allocator, .{ 2, 2, 2, 2 });
+        try dxbc.appendImm4i(&words, allocator, .{ 1, 1, 1, 1 });
+        words.items[s] = dxbc.encodeOpcodeToken(.imad, @intCast(words.items.len - s), 0);
+    }
+    {
+        const s = words.items.len;
+        try words.append(allocator, 0);
+        try dxbc.appendDstReg(&words, allocator, .temp, 5, 0xF);
+        try dxbc.appendSrcReg(&words, allocator, .temp, 4, dxbc.SWIZZLE_XYZW, false, false);
+        try dxbc.appendImm4u(&words, allocator, .{ 3, 3, 3, 3 });
+        try dxbc.appendSrcReg(&words, allocator, .temp, 3, dxbc.SWIZZLE_XYZW, false, false);
+        words.items[s] = dxbc.encodeOpcodeToken(.umad, @intCast(words.items.len - s), 0);
+    }
+    {
+        const s = words.items.len;
+        try words.append(allocator, 0);
+        try dxbc.appendDstReg(&words, allocator, .temp, 5, 0xF);
+        try dxbc.appendSrcReg(&words, allocator, .temp, 5, dxbc.SWIZZLE_XYZW, false, false);
+        words.items[s] = dxbc.encodeOpcodeToken(.itof, @intCast(words.items.len - s), 0);
+    }
+
+    // add r0, r0, r1; add r0, r0, r2; add o0, r0, r5; retc_nz v0.w; ret
+    inline for ([_]u32{ 1, 2 }) |reg| {
+        const s = words.items.len;
+        try words.append(allocator, 0);
+        try dxbc.appendDstReg(&words, allocator, .temp, 0, 0xF);
+        try dxbc.appendSrcReg(&words, allocator, .temp, 0, dxbc.SWIZZLE_XYZW, false, false);
+        try dxbc.appendSrcReg(&words, allocator, .temp, reg, dxbc.SWIZZLE_XYZW, false, false);
+        words.items[s] = dxbc.encodeOpcodeToken(.add, @intCast(words.items.len - s), 0);
+    }
+    {
+        const s = words.items.len;
+        try words.append(allocator, 0);
+        try dxbc.appendDstReg(&words, allocator, .output, 0, 0xF);
+        try dxbc.appendSrcReg(&words, allocator, .temp, 0, dxbc.SWIZZLE_XYZW, false, false);
+        try dxbc.appendSrcReg(&words, allocator, .temp, 5, dxbc.SWIZZLE_XYZW, false, false);
+        words.items[s] = dxbc.encodeOpcodeToken(.add, @intCast(words.items.len - s), 0);
+    }
+    {
+        const s = words.items.len;
+        try words.append(allocator, 0);
+        try dxbc.appendSrcReg(&words, allocator, .input, 0, dxbc.packSwizzle(3, 3, 3, 3), false, false);
+        words.items[s] = dxbc.encodeOpcodeToken(.retc, @intCast(words.items.len - s), 1 << 7);
+    }
+    try words.append(allocator, dxbc.encodeOpcodeToken(.ret, 1, 0));
+
+    const bin = try dxbc.buildTestDxbc(
+        allocator,
+        .vertex,
+        5,
+        0,
+        &.{.{ .semantic_name = "POSITION", .register = 0 }},
+        &.{.{ .semantic_name = "SV_Position", .system_value_type = .position, .register = 0 }},
+        words.items,
+    );
+    defer allocator.free(bin);
+
+    var mod = try dxbc.decodeModule(allocator, bin);
+    defer mod.deinit(allocator);
+    var ir_mod = try ir.lowerDxbcToIr(allocator, &mod);
+    defer ir_mod.deinit(allocator);
+    _ = try ir.optimize(allocator, &ir_mod);
+
+    const spv = try emitSpirv(allocator, &ir_mod);
+    defer allocator.free(spv);
+    try validateWithSpirvVal(allocator, spv, "vs_tex_imad_retc");
 }

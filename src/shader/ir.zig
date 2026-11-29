@@ -40,9 +40,12 @@ pub const Type = union(enum) {
     pub const vec2f: Type = .{ .vector = .{ .elem = .f32, .count = 2 } };
     pub const vec3f: Type = .{ .vector = .{ .elem = .f32, .count = 3 } };
     pub const vec4f: Type = .{ .vector = .{ .elem = .f32, .count = 4 } };
+    pub const vec2u: Type = .{ .vector = .{ .elem = .u32, .count = 2 } };
     pub const vec3u: Type = .{ .vector = .{ .elem = .u32, .count = 3 } };
     pub const vec4u: Type = .{ .vector = .{ .elem = .u32, .count = 4 } };
+    pub const vec2i: Type = .{ .vector = .{ .elem = .i32, .count = 2 } };
     pub const vec4i: Type = .{ .vector = .{ .elem = .i32, .count = 4 } };
+    pub const vec4b: Type = .{ .vector = .{ .elem = .bool, .count = 4 } };
 
     pub fn eql(a: Type, b: Type) bool {
         return std.meta.eql(a, b);
@@ -106,6 +109,7 @@ pub const DescriptorBinding = struct {
 };
 
 pub const BinaryOp = struct { lhs: ValueId, rhs: ValueId };
+pub const SampleDrefOp = struct { texture_binding: u32, sampler_binding: u32, coord: ValueId, dref: ValueId };
 
 pub const IrOp = union(enum) {
     dead,
@@ -115,6 +119,7 @@ pub const IrOp = union(enum) {
     const_bool: bool,
     const_vec4f: [4]f32,
     const_vec4u: [4]u32,
+    const_vec4i: [4]i32,
 
     load_input: struct { io_index: u32 },
     store_output: struct { io_index: u32, value: ValueId },
@@ -123,6 +128,13 @@ pub const IrOp = union(enum) {
 
     load_cbuffer: struct { binding_index: u32, vec4_index: u32 },
     sample_2d: struct { texture_binding: u32, sampler_binding: u32, coord: ValueId },
+    sample_2d_lod: struct { texture_binding: u32, sampler_binding: u32, coord: ValueId, lod: ValueId },
+    sample_2d_bias: struct { texture_binding: u32, sampler_binding: u32, coord: ValueId, bias: ValueId },
+    sample_2d_grad: struct { texture_binding: u32, sampler_binding: u32, coord: ValueId, ddx: ValueId, ddy: ValueId },
+    sample_2d_dref: SampleDrefOp,
+    sample_2d_dref_lz: SampleDrefOp,
+    texel_fetch_2d: struct { texture_binding: u32, coord: ValueId, lod: ValueId },
+    resinfo_2d: struct { texture_binding: u32, mip_level: ValueId, return_type: dxbc.ResinfoReturnType },
     load_structured: struct { binding_index: u32, elem_index: ValueId, byte_offset: ValueId },
     store_structured: struct {
         binding_index: u32,
@@ -131,6 +143,21 @@ pub const IrOp = union(enum) {
         value: ValueId,
         write_mask: u4,
     },
+    load_raw: struct { binding_index: u32, byte_offset: ValueId },
+    store_raw: struct {
+        binding_index: u32,
+        byte_offset: ValueId,
+        value: ValueId,
+        write_mask: u4,
+    },
+
+    demote,
+    ddx: ValueId,
+    ddx_coarse: ValueId,
+    ddx_fine: ValueId,
+    ddy: ValueId,
+    ddy_coarse: ValueId,
+    ddy_fine: ValueId,
 
     swizzle: struct { src: ValueId, swizzle: [4]u2, out_count: u8 },
     write_mask_merge: struct { dst: ValueId, src: ValueId, mask: u4 },
@@ -139,9 +166,22 @@ pub const IrOp = union(enum) {
     vec3u_to_vec4f_bits: ValueId,
     bitcast_f32_to_u32: ValueId,
     bitcast_u32_to_f32: ValueId,
+    bitcast_u32_to_i32: ValueId,
+    bitcast_vec4f_to_vec4u: ValueId,
+    bitcast_vec4f_to_vec4i: ValueId,
+    bitcast_vec4u_to_vec4f: ValueId,
+    bitcast_vec4i_to_vec4f: ValueId,
+    bitcast_vec4u_to_vec4i: ValueId,
+    bitcast_vec4i_to_vec4u: ValueId,
+
+    ftoi: ValueId,
+    ftou: ValueId,
+    itof: ValueId,
+    utof: ValueId,
 
     fadd: BinaryOp,
     fmul: BinaryOp,
+    fdiv: BinaryOp,
     fmad: struct { a: ValueId, b: ValueId, c: ValueId },
     fmin: BinaryOp,
     fmax: BinaryOp,
@@ -150,12 +190,53 @@ pub const IrOp = union(enum) {
     fsat: ValueId,
     fsqrt: ValueId,
     frsq: ValueId,
+    fsin: ValueId,
+    fcos: ValueId,
+    flog2: ValueId,
+    fexp2: ValueId,
+    ffrc: ValueId,
+    fround_ne: ValueId,
+    fround_ni: ValueId,
+    fround_pi: ValueId,
+    fround_z: ValueId,
     dp2: BinaryOp,
     dp3: BinaryOp,
     dp4: BinaryOp,
+    movc: struct { cond: ValueId, true_val: ValueId, false_val: ValueId },
+    feq: BinaryOp,
+    fne: BinaryOp,
+    flt: BinaryOp,
+    fge: BinaryOp,
 
     uadd: BinaryOp,
     umul: BinaryOp,
+    iadd: BinaryOp,
+    imul_lo: BinaryOp,
+    smul_hi: BinaryOp,
+    umul_lo: BinaryOp,
+    umul_hi: BinaryOp,
+    udiv: BinaryOp,
+    umod: BinaryOp,
+    ishl: BinaryOp,
+    ishr: BinaryOp,
+    ushr: BinaryOp,
+    bit_and: BinaryOp,
+    bit_or: BinaryOp,
+    bit_xor: BinaryOp,
+    bit_not: ValueId,
+    ineg: ValueId,
+    iabs: ValueId,
+    ieq: BinaryOp,
+    ine: BinaryOp,
+    ilt: BinaryOp,
+    ige: BinaryOp,
+    ult: BinaryOp,
+    uge: BinaryOp,
+    imin: BinaryOp,
+    imax: BinaryOp,
+    umin: BinaryOp,
+    umax: BinaryOp,
+
     test_nonzero: ValueId, // scalar f32 or u32 -> bool (bitcast u32 != 0)
     test_zero: ValueId, // scalar f32 or u32 -> bool (bitcast u32 == 0)
 };
@@ -424,15 +505,25 @@ const LowerCtx = struct {
         return z;
     }
 
-    fn readSourceVec4(self: *LowerCtx, op: dxbc.Operand) LowerError!ValueId {
+    fn readSourceVec4Raw(self: *LowerCtx, op: dxbc.Operand) LowerError!ValueId {
         var base: ValueId = switch (op.operand_type) {
             .temp => try self.readTemp(op.indices[0]),
             .input => blk: {
                 const io_idx = try self.findOrCreateIo(.input, op.indices[0]);
                 const io_ty = self.ir.io_vars.items[io_idx].ty;
-                break :blk try self.ir.emit(self.allocator, self.cur_block, io_ty, .{
+                const loaded = try self.ir.emit(self.allocator, self.cur_block, io_ty, .{
                     .load_input = .{ .io_index = io_idx },
                 });
+                if (io_ty.eql(Type.vec4u)) {
+                    break :blk try self.ir.emit(self.allocator, self.cur_block, Type.vec4f, .{
+                        .bitcast_vec4u_to_vec4f = loaded,
+                    });
+                } else if (io_ty.eql(Type.vec4i)) {
+                    break :blk try self.ir.emit(self.allocator, self.cur_block, Type.vec4f, .{
+                        .bitcast_vec4i_to_vec4f = loaded,
+                    });
+                }
+                break :blk loaded;
             },
             .input_thread_id => blk: {
                 const io_idx = try self.ensureThreadIdIo();
@@ -468,6 +559,11 @@ const LowerCtx = struct {
                 .swizzle = .{ .src = base, .swizzle = op.swizzle, .out_count = 4 },
             });
         }
+        return base;
+    }
+
+    fn readSourceVec4(self: *LowerCtx, op: dxbc.Operand) LowerError!ValueId {
+        var base = try self.readSourceVec4Raw(op);
 
         // Apply source modifiers (`abs` is applied before `neg` in D3D SM 4/5).
         if (op.abs) {
@@ -477,6 +573,74 @@ const LowerCtx = struct {
             base = try self.ir.emit(self.allocator, self.cur_block, Type.vec4f, .{ .fneg = base });
         }
         return base;
+    }
+
+    fn readSourceVec4U32(self: *LowerCtx, op: dxbc.Operand) LowerError!ValueId {
+        var base: ValueId = if (op.operand_type == .immediate32)
+            try self.ir.emit(self.allocator, self.cur_block, Type.vec4u, .{
+                .const_vec4u = op.imm32,
+            })
+        else blk: {
+            const raw = try self.readSourceVec4Raw(op);
+            break :blk try self.ir.emit(self.allocator, self.cur_block, Type.vec4u, .{
+                .bitcast_vec4f_to_vec4u = raw,
+            });
+        };
+        if (op.abs or op.neg) {
+            var si = try self.ir.emit(self.allocator, self.cur_block, Type.vec4i, .{
+                .bitcast_vec4u_to_vec4i = base,
+            });
+            if (op.abs) {
+                si = try self.ir.emit(self.allocator, self.cur_block, Type.vec4i, .{ .iabs = si });
+            }
+            if (op.neg) {
+                si = try self.ir.emit(self.allocator, self.cur_block, Type.vec4i, .{ .ineg = si });
+            }
+            base = try self.ir.emit(self.allocator, self.cur_block, Type.vec4u, .{
+                .bitcast_vec4i_to_vec4u = si,
+            });
+        }
+        return base;
+    }
+
+    fn readSourceVec4I32(self: *LowerCtx, op: dxbc.Operand) LowerError!ValueId {
+        var base: ValueId = if (op.operand_type == .immediate32)
+            try self.ir.emit(self.allocator, self.cur_block, Type.vec4i, .{
+                .const_vec4i = .{
+                    @bitCast(op.imm32[0]),
+                    @bitCast(op.imm32[1]),
+                    @bitCast(op.imm32[2]),
+                    @bitCast(op.imm32[3]),
+                },
+            })
+        else blk: {
+            const raw = try self.readSourceVec4Raw(op);
+            break :blk try self.ir.emit(self.allocator, self.cur_block, Type.vec4i, .{
+                .bitcast_vec4f_to_vec4i = raw,
+            });
+        };
+        if (op.abs) {
+            base = try self.ir.emit(self.allocator, self.cur_block, Type.vec4i, .{ .iabs = base });
+        }
+        if (op.neg) {
+            base = try self.ir.emit(self.allocator, self.cur_block, Type.vec4i, .{ .ineg = base });
+        }
+        return base;
+    }
+
+    fn readSourceScalarF32(self: *LowerCtx, op: dxbc.Operand) LowerError!ValueId {
+        if (op.operand_type == .immediate32) {
+            var v = op.immFloat(0);
+            if (op.abs) v = @abs(v);
+            if (op.neg) v = -v;
+            return self.ir.emit(self.allocator, self.cur_block, Type.f32_ty, .{
+                .const_f32 = v,
+            });
+        }
+        const v4 = try self.readSourceVec4(op);
+        return self.ir.emit(self.allocator, self.cur_block, Type.f32_ty, .{
+            .extract = .{ .src = v4, .index = 0 },
+        });
     }
 
     fn readSourceScalarU32(self: *LowerCtx, op: dxbc.Operand) LowerError!ValueId {
@@ -495,12 +659,24 @@ const LowerCtx = struct {
                 .extract = .{ .src = tid, .index = lane },
             });
         }
-        const v4 = try self.readSourceVec4(op);
+        const v4 = try self.readSourceVec4Raw(op);
         const f = try self.ir.emit(self.allocator, self.cur_block, Type.f32_ty, .{
             .extract = .{ .src = v4, .index = 0 },
         });
         return self.ir.emit(self.allocator, self.cur_block, Type.u32_ty, .{
             .bitcast_f32_to_u32 = f,
+        });
+    }
+
+    fn readSourceScalarI32(self: *LowerCtx, op: dxbc.Operand) LowerError!ValueId {
+        if (op.operand_type == .immediate32) {
+            return self.ir.emit(self.allocator, self.cur_block, Type.i32_ty, .{
+                .const_i32 = @bitCast(op.imm32[0]),
+            });
+        }
+        const u = try self.readSourceScalarU32(op);
+        return self.ir.emit(self.allocator, self.cur_block, Type.i32_ty, .{
+            .bitcast_u32_to_i32 = u,
         });
     }
 
@@ -622,7 +798,7 @@ pub fn lowerDxbcToIr(allocator: std.mem.Allocator, mod: *const dxbc.DxbcModule) 
     // Detect if control flow exists so temps stay consistent across blocks.
     for (mod.instructions) |inst| {
         switch (inst.opcode) {
-            .if_op, .loop => {
+            .if_op, .loop, .discard, .retc => {
                 ctx.has_control_flow = true;
                 ir.uses_temp_slots = true;
                 break;
@@ -726,6 +902,11 @@ pub fn lowerDxbcToIr(allocator: std.mem.Allocator, mod: *const dxbc.DxbcModule) 
                 _ = try ctx.findOrCreateBinding(kind, slot, 0, 4);
                 continue;
             },
+            .dcl_resource_raw => {
+                const slot = inst.operands[0].indices[0];
+                _ = try ctx.findOrCreateBinding(.storage_buffer_ro, slot, 0, 4);
+                continue;
+            },
             .dcl_resource_structured => {
                 const slot = inst.operands[0].indices[0];
                 _ = try ctx.findOrCreateBinding(.storage_buffer_ro, slot, 0, inst.structured_stride);
@@ -747,9 +928,20 @@ pub fn lowerDxbcToIr(allocator: std.mem.Allocator, mod: *const dxbc.DxbcModule) 
         if (ctx.block_terminated) continue;
 
         switch (inst.opcode) {
+            .nop => {},
             .mov => {
                 const src = try ctx.readSourceVec4(inst.operands[1]);
                 try ctx.writeDest(inst.operands[0], src, inst.saturate);
+            },
+            .movc => {
+                // movc dst, srcCond, srcTrue, srcFalse
+                const cond = try ctx.readSourceVec4Raw(inst.operands[1]);
+                const true_val = try ctx.readSourceVec4(inst.operands[2]);
+                const false_val = try ctx.readSourceVec4(inst.operands[3]);
+                const res = try ir.emit(allocator, ctx.cur_block, Type.vec4f, .{
+                    .movc = .{ .cond = cond, .true_val = true_val, .false_val = false_val },
+                });
+                try ctx.writeDest(inst.operands[0], res, inst.saturate);
             },
             .add => {
                 const a = try ctx.readSourceVec4(inst.operands[1]);
@@ -761,6 +953,20 @@ pub fn lowerDxbcToIr(allocator: std.mem.Allocator, mod: *const dxbc.DxbcModule) 
                 const a = try ctx.readSourceVec4(inst.operands[1]);
                 const b = try ctx.readSourceVec4(inst.operands[2]);
                 const res = try ir.emit(allocator, ctx.cur_block, Type.vec4f, .{ .fmul = .{ .lhs = a, .rhs = b } });
+                try ctx.writeDest(inst.operands[0], res, inst.saturate);
+            },
+            .div => {
+                const a = try ctx.readSourceVec4(inst.operands[1]);
+                const b = try ctx.readSourceVec4(inst.operands[2]);
+                const res = try ir.emit(allocator, ctx.cur_block, Type.vec4f, .{ .fdiv = .{ .lhs = a, .rhs = b } });
+                try ctx.writeDest(inst.operands[0], res, inst.saturate);
+            },
+            .rcp => {
+                const one = try ir.emit(allocator, ctx.cur_block, Type.vec4f, .{
+                    .const_vec4f = .{ 1.0, 1.0, 1.0, 1.0 },
+                });
+                const b = try ctx.readSourceVec4(inst.operands[1]);
+                const res = try ir.emit(allocator, ctx.cur_block, Type.vec4f, .{ .fdiv = .{ .lhs = one, .rhs = b } });
                 try ctx.writeDest(inst.operands[0], res, inst.saturate);
             },
             .mad => {
@@ -792,6 +998,67 @@ pub fn lowerDxbcToIr(allocator: std.mem.Allocator, mod: *const dxbc.DxbcModule) 
                 const res = try ir.emit(allocator, ctx.cur_block, Type.vec4f, .{ .frsq = a });
                 try ctx.writeDest(inst.operands[0], res, inst.saturate);
             },
+            .log => {
+                const a = try ctx.readSourceVec4(inst.operands[1]);
+                const res = try ir.emit(allocator, ctx.cur_block, Type.vec4f, .{ .flog2 = a });
+                try ctx.writeDest(inst.operands[0], res, inst.saturate);
+            },
+            .exp => {
+                const a = try ctx.readSourceVec4(inst.operands[1]);
+                const res = try ir.emit(allocator, ctx.cur_block, Type.vec4f, .{ .fexp2 = a });
+                try ctx.writeDest(inst.operands[0], res, inst.saturate);
+            },
+            .frc => {
+                const a = try ctx.readSourceVec4(inst.operands[1]);
+                const res = try ir.emit(allocator, ctx.cur_block, Type.vec4f, .{ .ffrc = a });
+                try ctx.writeDest(inst.operands[0], res, inst.saturate);
+            },
+            .round_ne => {
+                const a = try ctx.readSourceVec4(inst.operands[1]);
+                const res = try ir.emit(allocator, ctx.cur_block, Type.vec4f, .{ .fround_ne = a });
+                try ctx.writeDest(inst.operands[0], res, inst.saturate);
+            },
+            .round_ni => {
+                const a = try ctx.readSourceVec4(inst.operands[1]);
+                const res = try ir.emit(allocator, ctx.cur_block, Type.vec4f, .{ .fround_ni = a });
+                try ctx.writeDest(inst.operands[0], res, inst.saturate);
+            },
+            .round_pi => {
+                const a = try ctx.readSourceVec4(inst.operands[1]);
+                const res = try ir.emit(allocator, ctx.cur_block, Type.vec4f, .{ .fround_pi = a });
+                try ctx.writeDest(inst.operands[0], res, inst.saturate);
+            },
+            .round_z => {
+                const a = try ctx.readSourceVec4(inst.operands[1]);
+                const res = try ir.emit(allocator, ctx.cur_block, Type.vec4f, .{ .fround_z = a });
+                try ctx.writeDest(inst.operands[0], res, inst.saturate);
+            },
+            .sincos => {
+                // sincos destSIN, destCOS, src0
+                const src = try ctx.readSourceVec4(inst.operands[2]);
+                if (inst.operands[0].operand_type != .null_reg) {
+                    const s_val = try ir.emit(allocator, ctx.cur_block, Type.vec4f, .{ .fsin = src });
+                    try ctx.writeDest(inst.operands[0], s_val, inst.saturate);
+                }
+                if (inst.operands[1].operand_type != .null_reg) {
+                    const c_val = try ir.emit(allocator, ctx.cur_block, Type.vec4f, .{ .fcos = src });
+                    try ctx.writeDest(inst.operands[1], c_val, inst.saturate);
+                }
+            },
+            .eq, .ne, .lt, .ge => {
+                const a = try ctx.readSourceVec4(inst.operands[1]);
+                const b = try ctx.readSourceVec4(inst.operands[2]);
+                const cmp_op: IrOp = switch (inst.opcode) {
+                    .eq => .{ .feq = .{ .lhs = a, .rhs = b } },
+                    .ne => .{ .fne = .{ .lhs = a, .rhs = b } },
+                    .lt => .{ .flt = .{ .lhs = a, .rhs = b } },
+                    .ge => .{ .fge = .{ .lhs = a, .rhs = b } },
+                    else => unreachable,
+                };
+                const mask_u = try ir.emit(allocator, ctx.cur_block, Type.vec4u, cmp_op);
+                const mask_f = try ir.emit(allocator, ctx.cur_block, Type.vec4f, .{ .bitcast_vec4u_to_vec4f = mask_u });
+                try ctx.writeDest(inst.operands[0], mask_f, false);
+            },
             .dp2, .dp3, .dp4 => {
                 const a = try ctx.readSourceVec4(inst.operands[1]);
                 const b = try ctx.readSourceVec4(inst.operands[2]);
@@ -804,6 +1071,209 @@ pub fn lowerDxbcToIr(allocator: std.mem.Allocator, mod: *const dxbc.DxbcModule) 
                 const scalar = try ir.emit(allocator, ctx.cur_block, Type.f32_ty, dot_op);
                 const splat = try ir.emit(allocator, ctx.cur_block, Type.vec4f, .{ .splat_f32_to_vec4 = scalar });
                 try ctx.writeDest(inst.operands[0], splat, inst.saturate);
+            },
+            .deriv_rtx, .deriv_rtx_coarse, .deriv_rtx_fine, .deriv_rty, .deriv_rty_coarse, .deriv_rty_fine => {
+                const a = try ctx.readSourceVec4(inst.operands[1]);
+                const deriv_op: IrOp = switch (inst.opcode) {
+                    .deriv_rtx => .{ .ddx = a },
+                    .deriv_rtx_coarse => .{ .ddx_coarse = a },
+                    .deriv_rtx_fine => .{ .ddx_fine = a },
+                    .deriv_rty => .{ .ddy = a },
+                    .deriv_rty_coarse => .{ .ddy_coarse = a },
+                    .deriv_rty_fine => .{ .ddy_fine = a },
+                    else => unreachable,
+                };
+                const res = try ir.emit(allocator, ctx.cur_block, Type.vec4f, deriv_op);
+                try ctx.writeDest(inst.operands[0], res, inst.saturate);
+            },
+            .ftoi => {
+                const a = try ctx.readSourceVec4(inst.operands[1]);
+                const iv = try ir.emit(allocator, ctx.cur_block, Type.vec4i, .{ .ftoi = a });
+                const fv = try ir.emit(allocator, ctx.cur_block, Type.vec4f, .{ .bitcast_vec4i_to_vec4f = iv });
+                try ctx.writeDest(inst.operands[0], fv, false);
+            },
+            .ftou => {
+                const a = try ctx.readSourceVec4(inst.operands[1]);
+                const uv = try ir.emit(allocator, ctx.cur_block, Type.vec4u, .{ .ftou = a });
+                const fv = try ir.emit(allocator, ctx.cur_block, Type.vec4f, .{ .bitcast_vec4u_to_vec4f = uv });
+                try ctx.writeDest(inst.operands[0], fv, false);
+            },
+            .itof => {
+                const a = try ctx.readSourceVec4I32(inst.operands[1]);
+                const fv = try ir.emit(allocator, ctx.cur_block, Type.vec4f, .{ .itof = a });
+                try ctx.writeDest(inst.operands[0], fv, inst.saturate);
+            },
+            .utof => {
+                const a = try ctx.readSourceVec4U32(inst.operands[1]);
+                const fv = try ir.emit(allocator, ctx.cur_block, Type.vec4f, .{ .utof = a });
+                try ctx.writeDest(inst.operands[0], fv, inst.saturate);
+            },
+            .iadd => {
+                const a = try ctx.readSourceVec4I32(inst.operands[1]);
+                const b = try ctx.readSourceVec4I32(inst.operands[2]);
+                const res = try ir.emit(allocator, ctx.cur_block, Type.vec4i, .{ .iadd = .{ .lhs = a, .rhs = b } });
+                const fv = try ir.emit(allocator, ctx.cur_block, Type.vec4f, .{ .bitcast_vec4i_to_vec4f = res });
+                try ctx.writeDest(inst.operands[0], fv, false);
+            },
+            .imul => {
+                // imul destHI, destLO, src0, src1
+                const a = try ctx.readSourceVec4I32(inst.operands[2]);
+                const b = try ctx.readSourceVec4I32(inst.operands[3]);
+                if (inst.operands[0].operand_type != .null_reg) {
+                    const hi = try ir.emit(allocator, ctx.cur_block, Type.vec4i, .{ .smul_hi = .{ .lhs = a, .rhs = b } });
+                    const hi_f = try ir.emit(allocator, ctx.cur_block, Type.vec4f, .{ .bitcast_vec4i_to_vec4f = hi });
+                    try ctx.writeDest(inst.operands[0], hi_f, false);
+                }
+                if (inst.operands[1].operand_type != .null_reg) {
+                    const lo = try ir.emit(allocator, ctx.cur_block, Type.vec4i, .{ .imul_lo = .{ .lhs = a, .rhs = b } });
+                    const lo_f = try ir.emit(allocator, ctx.cur_block, Type.vec4f, .{ .bitcast_vec4i_to_vec4f = lo });
+                    try ctx.writeDest(inst.operands[1], lo_f, false);
+                }
+            },
+            .umul => {
+                // umul destHI, destLO, src0, src1
+                const a = try ctx.readSourceVec4U32(inst.operands[2]);
+                const b = try ctx.readSourceVec4U32(inst.operands[3]);
+                if (inst.operands[0].operand_type != .null_reg) {
+                    const hi = try ir.emit(allocator, ctx.cur_block, Type.vec4u, .{ .umul_hi = .{ .lhs = a, .rhs = b } });
+                    const hi_f = try ir.emit(allocator, ctx.cur_block, Type.vec4f, .{ .bitcast_vec4u_to_vec4f = hi });
+                    try ctx.writeDest(inst.operands[0], hi_f, false);
+                }
+                if (inst.operands[1].operand_type != .null_reg) {
+                    const lo = try ir.emit(allocator, ctx.cur_block, Type.vec4u, .{ .umul_lo = .{ .lhs = a, .rhs = b } });
+                    const lo_f = try ir.emit(allocator, ctx.cur_block, Type.vec4f, .{ .bitcast_vec4u_to_vec4f = lo });
+                    try ctx.writeDest(inst.operands[1], lo_f, false);
+                }
+            },
+            .imad, .umad => {
+                const a = try ctx.readSourceVec4I32(inst.operands[1]);
+                const b = try ctx.readSourceVec4I32(inst.operands[2]);
+                const c = try ctx.readSourceVec4I32(inst.operands[3]);
+                const prod = try ir.emit(allocator, ctx.cur_block, Type.vec4i, .{ .imul_lo = .{ .lhs = a, .rhs = b } });
+                const sum = try ir.emit(allocator, ctx.cur_block, Type.vec4i, .{ .iadd = .{ .lhs = prod, .rhs = c } });
+                const fv = try ir.emit(allocator, ctx.cur_block, Type.vec4f, .{ .bitcast_vec4i_to_vec4f = sum });
+                try ctx.writeDest(inst.operands[0], fv, false);
+            },
+            .udiv => {
+                // udiv destQUOT, destREM, src0, src1
+                const a = try ctx.readSourceVec4U32(inst.operands[2]);
+                const b = try ctx.readSourceVec4U32(inst.operands[3]);
+                if (inst.operands[0].operand_type != .null_reg) {
+                    const q = try ir.emit(allocator, ctx.cur_block, Type.vec4u, .{ .udiv = .{ .lhs = a, .rhs = b } });
+                    const q_f = try ir.emit(allocator, ctx.cur_block, Type.vec4f, .{ .bitcast_vec4u_to_vec4f = q });
+                    try ctx.writeDest(inst.operands[0], q_f, false);
+                }
+                if (inst.operands[1].operand_type != .null_reg) {
+                    const r = try ir.emit(allocator, ctx.cur_block, Type.vec4u, .{ .umod = .{ .lhs = a, .rhs = b } });
+                    const r_f = try ir.emit(allocator, ctx.cur_block, Type.vec4f, .{ .bitcast_vec4u_to_vec4f = r });
+                    try ctx.writeDest(inst.operands[1], r_f, false);
+                }
+            },
+            .ishl => {
+                const a = try ctx.readSourceVec4U32(inst.operands[1]);
+                const b = try ctx.readSourceVec4U32(inst.operands[2]);
+                const mask31 = try ir.emit(allocator, ctx.cur_block, Type.vec4u, .{
+                    .const_vec4u = .{ 31, 31, 31, 31 },
+                });
+                const shift = try ir.emit(allocator, ctx.cur_block, Type.vec4u, .{ .bit_and = .{ .lhs = b, .rhs = mask31 } });
+                const res = try ir.emit(allocator, ctx.cur_block, Type.vec4u, .{ .ishl = .{ .lhs = a, .rhs = shift } });
+                const fv = try ir.emit(allocator, ctx.cur_block, Type.vec4f, .{ .bitcast_vec4u_to_vec4f = res });
+                try ctx.writeDest(inst.operands[0], fv, false);
+            },
+            .ishr => {
+                const a = try ctx.readSourceVec4I32(inst.operands[1]);
+                const b = try ctx.readSourceVec4U32(inst.operands[2]);
+                const mask31 = try ir.emit(allocator, ctx.cur_block, Type.vec4u, .{
+                    .const_vec4u = .{ 31, 31, 31, 31 },
+                });
+                const shift = try ir.emit(allocator, ctx.cur_block, Type.vec4u, .{ .bit_and = .{ .lhs = b, .rhs = mask31 } });
+                const res = try ir.emit(allocator, ctx.cur_block, Type.vec4i, .{ .ishr = .{ .lhs = a, .rhs = shift } });
+                const fv = try ir.emit(allocator, ctx.cur_block, Type.vec4f, .{ .bitcast_vec4i_to_vec4f = res });
+                try ctx.writeDest(inst.operands[0], fv, false);
+            },
+            .ushr => {
+                const a = try ctx.readSourceVec4U32(inst.operands[1]);
+                const b = try ctx.readSourceVec4U32(inst.operands[2]);
+                const mask31 = try ir.emit(allocator, ctx.cur_block, Type.vec4u, .{
+                    .const_vec4u = .{ 31, 31, 31, 31 },
+                });
+                const shift = try ir.emit(allocator, ctx.cur_block, Type.vec4u, .{ .bit_and = .{ .lhs = b, .rhs = mask31 } });
+                const res = try ir.emit(allocator, ctx.cur_block, Type.vec4u, .{ .ushr = .{ .lhs = a, .rhs = shift } });
+                const fv = try ir.emit(allocator, ctx.cur_block, Type.vec4f, .{ .bitcast_vec4u_to_vec4f = res });
+                try ctx.writeDest(inst.operands[0], fv, false);
+            },
+            .and_op, .or_op, .xor_op => {
+                const a = try ctx.readSourceVec4U32(inst.operands[1]);
+                const b = try ctx.readSourceVec4U32(inst.operands[2]);
+                const bit_op: IrOp = switch (inst.opcode) {
+                    .and_op => .{ .bit_and = .{ .lhs = a, .rhs = b } },
+                    .or_op => .{ .bit_or = .{ .lhs = a, .rhs = b } },
+                    .xor_op => .{ .bit_xor = .{ .lhs = a, .rhs = b } },
+                    else => unreachable,
+                };
+                const res = try ir.emit(allocator, ctx.cur_block, Type.vec4u, bit_op);
+                const fv = try ir.emit(allocator, ctx.cur_block, Type.vec4f, .{ .bitcast_vec4u_to_vec4f = res });
+                try ctx.writeDest(inst.operands[0], fv, false);
+            },
+            .not_op => {
+                const a = try ctx.readSourceVec4U32(inst.operands[1]);
+                const res = try ir.emit(allocator, ctx.cur_block, Type.vec4u, .{ .bit_not = a });
+                const fv = try ir.emit(allocator, ctx.cur_block, Type.vec4f, .{ .bitcast_vec4u_to_vec4f = res });
+                try ctx.writeDest(inst.operands[0], fv, false);
+            },
+            .ineg => {
+                const a = try ctx.readSourceVec4I32(inst.operands[1]);
+                const res = try ir.emit(allocator, ctx.cur_block, Type.vec4i, .{ .ineg = a });
+                const fv = try ir.emit(allocator, ctx.cur_block, Type.vec4f, .{ .bitcast_vec4i_to_vec4f = res });
+                try ctx.writeDest(inst.operands[0], fv, false);
+            },
+            .ieq, .ine, .ilt, .ige => {
+                const a = try ctx.readSourceVec4I32(inst.operands[1]);
+                const b = try ctx.readSourceVec4I32(inst.operands[2]);
+                const cmp_op: IrOp = switch (inst.opcode) {
+                    .ieq => .{ .ieq = .{ .lhs = a, .rhs = b } },
+                    .ine => .{ .ine = .{ .lhs = a, .rhs = b } },
+                    .ilt => .{ .ilt = .{ .lhs = a, .rhs = b } },
+                    .ige => .{ .ige = .{ .lhs = a, .rhs = b } },
+                    else => unreachable,
+                };
+                const mask_u = try ir.emit(allocator, ctx.cur_block, Type.vec4u, cmp_op);
+                const mask_f = try ir.emit(allocator, ctx.cur_block, Type.vec4f, .{ .bitcast_vec4u_to_vec4f = mask_u });
+                try ctx.writeDest(inst.operands[0], mask_f, false);
+            },
+            .ult, .uge => {
+                const a = try ctx.readSourceVec4U32(inst.operands[1]);
+                const b = try ctx.readSourceVec4U32(inst.operands[2]);
+                const cmp_op: IrOp = switch (inst.opcode) {
+                    .ult => .{ .ult = .{ .lhs = a, .rhs = b } },
+                    .uge => .{ .uge = .{ .lhs = a, .rhs = b } },
+                    else => unreachable,
+                };
+                const mask_u = try ir.emit(allocator, ctx.cur_block, Type.vec4u, cmp_op);
+                const mask_f = try ir.emit(allocator, ctx.cur_block, Type.vec4f, .{ .bitcast_vec4u_to_vec4f = mask_u });
+                try ctx.writeDest(inst.operands[0], mask_f, false);
+            },
+            .imin, .imax => {
+                const a = try ctx.readSourceVec4I32(inst.operands[1]);
+                const b = try ctx.readSourceVec4I32(inst.operands[2]);
+                const mm_op: IrOp = if (inst.opcode == .imin)
+                    .{ .imin = .{ .lhs = a, .rhs = b } }
+                else
+                    .{ .imax = .{ .lhs = a, .rhs = b } };
+                const res = try ir.emit(allocator, ctx.cur_block, Type.vec4i, mm_op);
+                const fv = try ir.emit(allocator, ctx.cur_block, Type.vec4f, .{ .bitcast_vec4i_to_vec4f = res });
+                try ctx.writeDest(inst.operands[0], fv, false);
+            },
+            .umin, .umax => {
+                const a = try ctx.readSourceVec4U32(inst.operands[1]);
+                const b = try ctx.readSourceVec4U32(inst.operands[2]);
+                const mm_op: IrOp = if (inst.opcode == .umin)
+                    .{ .umin = .{ .lhs = a, .rhs = b } }
+                else
+                    .{ .umax = .{ .lhs = a, .rhs = b } };
+                const res = try ir.emit(allocator, ctx.cur_block, Type.vec4u, mm_op);
+                const fv = try ir.emit(allocator, ctx.cur_block, Type.vec4f, .{ .bitcast_vec4u_to_vec4f = res });
+                try ctx.writeDest(inst.operands[0], fv, false);
             },
             .sample => {
                 // sample dst, srcAddress, srcResource(t#), srcSampler(s#)
@@ -824,12 +1294,140 @@ pub fn lowerDxbcToIr(allocator: std.mem.Allocator, mod: *const dxbc.DxbcModule) 
                 });
                 try ctx.writeDest(inst.operands[0], sampled, inst.saturate);
             },
+            .sample_l => {
+                // sample_l dst, srcAddress, srcResource(t#), srcSampler(s#), srcLOD
+                const addr = try ctx.readSourceVec4(inst.operands[1]);
+                const coord = try ir.emit(allocator, ctx.cur_block, Type.vec2f, .{
+                    .swizzle = .{ .src = addr, .swizzle = .{ 0, 1, 0, 0 }, .out_count = 2 },
+                });
+                const tex_b = try ctx.findOrCreateBinding(.sampled_image_2d, inst.operands[2].indices[0], 0, 0);
+                const samp_b = try ctx.findOrCreateBinding(.sampler, inst.operands[3].indices[0], 0, 0);
+                const lod = try ctx.readSourceScalarF32(inst.operands[4]);
+                const sampled = try ir.emit(allocator, ctx.cur_block, Type.vec4f, .{
+                    .sample_2d_lod = .{
+                        .texture_binding = tex_b,
+                        .sampler_binding = samp_b,
+                        .coord = coord,
+                        .lod = lod,
+                    },
+                });
+                try ctx.writeDest(inst.operands[0], sampled, inst.saturate);
+            },
+            .sample_b => {
+                // sample_b dst, srcAddress, srcResource(t#), srcSampler(s#), srcLODBias
+                const addr = try ctx.readSourceVec4(inst.operands[1]);
+                const coord = try ir.emit(allocator, ctx.cur_block, Type.vec2f, .{
+                    .swizzle = .{ .src = addr, .swizzle = .{ 0, 1, 0, 0 }, .out_count = 2 },
+                });
+                const tex_b = try ctx.findOrCreateBinding(.sampled_image_2d, inst.operands[2].indices[0], 0, 0);
+                const samp_b = try ctx.findOrCreateBinding(.sampler, inst.operands[3].indices[0], 0, 0);
+                const bias = try ctx.readSourceScalarF32(inst.operands[4]);
+                const sampled = try ir.emit(allocator, ctx.cur_block, Type.vec4f, .{
+                    .sample_2d_bias = .{
+                        .texture_binding = tex_b,
+                        .sampler_binding = samp_b,
+                        .coord = coord,
+                        .bias = bias,
+                    },
+                });
+                try ctx.writeDest(inst.operands[0], sampled, inst.saturate);
+            },
+            .sample_d => {
+                // sample_d dst, srcAddress, srcResource(t#), srcSampler(s#), srcXDerivatives, srcYDerivatives
+                const addr = try ctx.readSourceVec4(inst.operands[1]);
+                const coord = try ir.emit(allocator, ctx.cur_block, Type.vec2f, .{
+                    .swizzle = .{ .src = addr, .swizzle = .{ 0, 1, 0, 0 }, .out_count = 2 },
+                });
+                const tex_b = try ctx.findOrCreateBinding(.sampled_image_2d, inst.operands[2].indices[0], 0, 0);
+                const samp_b = try ctx.findOrCreateBinding(.sampler, inst.operands[3].indices[0], 0, 0);
+                const ddx_v4 = try ctx.readSourceVec4(inst.operands[4]);
+                const ddy_v4 = try ctx.readSourceVec4(inst.operands[5]);
+                const ddx_v2 = try ir.emit(allocator, ctx.cur_block, Type.vec2f, .{
+                    .swizzle = .{ .src = ddx_v4, .swizzle = .{ 0, 1, 0, 0 }, .out_count = 2 },
+                });
+                const ddy_v2 = try ir.emit(allocator, ctx.cur_block, Type.vec2f, .{
+                    .swizzle = .{ .src = ddy_v4, .swizzle = .{ 0, 1, 0, 0 }, .out_count = 2 },
+                });
+                const sampled = try ir.emit(allocator, ctx.cur_block, Type.vec4f, .{
+                    .sample_2d_grad = .{
+                        .texture_binding = tex_b,
+                        .sampler_binding = samp_b,
+                        .coord = coord,
+                        .ddx = ddx_v2,
+                        .ddy = ddy_v2,
+                    },
+                });
+                try ctx.writeDest(inst.operands[0], sampled, inst.saturate);
+            },
+            .sample_c, .sample_c_lz => {
+                // sample_c[_lz] dst, srcAddress, srcResource(t#), srcSampler(s#), srcReferenceValue
+                const addr = try ctx.readSourceVec4(inst.operands[1]);
+                const coord = try ir.emit(allocator, ctx.cur_block, Type.vec2f, .{
+                    .swizzle = .{ .src = addr, .swizzle = .{ 0, 1, 0, 0 }, .out_count = 2 },
+                });
+                const tex_b = try ctx.findOrCreateBinding(.sampled_image_2d, inst.operands[2].indices[0], 0, 0);
+                const samp_b = try ctx.findOrCreateBinding(.sampler, inst.operands[3].indices[0], 0, 0);
+                const dref = try ctx.readSourceScalarF32(inst.operands[4]);
+                const cmp_op: IrOp = if (inst.opcode == .sample_c_lz)
+                    .{ .sample_2d_dref_lz = .{
+                        .texture_binding = tex_b,
+                        .sampler_binding = samp_b,
+                        .coord = coord,
+                        .dref = dref,
+                    } }
+                else
+                    .{ .sample_2d_dref = .{
+                        .texture_binding = tex_b,
+                        .sampler_binding = samp_b,
+                        .coord = coord,
+                        .dref = dref,
+                    } };
+                const scalar = try ir.emit(allocator, ctx.cur_block, Type.f32_ty, cmp_op);
+                const splat = try ir.emit(allocator, ctx.cur_block, Type.vec4f, .{ .splat_f32_to_vec4 = scalar });
+                try ctx.writeDest(inst.operands[0], splat, inst.saturate);
+            },
+            .ld => {
+                // ld dst, srcAddress(ivec4: xy=coord, w=lod), srcResource(t#)
+                const addr_i4 = try ctx.readSourceVec4I32(inst.operands[1]);
+                const coord_i2 = try ir.emit(allocator, ctx.cur_block, Type.vec2i, .{
+                    .swizzle = .{ .src = addr_i4, .swizzle = .{ 0, 1, 0, 0 }, .out_count = 2 },
+                });
+                const lod_i = try ir.emit(allocator, ctx.cur_block, Type.i32_ty, .{
+                    .extract = .{ .src = addr_i4, .index = 3 },
+                });
+                const tex_b = try ctx.findOrCreateBinding(.sampled_image_2d, inst.operands[2].indices[0], 0, 0);
+                const fetched = try ir.emit(allocator, ctx.cur_block, Type.vec4f, .{
+                    .texel_fetch_2d = .{
+                        .texture_binding = tex_b,
+                        .coord = coord_i2,
+                        .lod = lod_i,
+                    },
+                });
+                try ctx.writeDest(inst.operands[0], fetched, inst.saturate);
+            },
+            .resinfo => {
+                // resinfo[_rcpFloat|_uint] dst, srcMipLevel, srcResource(t#)
+                const mip_level = try ctx.readSourceScalarU32(inst.operands[1]);
+                const tex_b = try ctx.findOrCreateBinding(.sampled_image_2d, inst.operands[2].indices[0], 0, 0);
+                const info = try ir.emit(allocator, ctx.cur_block, Type.vec4f, .{
+                    .resinfo_2d = .{
+                        .texture_binding = tex_b,
+                        .mip_level = mip_level,
+                        .return_type = inst.resinfo_return_type,
+                    },
+                });
+                try ctx.writeDest(inst.operands[0], info, inst.saturate);
+            },
             .ld_structured => {
-                // ld_structured dst, srcAddress(elem_idx), srcByteOffset, srcSRV(t#)
+                // ld_structured dst, srcAddress(elem_idx), srcByteOffset, srcSRV/UAV(t# or u#)
                 const elem_idx = try ctx.readSourceScalarU32(inst.operands[1]);
                 const byte_off = try ctx.readSourceScalarU32(inst.operands[2]);
-                const srv_slot = inst.operands[3].indices[0];
-                const b_idx = try ctx.findOrCreateBinding(.storage_buffer_ro, srv_slot, 0, 16);
+                const res_op = inst.operands[3];
+                const kind: DescriptorKind = if (res_op.operand_type == .unordered_access_view)
+                    .storage_buffer_rw
+                else
+                    .storage_buffer_ro;
+                const b_idx = try ctx.findOrCreateBinding(kind, res_op.indices[0], 0, 16);
                 const loaded = try ir.emit(allocator, ctx.cur_block, Type.vec4f, .{
                     .load_structured = .{
                         .binding_index = b_idx,
@@ -855,6 +1453,68 @@ pub fn lowerDxbcToIr(allocator: std.mem.Allocator, mod: *const dxbc.DxbcModule) 
                         .write_mask = inst.operands[0].write_mask,
                     },
                 });
+            },
+            .ld_raw => {
+                // ld_raw dst, srcByteOffset, srcSRV/UAV(t# or u#)
+                const byte_off = try ctx.readSourceScalarU32(inst.operands[1]);
+                const res_op = inst.operands[2];
+                const kind: DescriptorKind = if (res_op.operand_type == .unordered_access_view)
+                    .storage_buffer_rw
+                else
+                    .storage_buffer_ro;
+                const b_idx = try ctx.findOrCreateBinding(kind, res_op.indices[0], 0, 4);
+                const loaded = try ir.emit(allocator, ctx.cur_block, Type.vec4f, .{
+                    .load_raw = .{
+                        .binding_index = b_idx,
+                        .byte_offset = byte_off,
+                    },
+                });
+                try ctx.writeDest(inst.operands[0], loaded, inst.saturate);
+            },
+            .store_raw => {
+                // store_raw dstUAV(u#), dstByteOffset, srcValue
+                const uav_slot = inst.operands[0].indices[0];
+                const b_idx = try ctx.findOrCreateBinding(.storage_buffer_rw, uav_slot, 0, 4);
+                const byte_off = try ctx.readSourceScalarU32(inst.operands[1]);
+                const val = try ctx.readSourceVec4(inst.operands[2]);
+                _ = try ir.emit(allocator, ctx.cur_block, Type.void_ty, .{
+                    .store_raw = .{
+                        .binding_index = b_idx,
+                        .byte_offset = byte_off,
+                        .value = val,
+                        .write_mask = inst.operands[0].write_mask,
+                    },
+                });
+            },
+            .discard => {
+                const cond_vec = try ctx.readSourceVec4Raw(inst.operands[0]);
+                const cond_scalar = try ir.emit(allocator, ctx.cur_block, Type.f32_ty, .{
+                    .extract = .{ .src = cond_vec, .index = 0 },
+                });
+                const cond_bool = try ir.emit(allocator, ctx.cur_block, Type.bool_ty, if (inst.test_nonzero)
+                    .{ .test_nonzero = cond_scalar }
+                else
+                    .{ .test_zero = cond_scalar });
+                try ctx.flushDirtyTemps();
+
+                const discard_blk = try ir.addBlock(allocator);
+                const merge_blk = try ir.addBlock(allocator);
+
+                ir.blocks.items[ctx.cur_block].merge = .{ .selection = .{ .merge_block = merge_blk } };
+                ir.blocks.items[ctx.cur_block].terminator = .{
+                    .cond_branch = .{
+                        .cond = cond_bool,
+                        .true_block = discard_blk,
+                        .false_block = merge_blk,
+                    },
+                };
+
+                _ = try ir.emit(allocator, discard_blk, Type.void_ty, .demote);
+                ir.blocks.items[discard_blk].terminator = .{ .branch = merge_blk };
+
+                ctx.cur_block = merge_blk;
+                ctx.block_terminated = false;
+                ctx.invalidateSsaCache();
             },
             .if_op => {
                 const cond_vec = try ctx.readSourceVec4(inst.operands[0]);
@@ -942,9 +1602,66 @@ pub fn lowerDxbcToIr(allocator: std.mem.Allocator, mod: *const dxbc.DxbcModule) 
                 ctx.block_terminated = false;
                 ctx.invalidateSsaCache();
             },
+            .continue_op => {
+                const loop = ctx.findEnclosingLoop() orelse return error.UnbalancedControlFlow;
+                try ctx.flushDirtyTemps();
+                ir.blocks.items[ctx.cur_block].terminator = .{ .branch = loop.continue_block };
+                ctx.block_terminated = true;
+            },
+            .continuec => {
+                const loop = ctx.findEnclosingLoop() orelse return error.UnbalancedControlFlow;
+                const cond_vec = try ctx.readSourceVec4(inst.operands[0]);
+                const cond_scalar = try ir.emit(allocator, ctx.cur_block, Type.f32_ty, .{
+                    .extract = .{ .src = cond_vec, .index = 0 },
+                });
+                const cond_bool = try ir.emit(allocator, ctx.cur_block, Type.bool_ty, if (inst.test_nonzero)
+                    .{ .test_nonzero = cond_scalar }
+                else
+                    .{ .test_zero = cond_scalar });
+                try ctx.flushDirtyTemps();
+
+                const cont_after = try ir.addBlock(allocator);
+                ir.blocks.items[ctx.cur_block].merge = .{ .selection = .{ .merge_block = cont_after } };
+                ir.blocks.items[ctx.cur_block].terminator = .{
+                    .cond_branch = .{
+                        .cond = cond_bool,
+                        .true_block = loop.continue_block,
+                        .false_block = cont_after,
+                    },
+                };
+                ctx.cur_block = cont_after;
+                ctx.block_terminated = false;
+                ctx.invalidateSsaCache();
+            },
             .ret => {
                 ir.blocks.items[ctx.cur_block].terminator = .ret;
                 ctx.block_terminated = true;
+            },
+            .retc => {
+                const cond_vec = try ctx.readSourceVec4(inst.operands[0]);
+                const cond_scalar = try ir.emit(allocator, ctx.cur_block, Type.f32_ty, .{
+                    .extract = .{ .src = cond_vec, .index = 0 },
+                });
+                const cond_bool = try ir.emit(allocator, ctx.cur_block, Type.bool_ty, if (inst.test_nonzero)
+                    .{ .test_nonzero = cond_scalar }
+                else
+                    .{ .test_zero = cond_scalar });
+                try ctx.flushDirtyTemps();
+
+                const ret_blk = try ir.addBlock(allocator);
+                const cont_after = try ir.addBlock(allocator);
+                ir.blocks.items[ctx.cur_block].merge = .{ .selection = .{ .merge_block = cont_after } };
+                ir.blocks.items[ctx.cur_block].terminator = .{
+                    .cond_branch = .{
+                        .cond = cond_bool,
+                        .true_block = ret_blk,
+                        .false_block = cont_after,
+                    },
+                };
+                ir.blocks.items[ret_blk].terminator = .ret;
+                ctx.cur_block = cont_after;
+                ctx.block_terminated = false;
+                ctx.invalidateSsaCache();
             },
             else => return error.UnsupportedOpcode,
         }
@@ -983,7 +1700,7 @@ fn getConstF32(ir: *const IrModule, id: ValueId) ?f32 {
 
 fn isSideEffecting(op: IrOp) bool {
     return switch (op) {
-        .store_output, .store_temp, .store_structured => true,
+        .store_output, .store_temp, .store_structured, .store_raw, .demote => true,
         else => false,
     };
 }
@@ -999,9 +1716,45 @@ fn markValueRefs(op: IrOp, worklist: *std.ArrayList(ValueId), live: []bool, allo
     }.f;
 
     switch (op) {
+        .dead,
+        .const_f32,
+        .const_u32,
+        .const_i32,
+        .const_bool,
+        .const_vec4f,
+        .const_vec4u,
+        .const_vec4i,
+        .load_input,
+        .load_temp,
+        .load_cbuffer,
+        .demote,
+        => {},
+
         .store_output => |s| try push(s.value, worklist, live, allocator),
         .store_temp => |s| try push(s.value, worklist, live, allocator),
         .sample_2d => |s| try push(s.coord, worklist, live, allocator),
+        .sample_2d_lod => |s| {
+            try push(s.coord, worklist, live, allocator);
+            try push(s.lod, worklist, live, allocator);
+        },
+        .sample_2d_bias => |s| {
+            try push(s.coord, worklist, live, allocator);
+            try push(s.bias, worklist, live, allocator);
+        },
+        .sample_2d_grad => |s| {
+            try push(s.coord, worklist, live, allocator);
+            try push(s.ddx, worklist, live, allocator);
+            try push(s.ddy, worklist, live, allocator);
+        },
+        .sample_2d_dref, .sample_2d_dref_lz => |s| {
+            try push(s.coord, worklist, live, allocator);
+            try push(s.dref, worklist, live, allocator);
+        },
+        .texel_fetch_2d => |s| {
+            try push(s.coord, worklist, live, allocator);
+            try push(s.lod, worklist, live, allocator);
+        },
+        .resinfo_2d => |s| try push(s.mip_level, worklist, live, allocator),
         .load_structured => |s| {
             try push(s.elem_index, worklist, live, allocator);
             try push(s.byte_offset, worklist, live, allocator);
@@ -1011,25 +1764,101 @@ fn markValueRefs(op: IrOp, worklist: *std.ArrayList(ValueId), live: []bool, allo
             try push(s.byte_offset, worklist, live, allocator);
             try push(s.value, worklist, live, allocator);
         },
+        .load_raw => |s| try push(s.byte_offset, worklist, live, allocator),
+        .store_raw => |s| {
+            try push(s.byte_offset, worklist, live, allocator);
+            try push(s.value, worklist, live, allocator);
+        },
         .swizzle => |s| try push(s.src, worklist, live, allocator),
         .write_mask_merge => |m| {
             try push(m.dst, worklist, live, allocator);
             try push(m.src, worklist, live, allocator);
         },
         .extract => |e| try push(e.src, worklist, live, allocator),
+        .movc => |m| {
+            try push(m.cond, worklist, live, allocator);
+            try push(m.true_val, worklist, live, allocator);
+            try push(m.false_val, worklist, live, allocator);
+        },
         .splat_f32_to_vec4,
         .vec3u_to_vec4f_bits,
         .bitcast_f32_to_u32,
         .bitcast_u32_to_f32,
+        .bitcast_u32_to_i32,
+        .bitcast_vec4f_to_vec4u,
+        .bitcast_vec4f_to_vec4i,
+        .bitcast_vec4u_to_vec4f,
+        .bitcast_vec4i_to_vec4f,
+        .bitcast_vec4u_to_vec4i,
+        .bitcast_vec4i_to_vec4u,
+        .ftoi,
+        .ftou,
+        .itof,
+        .utof,
         .fneg,
         .fabs,
         .fsat,
         .fsqrt,
         .frsq,
+        .fsin,
+        .fcos,
+        .flog2,
+        .fexp2,
+        .ffrc,
+        .fround_ne,
+        .fround_ni,
+        .fround_pi,
+        .fround_z,
+        .ddx,
+        .ddx_coarse,
+        .ddx_fine,
+        .ddy,
+        .ddy_coarse,
+        .ddy_fine,
+        .bit_not,
+        .ineg,
+        .iabs,
         .test_nonzero,
         .test_zero,
         => |v| try push(v, worklist, live, allocator),
-        .fadd, .fmul, .fmin, .fmax, .dp2, .dp3, .dp4, .uadd, .umul => |b| {
+        .fadd,
+        .fmul,
+        .fdiv,
+        .fmin,
+        .fmax,
+        .dp2,
+        .dp3,
+        .dp4,
+        .feq,
+        .fne,
+        .flt,
+        .fge,
+        .uadd,
+        .umul,
+        .iadd,
+        .imul_lo,
+        .smul_hi,
+        .umul_lo,
+        .umul_hi,
+        .udiv,
+        .umod,
+        .ishl,
+        .ishr,
+        .ushr,
+        .bit_and,
+        .bit_or,
+        .bit_xor,
+        .ieq,
+        .ine,
+        .ilt,
+        .ige,
+        .ult,
+        .uge,
+        .imin,
+        .imax,
+        .umin,
+        .umax,
+        => |b| {
             try push(b.lhs, worklist, live, allocator);
             try push(b.rhs, worklist, live, allocator);
         },
@@ -1038,7 +1867,6 @@ fn markValueRefs(op: IrOp, worklist: *std.ArrayList(ValueId), live: []bool, allo
             try push(m.b, worklist, live, allocator);
             try push(m.c, worklist, live, allocator);
         },
-        else => {},
     }
 }
 

@@ -8,6 +8,7 @@ const std = @import("std");
 const abi = @import("../com/abi.zig");
 const simd_hash = @import("../simd/hash.zig");
 const dxgi = @import("../dxgi/types.zig");
+const dxgi_adapter = @import("../dxgi/adapter.zig");
 const dxgi_factory = @import("../dxgi/factory.zig");
 const dxgi_swapchain = @import("../dxgi/swapchain.zig");
 const d3d = @import("types.zig");
@@ -17,8 +18,8 @@ const executor = @import("executor.zig");
 const win_cc = abi.win_cc;
 const HResult = abi.HResult;
 
-/// Exact Windows ID3D11Device COM vtable (43 slots: 0..42).
-pub const ID3D11DeviceVtbl = extern struct {
+/// Exact Windows ID3D11Device / ID3D11Device1 COM vtable (50 slots: 0..49).
+pub const ID3D11Device1Vtbl = extern struct {
     // IUnknown (0..2)
     QueryInterface: *const fn (*anyopaque, *const abi.Guid, *?*anyopaque) callconv(win_cc) i32,
     AddRef: *const fn (*anyopaque) callconv(win_cc) u32,
@@ -64,21 +65,76 @@ pub const ID3D11DeviceVtbl = extern struct {
     GetImmediateContext: *const fn (*anyopaque, *?*anyopaque) callconv(win_cc) void,
     SetExceptionMode: *const fn (*anyopaque, u32) callconv(win_cc) i32,
     GetExceptionMode: *const fn (*anyopaque) callconv(win_cc) u32,
+    // ID3D11Device1 (43..49)
+    GetImmediateContext1: *const fn (*anyopaque, *?*anyopaque) callconv(win_cc) void,
+    CreateDeferredContext1: *const fn (*anyopaque, u32, ?*?*anyopaque) callconv(win_cc) i32,
+    CreateBlendState1: *const fn (*anyopaque, *const d3d.D3D11_BLEND_DESC1, ?*?*anyopaque) callconv(win_cc) i32,
+    CreateRasterizerState1: *const fn (*anyopaque, *const d3d.D3D11_RASTERIZER_DESC1, ?*?*anyopaque) callconv(win_cc) i32,
+    CreateDeviceContextState: *const fn (*anyopaque, u32, ?[*]const u32, u32, u32, *const abi.Guid, ?*u32, ?*?*anyopaque) callconv(win_cc) i32,
+    OpenSharedResource1: *const fn (*anyopaque, ?*anyopaque, *const abi.Guid, ?*?*anyopaque) callconv(win_cc) i32,
+    OpenSharedResourceByName: *const fn (*anyopaque, ?*const u16, u32, *const abi.Guid, ?*?*anyopaque) callconv(win_cc) i32,
+};
+
+pub const ID3D11DeviceVtbl = ID3D11Device1Vtbl;
+
+/// Exact Windows IDXGIDevice / IDXGIDevice1 / IDXGIDevice2 / IDXGIDevice3 COM vtable (18 slots: 0..17).
+pub const IDXGIDevice3Vtbl = extern struct {
+    // IUnknown (0..2)
+    QueryInterface: *const fn (*anyopaque, *const abi.Guid, *?*anyopaque) callconv(win_cc) i32,
+    AddRef: *const fn (*anyopaque) callconv(win_cc) u32,
+    Release: *const fn (*anyopaque) callconv(win_cc) u32,
+    // IDXGIObject (3..6)
+    SetPrivateData: *const fn (*anyopaque, *const abi.Guid, u32, ?*const anyopaque) callconv(win_cc) i32,
+    SetPrivateDataInterface: *const fn (*anyopaque, *const abi.Guid, ?*const anyopaque) callconv(win_cc) i32,
+    GetPrivateData: *const fn (*anyopaque, *const abi.Guid, *u32, ?*anyopaque) callconv(win_cc) i32,
+    GetParent: *const fn (*anyopaque, *const abi.Guid, *?*anyopaque) callconv(win_cc) i32,
+    // IDXGIDevice (7..11)
+    GetAdapter: *const fn (*anyopaque, *?*anyopaque) callconv(win_cc) i32,
+    CreateSurface: *const fn (*anyopaque, ?*const anyopaque, u32, u32, ?*const anyopaque, *?*anyopaque) callconv(win_cc) i32,
+    QueryResourceResidency: *const fn (*anyopaque, ?[*]const ?*anyopaque, ?[*]u32, u32) callconv(win_cc) i32,
+    SetGPUThreadPriority: *const fn (*anyopaque, i32) callconv(win_cc) i32,
+    GetGPUThreadPriority: *const fn (*anyopaque, *i32) callconv(win_cc) i32,
+    // IDXGIDevice1 (12..13)
+    SetMaximumFrameLatency: *const fn (*anyopaque, u32) callconv(win_cc) i32,
+    GetMaximumFrameLatency: *const fn (*anyopaque, *u32) callconv(win_cc) i32,
+    // IDXGIDevice2 (14..16)
+    OfferResources: *const fn (*anyopaque, u32, ?[*]const ?*anyopaque, u32) callconv(win_cc) i32,
+    ReclaimResources: *const fn (*anyopaque, u32, ?[*]const ?*anyopaque, ?*i32) callconv(win_cc) i32,
+    EnqueueSetEvent: *const fn (*anyopaque, ?*anyopaque) callconv(win_cc) i32,
+    // IDXGIDevice3 (17)
+    Trim: *const fn (*anyopaque) callconv(win_cc) void,
 };
 
 comptime {
-    abi.assertVtableCount(ID3D11DeviceVtbl, 43);
-    abi.assertVtableSlot(ID3D11DeviceVtbl, "CreateBuffer", 3);
-    abi.assertVtableSlot(ID3D11DeviceVtbl, "CreateTexture2D", 5);
-    abi.assertVtableSlot(ID3D11DeviceVtbl, "CreateRenderTargetView", 9);
-    abi.assertVtableSlot(ID3D11DeviceVtbl, "CreateVertexShader", 12);
-    abi.assertVtableSlot(ID3D11DeviceVtbl, "CreatePixelShader", 15);
-    abi.assertVtableSlot(ID3D11DeviceVtbl, "CreateComputeShader", 18);
-    abi.assertVtableSlot(ID3D11DeviceVtbl, "CreateBlendState", 20);
-    abi.assertVtableSlot(ID3D11DeviceVtbl, "CreateSamplerState", 23);
-    abi.assertVtableSlot(ID3D11DeviceVtbl, "GetFeatureLevel", 37);
-    abi.assertVtableSlot(ID3D11DeviceVtbl, "GetImmediateContext", 40);
-    abi.assertVtableSlot(ID3D11DeviceVtbl, "GetExceptionMode", 42);
+    abi.assertVtableCount(ID3D11Device1Vtbl, 50);
+    abi.assertVtableSlot(ID3D11Device1Vtbl, "CreateBuffer", 3);
+    abi.assertVtableSlot(ID3D11Device1Vtbl, "CreateTexture2D", 5);
+    abi.assertVtableSlot(ID3D11Device1Vtbl, "CreateRenderTargetView", 9);
+    abi.assertVtableSlot(ID3D11Device1Vtbl, "CreateVertexShader", 12);
+    abi.assertVtableSlot(ID3D11Device1Vtbl, "CreatePixelShader", 15);
+    abi.assertVtableSlot(ID3D11Device1Vtbl, "CreateComputeShader", 18);
+    abi.assertVtableSlot(ID3D11Device1Vtbl, "CreateBlendState", 20);
+    abi.assertVtableSlot(ID3D11Device1Vtbl, "CreateSamplerState", 23);
+    abi.assertVtableSlot(ID3D11Device1Vtbl, "GetFeatureLevel", 37);
+    abi.assertVtableSlot(ID3D11Device1Vtbl, "GetImmediateContext", 40);
+    abi.assertVtableSlot(ID3D11Device1Vtbl, "GetExceptionMode", 42);
+    abi.assertVtableSlot(ID3D11Device1Vtbl, "GetImmediateContext1", 43);
+    abi.assertVtableSlot(ID3D11Device1Vtbl, "CreateDeferredContext1", 44);
+    abi.assertVtableSlot(ID3D11Device1Vtbl, "CreateBlendState1", 45);
+    abi.assertVtableSlot(ID3D11Device1Vtbl, "CreateRasterizerState1", 46);
+    abi.assertVtableSlot(ID3D11Device1Vtbl, "OpenSharedResourceByName", 49);
+
+    abi.assertVtableCount(IDXGIDevice3Vtbl, 18);
+    abi.assertVtableSlot(IDXGIDevice3Vtbl, "GetParent", 6);
+    abi.assertVtableSlot(IDXGIDevice3Vtbl, "GetAdapter", 7);
+    abi.assertVtableSlot(IDXGIDevice3Vtbl, "SetGPUThreadPriority", 10);
+    abi.assertVtableSlot(IDXGIDevice3Vtbl, "GetGPUThreadPriority", 11);
+    abi.assertVtableSlot(IDXGIDevice3Vtbl, "SetMaximumFrameLatency", 12);
+    abi.assertVtableSlot(IDXGIDevice3Vtbl, "GetMaximumFrameLatency", 13);
+    abi.assertVtableSlot(IDXGIDevice3Vtbl, "OfferResources", 14);
+    abi.assertVtableSlot(IDXGIDevice3Vtbl, "ReclaimResources", 15);
+    abi.assertVtableSlot(IDXGIDevice3Vtbl, "EnqueueSetEvent", 16);
+    abi.assertVtableSlot(IDXGIDevice3Vtbl, "Trim", 17);
 }
 
 /// Immediate/deferred D3D11 device context (exact COM slot ordering for core pipeline commands).
@@ -127,7 +183,10 @@ pub const Context = extern struct {
 
     fn qi(self_raw: *anyopaque, riid: *const abi.Guid, ppv: *?*anyopaque) callconv(win_cc) i32 {
         const self = fromOpaque(self_raw);
-        if (riid.eql(abi.IID.IUnknown) or riid.eql(abi.IID.ID3D11DeviceContext)) {
+        if (riid.eql(abi.IID.IUnknown) or
+            riid.eql(abi.IID.ID3D11DeviceContext) or
+            riid.eql(abi.IID.ID3D11DeviceContext1))
+        {
             _ = self.refs.addRef();
             ppv.* = self;
             return HResult.S_OK;
@@ -194,7 +253,15 @@ pub const Context = extern struct {
         fromOpaque(self_raw).bound_vs = if (vs) |p| @ptrCast(@alignCast(p)) else null;
     }
 
-    fn executeDrawCommon(self: *Context, indexed: bool, count: u32, start: u32, base_vertex: i32) void {
+    fn executeDrawCommon(
+        self: *Context,
+        indexed: bool,
+        count: u32,
+        instance_count: u32,
+        start: u32,
+        base_vertex: i32,
+        first_instance: u32,
+    ) void {
         self.draw_calls += 1;
         const vs = self.bound_vs orelse return;
         const ps = self.bound_ps orelse return;
@@ -221,8 +288,10 @@ pub const Context = extern struct {
         const draw_state = executor.DrawState{
             .indexed = indexed,
             .count = count,
+            .instance_count = @max(instance_count, 1),
             .start = start,
             .base_vertex = base_vertex,
+            .first_instance = first_instance,
             .topology = self.topology,
             .vs = vs,
             .ps = ps,
@@ -245,18 +314,25 @@ pub const Context = extern struct {
             .viewport = if (self.viewport_count > 0) self.viewports[0] else null,
             .scissor = if (self.scissor_count > 0) self.scissors[0] else null,
         };
-        if (gpu.executeDraw(&draw_state)) {
+        if (gpu.recordDraw(&draw_state)) {
             self.gpu_draws_executed += 1;
         } else |_| {}
     }
 
     fn drawIndexed(self_raw: *anyopaque, index_count: u32, start_index: u32, base_vertex: i32) callconv(win_cc) void {
-        fromOpaque(self_raw).executeDrawCommon(true, index_count, start_index, base_vertex);
+        fromOpaque(self_raw).executeDrawCommon(true, index_count, 1, start_index, base_vertex, 0);
     }
     fn draw(self_raw: *anyopaque, vertex_count: u32, start_vertex: u32) callconv(win_cc) void {
-        fromOpaque(self_raw).executeDrawCommon(false, vertex_count, start_vertex, 0);
+        fromOpaque(self_raw).executeDrawCommon(false, vertex_count, 1, start_vertex, 0, 0);
     }
-    fn map(_: *anyopaque, resource_raw: ?*anyopaque, _: u32, _: d3d.D3D11_MAP, _: u32, mapped: ?*d3d.D3D11_MAPPED_SUBRESOURCE) callconv(win_cc) i32 {
+    fn drawIndexedInstanced(self_raw: *anyopaque, index_count: u32, instance_count: u32, start_index: u32, base_vertex: i32, first_instance: u32) callconv(win_cc) void {
+        fromOpaque(self_raw).executeDrawCommon(true, index_count, instance_count, start_index, base_vertex, first_instance);
+    }
+    fn drawInstanced(self_raw: *anyopaque, vertex_count: u32, instance_count: u32, start_vertex: u32, first_instance: u32) callconv(win_cc) void {
+        fromOpaque(self_raw).executeDrawCommon(false, vertex_count, instance_count, start_vertex, 0, first_instance);
+    }
+    fn map(self_raw: *anyopaque, resource_raw: ?*anyopaque, _: u32, map_type: d3d.D3D11_MAP, _: u32, mapped: ?*d3d.D3D11_MAPPED_SUBRESOURCE) callconv(win_cc) i32 {
+        const self = fromOpaque(self_raw);
         const r = resource_raw orelse return HResult.E_INVALIDARG;
         const out = mapped orelse return HResult.E_POINTER;
         // Both Buffer and Texture2D store ResourceTag right after lpVtbl.
@@ -265,11 +341,28 @@ pub const Context = extern struct {
         switch (hdr.tag) {
             .buffer => {
                 const b: *res.Buffer = @ptrCast(@alignCast(r));
+                if (map_type != .READ) {
+                    if (self.parent_device) |dev| {
+                        if (dev.gpu_dev) |gp| {
+                            const gpu: *executor.GpuDevice = @ptrCast(@alignCast(gp));
+                            if (gpu.frame_active) gpu.flushFrame();
+                        }
+                    }
+                    b.gpu_dirty = true;
+                }
                 out.* = .{ .pData = b.data_ptr, .RowPitch = b.desc.ByteWidth, .DepthPitch = b.desc.ByteWidth };
                 return HResult.S_OK;
             },
             .texture2d => {
                 const t: *res.Texture2D = @ptrCast(@alignCast(r));
+                if (t.cpu_stale) {
+                    if (self.parent_device) |dev| {
+                        if (dev.gpu_dev) |gp| {
+                            const gpu: *executor.GpuDevice = @ptrCast(@alignCast(gp));
+                            gpu.readbackTextureToCpu(t);
+                        }
+                    }
+                }
                 out.* = .{ .pData = t.data_ptr, .RowPitch = t.row_pitch, .DepthPitch = @intCast(t.data_len) };
                 return HResult.S_OK;
             },
@@ -279,9 +372,17 @@ pub const Context = extern struct {
         const r = resource_raw orelse return;
         const Header = extern struct { lpVtbl: usize, tag: res.ResourceTag };
         const hdr: *const Header = @ptrCast(@alignCast(r));
-        if (hdr.tag == .texture2d) {
-            const t: *res.Texture2D = @ptrCast(@alignCast(r));
-            t.has_contents = true;
+        switch (hdr.tag) {
+            .buffer => {
+                const b: *res.Buffer = @ptrCast(@alignCast(r));
+                b.gpu_dirty = true;
+            },
+            .texture2d => {
+                const t: *res.Texture2D = @ptrCast(@alignCast(r));
+                t.has_contents = true;
+                t.gpu_dirty = true;
+                t.cpu_stale = false;
+            },
         }
     }
     fn psSetConstantBuffers(self_raw: *anyopaque, start_slot: u32, num_buffers: u32, buffers: ?[*]const ?*anyopaque) callconv(win_cc) void {
@@ -394,15 +495,23 @@ pub const Context = extern struct {
     fn dispatch(self_raw: *anyopaque, _: u32, _: u32, _: u32) callconv(win_cc) void {
         fromOpaque(self_raw).dispatch_calls += 1;
     }
-    fn updateSubresource(_: *anyopaque, dst_raw: ?*anyopaque, _: u32, _: ?*const d3d.D3D11_BOX, src_data: ?*const anyopaque, src_row_pitch: u32, _: u32) callconv(win_cc) void {
+    fn updateSubresource(self_raw: *anyopaque, dst_raw: ?*anyopaque, _: u32, _: ?*const d3d.D3D11_BOX, src_data: ?*const anyopaque, src_row_pitch: u32, _: u32) callconv(win_cc) void {
+        const self = fromOpaque(self_raw);
         const d = dst_raw orelse return;
         const s = src_data orelse return;
         const Header = extern struct { lpVtbl: usize, tag: res.ResourceTag };
         const hdr: *const Header = @ptrCast(@alignCast(d));
+        if (self.parent_device) |dev| {
+            if (dev.gpu_dev) |gp| {
+                const gpu: *executor.GpuDevice = @ptrCast(@alignCast(gp));
+                if (gpu.frame_active) gpu.flushFrame();
+            }
+        }
         if (hdr.tag == .buffer) {
             const b: *res.Buffer = @ptrCast(@alignCast(d));
             const src: [*]const u8 = @ptrCast(s);
             @memcpy(b.slice()[0..b.desc.ByteWidth], src[0..b.desc.ByteWidth]);
+            b.gpu_dirty = true;
         } else if (hdr.tag == .texture2d) {
             const t: *res.Texture2D = @ptrCast(@alignCast(d));
             const src: [*]const u8 = @ptrCast(s);
@@ -414,9 +523,12 @@ pub const Context = extern struct {
                 @memcpy(dst[y * pitch ..][0..copy_w], src[y * sp ..][0..copy_w]);
             }
             t.has_contents = true;
+            t.gpu_dirty = true;
+            t.cpu_stale = false;
         }
     }
-    fn copyResource(_: *anyopaque, dst_raw: ?*anyopaque, src_raw: ?*anyopaque) callconv(win_cc) void {
+    fn copyResource(self_raw: *anyopaque, dst_raw: ?*anyopaque, src_raw: ?*anyopaque) callconv(win_cc) void {
+        const self = fromOpaque(self_raw);
         const d = dst_raw orelse return;
         const s = src_raw orelse return;
         const Header = extern struct { lpVtbl: usize, tag: res.ResourceTag };
@@ -427,17 +539,87 @@ pub const Context = extern struct {
             const sb: *res.Buffer = @ptrCast(@alignCast(s));
             const n = @min(db.slice().len, sb.slice().len);
             @memcpy(db.slice()[0..n], sb.slice()[0..n]);
+            db.gpu_dirty = true;
         } else if (dh.tag == .texture2d and sh.tag == .texture2d) {
             const dt: *res.Texture2D = @ptrCast(@alignCast(d));
             const st: *res.Texture2D = @ptrCast(@alignCast(s));
+            if (st.cpu_stale) {
+                if (self.parent_device) |dev| {
+                    if (dev.gpu_dev) |gp| {
+                        const gpu: *executor.GpuDevice = @ptrCast(@alignCast(gp));
+                        gpu.readbackTextureToCpu(st);
+                    }
+                }
+            }
             const n = @min(dt.slice().len, st.slice().len);
             @memcpy(dt.slice()[0..n], st.slice()[0..n]);
+            dt.has_contents = true;
+            dt.gpu_dirty = true;
+            dt.cpu_stale = false;
+        }
+    }
+    fn copySubresourceRegion(
+        self_raw: *anyopaque,
+        dst_raw: ?*anyopaque,
+        _: u32,
+        dst_x: u32,
+        dst_y: u32,
+        _: u32,
+        src_raw: ?*anyopaque,
+        _: u32,
+        src_box: ?*const d3d.D3D11_BOX,
+    ) callconv(win_cc) void {
+        const self = fromOpaque(self_raw);
+        const d = dst_raw orelse return;
+        const s = src_raw orelse return;
+        const Header = extern struct { lpVtbl: usize, tag: res.ResourceTag };
+        const dh: *const Header = @ptrCast(@alignCast(d));
+        const sh: *const Header = @ptrCast(@alignCast(s));
+        if (dh.tag == .texture2d and sh.tag == .texture2d) {
+            const dt: *res.Texture2D = @ptrCast(@alignCast(d));
+            const st: *res.Texture2D = @ptrCast(@alignCast(s));
+            if (st.cpu_stale) {
+                if (self.parent_device) |dev| {
+                    if (dev.gpu_dev) |gp| {
+                        const gpu: *executor.GpuDevice = @ptrCast(@alignCast(gp));
+                        gpu.readbackTextureToCpu(st);
+                    }
+                }
+            }
+            const bpp = d3d.formatBytesPerPixel(dt.desc.Format);
+            const sx: u32 = if (src_box) |b| b.left else 0;
+            const sy: u32 = if (src_box) |b| b.top else 0;
+            const sw: u32 = if (src_box) |b| (if (b.right > b.left) b.right - b.left else 0) else st.desc.Width;
+            const sh_h: u32 = if (src_box) |b| (if (b.bottom > b.top) b.bottom - b.top else 0) else st.desc.Height;
+            const copy_w = @min(sw, if (dt.desc.Width > dst_x) dt.desc.Width - dst_x else 0);
+            const copy_h = @min(sh_h, if (dt.desc.Height > dst_y) dt.desc.Height - dst_y else 0);
+            const row_bytes = @as(usize, copy_w) * bpp;
+            for (0..copy_h) |y| {
+                const s_off = (@as(usize, sy + @as(u32, @intCast(y))) * st.row_pitch) + @as(usize, sx) * bpp;
+                const d_off = (@as(usize, dst_y + @as(u32, @intCast(y))) * dt.row_pitch) + @as(usize, dst_x) * bpp;
+                if (s_off + row_bytes <= st.slice().len and d_off + row_bytes <= dt.slice().len) {
+                    @memcpy(dt.slice()[d_off..][0..row_bytes], st.slice()[s_off..][0..row_bytes]);
+                }
+            }
+            dt.has_contents = true;
+            dt.gpu_dirty = true;
+            dt.cpu_stale = false;
+        } else if (dh.tag == .buffer and sh.tag == .buffer) {
+            copyResource(self_raw, dst_raw, src_raw);
         }
     }
     fn csSetShader(self_raw: *anyopaque, cs: ?*anyopaque, _: ?*const anyopaque, _: u32) callconv(win_cc) void {
         fromOpaque(self_raw).bound_cs = if (cs) |p| @ptrCast(@alignCast(p)) else null;
     }
-    fn flush(_: *anyopaque) callconv(win_cc) void {}
+    fn flush(self_raw: *anyopaque) callconv(win_cc) void {
+        const self = fromOpaque(self_raw);
+        if (self.parent_device) |dev| {
+            if (dev.gpu_dev) |gp| {
+                const gpu: *executor.GpuDevice = @ptrCast(@alignCast(gp));
+                gpu.flushFrame();
+            }
+        }
+    }
     fn noopVoid(_: *anyopaque) callconv(win_cc) void {}
     fn noopArgs1(_: *anyopaque, _: usize) callconv(win_cc) void {}
     fn noopArgs2(_: *anyopaque, _: usize, _: usize) callconv(win_cc) void {}
@@ -458,9 +640,81 @@ pub const Context = extern struct {
     fn getContextFlags(_: *anyopaque) callconv(win_cc) u32 {
         return 0;
     }
+    // ID3D11DeviceContext1 (115..133)
+    fn copySubresourceRegion1(
+        self_raw: *anyopaque,
+        dst_raw: ?*anyopaque,
+        dst_sub: u32,
+        dst_x: u32,
+        dst_y: u32,
+        dst_z: u32,
+        src_raw: ?*anyopaque,
+        src_sub: u32,
+        src_box: ?*const d3d.D3D11_BOX,
+        _: u32,
+    ) callconv(win_cc) void {
+        copySubresourceRegion(self_raw, dst_raw, dst_sub, dst_x, dst_y, dst_z, src_raw, src_sub, src_box);
+    }
+    fn updateSubresource1(
+        self_raw: *anyopaque,
+        dst_raw: ?*anyopaque,
+        dst_sub: u32,
+        dst_box: ?*const d3d.D3D11_BOX,
+        src_data: ?*const anyopaque,
+        src_row_pitch: u32,
+        src_depth_pitch: u32,
+        _: u32,
+    ) callconv(win_cc) void {
+        updateSubresource(self_raw, dst_raw, dst_sub, dst_box, src_data, src_row_pitch, src_depth_pitch);
+    }
+    fn vsSetConstantBuffers1(
+        self_raw: *anyopaque,
+        start_slot: u32,
+        num_buffers: u32,
+        buffers: ?[*]const ?*anyopaque,
+        _: ?[*]const u32,
+        _: ?[*]const u32,
+    ) callconv(win_cc) void {
+        vsSetConstantBuffers(self_raw, start_slot, num_buffers, buffers);
+    }
+    fn psSetConstantBuffers1(
+        self_raw: *anyopaque,
+        start_slot: u32,
+        num_buffers: u32,
+        buffers: ?[*]const ?*anyopaque,
+        _: ?[*]const u32,
+        _: ?[*]const u32,
+    ) callconv(win_cc) void {
+        psSetConstantBuffers(self_raw, start_slot, num_buffers, buffers);
+    }
+    fn noopSetConstantBuffers1(
+        _: *anyopaque,
+        _: u32,
+        _: u32,
+        _: ?[*]const ?*anyopaque,
+        _: ?[*]const u32,
+        _: ?[*]const u32,
+    ) callconv(win_cc) void {}
+    fn noopGetConstantBuffers1(
+        _: *anyopaque,
+        _: u32,
+        _: u32,
+        _: ?[*]?*anyopaque,
+        _: ?[*]u32,
+        _: ?[*]u32,
+    ) callconv(win_cc) void {}
+    fn swapDeviceContextState(_: *anyopaque, _: ?*anyopaque, pp_prev: ?*?*anyopaque) callconv(win_cc) void {
+        if (pp_prev) |p| p.* = null;
+    }
+    fn clearView(self_raw: *anyopaque, view_raw: ?*anyopaque, color: *const [4]f32, _: ?[*]const d3d.D3D11_RECT, num_rects: u32) callconv(win_cc) void {
+        if (num_rects == 0) {
+            clearRenderTargetView(self_raw, view_raw, color);
+        }
+    }
+    fn discardView1(_: *anyopaque, _: ?*anyopaque, _: ?[*]const d3d.D3D11_RECT, _: u32) callconv(win_cc) void {}
 };
 
-/// Exact 115-slot Windows ID3D11DeviceContext COM vtable (slots 0..114).
+/// Exact 134-slot Windows ID3D11DeviceContext / ID3D11DeviceContext1 COM vtable (slots 0..133).
 pub const ContextVtbl = extern struct {
     // 0..2 IUnknown
     QueryInterface: *const fn (*anyopaque, *const abi.Guid, *?*anyopaque) callconv(win_cc) i32,
@@ -486,8 +740,8 @@ pub const ContextVtbl = extern struct {
     IASetVertexBuffers: *const fn (*anyopaque, u32, u32, ?[*]const ?*anyopaque, ?[*]const u32, ?[*]const u32) callconv(win_cc) void,
     IASetIndexBuffer: *const fn (*anyopaque, ?*anyopaque, dxgi.DXGI_FORMAT, u32) callconv(win_cc) void,
     // 20..40
-    DrawIndexedInstanced: *const fn (*anyopaque, usize, usize, usize, usize, usize) callconv(win_cc) void,
-    DrawInstanced: *const fn (*anyopaque, usize, usize, usize, usize) callconv(win_cc) void,
+    DrawIndexedInstanced: *const fn (*anyopaque, u32, u32, u32, i32, u32) callconv(win_cc) void,
+    DrawInstanced: *const fn (*anyopaque, u32, u32, u32, u32) callconv(win_cc) void,
     GSSetConstantBuffers: *const fn (*anyopaque, usize, usize, usize) callconv(win_cc) void,
     GSSetShader: *const fn (*anyopaque, usize, usize, usize) callconv(win_cc) void,
     IASetPrimitiveTopology: *const fn (*anyopaque, d3d.D3D_PRIMITIVE_TOPOLOGY) callconv(win_cc) void,
@@ -513,7 +767,7 @@ pub const ContextVtbl = extern struct {
     RSSetState: *const fn (*anyopaque, ?*anyopaque) callconv(win_cc) void,
     RSSetViewports: *const fn (*anyopaque, u32, ?[*]const d3d.D3D11_VIEWPORT) callconv(win_cc) void,
     RSSetScissorRects: *const fn (*anyopaque, u32, ?[*]const d3d.D3D11_RECT) callconv(win_cc) void,
-    CopySubresourceRegion: *const fn (*anyopaque, usize, usize, usize, usize, usize, usize, usize, usize) callconv(win_cc) void,
+    CopySubresourceRegion: *const fn (*anyopaque, ?*anyopaque, u32, u32, u32, u32, ?*anyopaque, u32, ?*const d3d.D3D11_BOX) callconv(win_cc) void,
     CopyResource: *const fn (*anyopaque, ?*anyopaque, ?*anyopaque) callconv(win_cc) void,
     UpdateSubresource: *const fn (*anyopaque, ?*anyopaque, u32, ?*const d3d.D3D11_BOX, ?*const anyopaque, u32, u32) callconv(win_cc) void,
     CopyStructureCount: *const fn (*anyopaque, usize, usize, usize) callconv(win_cc) void,
@@ -584,10 +838,30 @@ pub const ContextVtbl = extern struct {
     GetType: *const fn (*anyopaque) callconv(win_cc) u32,
     GetContextFlags: *const fn (*anyopaque) callconv(win_cc) u32,
     FinishCommandList: *const fn (*anyopaque, i32, ?*?*anyopaque) callconv(win_cc) i32,
+    // 115..133 ID3D11DeviceContext1
+    CopySubresourceRegion1: *const fn (*anyopaque, ?*anyopaque, u32, u32, u32, u32, ?*anyopaque, u32, ?*const d3d.D3D11_BOX, u32) callconv(win_cc) void,
+    UpdateSubresource1: *const fn (*anyopaque, ?*anyopaque, u32, ?*const d3d.D3D11_BOX, ?*const anyopaque, u32, u32, u32) callconv(win_cc) void,
+    DiscardResource: *const fn (*anyopaque, usize) callconv(win_cc) void,
+    DiscardView: *const fn (*anyopaque, usize) callconv(win_cc) void,
+    VSSetConstantBuffers1: *const fn (*anyopaque, u32, u32, ?[*]const ?*anyopaque, ?[*]const u32, ?[*]const u32) callconv(win_cc) void,
+    HSSetConstantBuffers1: *const fn (*anyopaque, u32, u32, ?[*]const ?*anyopaque, ?[*]const u32, ?[*]const u32) callconv(win_cc) void,
+    DSSetConstantBuffers1: *const fn (*anyopaque, u32, u32, ?[*]const ?*anyopaque, ?[*]const u32, ?[*]const u32) callconv(win_cc) void,
+    GSSetConstantBuffers1: *const fn (*anyopaque, u32, u32, ?[*]const ?*anyopaque, ?[*]const u32, ?[*]const u32) callconv(win_cc) void,
+    PSSetConstantBuffers1: *const fn (*anyopaque, u32, u32, ?[*]const ?*anyopaque, ?[*]const u32, ?[*]const u32) callconv(win_cc) void,
+    CSSetConstantBuffers1: *const fn (*anyopaque, u32, u32, ?[*]const ?*anyopaque, ?[*]const u32, ?[*]const u32) callconv(win_cc) void,
+    VSGetConstantBuffers1: *const fn (*anyopaque, u32, u32, ?[*]?*anyopaque, ?[*]u32, ?[*]u32) callconv(win_cc) void,
+    HSGetConstantBuffers1: *const fn (*anyopaque, u32, u32, ?[*]?*anyopaque, ?[*]u32, ?[*]u32) callconv(win_cc) void,
+    DSGetConstantBuffers1: *const fn (*anyopaque, u32, u32, ?[*]?*anyopaque, ?[*]u32, ?[*]u32) callconv(win_cc) void,
+    GSGetConstantBuffers1: *const fn (*anyopaque, u32, u32, ?[*]?*anyopaque, ?[*]u32, ?[*]u32) callconv(win_cc) void,
+    PSGetConstantBuffers1: *const fn (*anyopaque, u32, u32, ?[*]?*anyopaque, ?[*]u32, ?[*]u32) callconv(win_cc) void,
+    CSGetConstantBuffers1: *const fn (*anyopaque, u32, u32, ?[*]?*anyopaque, ?[*]u32, ?[*]u32) callconv(win_cc) void,
+    SwapDeviceContextState: *const fn (*anyopaque, ?*anyopaque, ?*?*anyopaque) callconv(win_cc) void,
+    ClearView: *const fn (*anyopaque, ?*anyopaque, *const [4]f32, ?[*]const d3d.D3D11_RECT, u32) callconv(win_cc) void,
+    DiscardView1: *const fn (*anyopaque, ?*anyopaque, ?[*]const d3d.D3D11_RECT, u32) callconv(win_cc) void,
 };
 
 comptime {
-    abi.assertVtableCount(ContextVtbl, 115);
+    abi.assertVtableCount(ContextVtbl, 134);
     abi.assertVtableSlot(ContextVtbl, "DrawIndexed", 12);
     abi.assertVtableSlot(ContextVtbl, "Draw", 13);
     abi.assertVtableSlot(ContextVtbl, "Map", 14);
@@ -602,6 +876,12 @@ comptime {
     abi.assertVtableSlot(ContextVtbl, "CSSetShader", 69);
     abi.assertVtableSlot(ContextVtbl, "Flush", 111);
     abi.assertVtableSlot(ContextVtbl, "FinishCommandList", 114);
+    abi.assertVtableSlot(ContextVtbl, "CopySubresourceRegion1", 115);
+    abi.assertVtableSlot(ContextVtbl, "UpdateSubresource1", 116);
+    abi.assertVtableSlot(ContextVtbl, "VSSetConstantBuffers1", 119);
+    abi.assertVtableSlot(ContextVtbl, "PSSetConstantBuffers1", 123);
+    abi.assertVtableSlot(ContextVtbl, "ClearView", 132);
+    abi.assertVtableSlot(ContextVtbl, "DiscardView1", 133);
 }
 
 const context_vtbl = ContextVtbl{
@@ -625,8 +905,8 @@ const context_vtbl = ContextVtbl{
     .IASetInputLayout = Context.iaSetInputLayout,
     .IASetVertexBuffers = Context.iaSetVertexBuffers,
     .IASetIndexBuffer = Context.iaSetIndexBuffer,
-    .DrawIndexedInstanced = Context.noopArgs5,
-    .DrawInstanced = Context.noopArgs4,
+    .DrawIndexedInstanced = Context.drawIndexedInstanced,
+    .DrawInstanced = Context.drawInstanced,
     .GSSetConstantBuffers = Context.noopArgs3,
     .GSSetShader = Context.noopArgs3,
     .IASetPrimitiveTopology = Context.iaSetPrimitiveTopology,
@@ -651,7 +931,7 @@ const context_vtbl = ContextVtbl{
     .RSSetState = Context.rsSetState,
     .RSSetViewports = Context.rsSetViewports,
     .RSSetScissorRects = Context.rsSetScissorRects,
-    .CopySubresourceRegion = Context.noopArgs8,
+    .CopySubresourceRegion = Context.copySubresourceRegion,
     .CopyResource = Context.copyResource,
     .UpdateSubresource = Context.updateSubresource,
     .CopyStructureCount = Context.noopArgs3,
@@ -720,15 +1000,211 @@ const context_vtbl = ContextVtbl{
     .GetType = Context.getContextType,
     .GetContextFlags = Context.getContextFlags,
     .FinishCommandList = Context.noopFinishCmdList,
+    .CopySubresourceRegion1 = Context.copySubresourceRegion1,
+    .UpdateSubresource1 = Context.updateSubresource1,
+    .DiscardResource = Context.noopArgs1,
+    .DiscardView = Context.noopArgs1,
+    .VSSetConstantBuffers1 = Context.vsSetConstantBuffers1,
+    .HSSetConstantBuffers1 = Context.noopSetConstantBuffers1,
+    .DSSetConstantBuffers1 = Context.noopSetConstantBuffers1,
+    .GSSetConstantBuffers1 = Context.noopSetConstantBuffers1,
+    .PSSetConstantBuffers1 = Context.psSetConstantBuffers1,
+    .CSSetConstantBuffers1 = Context.noopSetConstantBuffers1,
+    .VSGetConstantBuffers1 = Context.noopGetConstantBuffers1,
+    .HSGetConstantBuffers1 = Context.noopGetConstantBuffers1,
+    .DSGetConstantBuffers1 = Context.noopGetConstantBuffers1,
+    .GSGetConstantBuffers1 = Context.noopGetConstantBuffers1,
+    .PSGetConstantBuffers1 = Context.noopGetConstantBuffers1,
+    .CSGetConstantBuffers1 = Context.noopGetConstantBuffers1,
+    .SwapDeviceContextState = Context.swapDeviceContextState,
+    .ClearView = Context.clearView,
+    .DiscardView1 = Context.discardView1,
+};
+
+/// Embedded IDXGIDevice / IDXGIDevice1 / IDXGIDevice2 / IDXGIDevice3 COM interface on Device.
+pub const DxgiDeviceSub = extern struct {
+    lpVtbl: *const IDXGIDevice3Vtbl = &dxgi_device_vtbl,
+
+    fn owner(self_raw: *anyopaque) *Device {
+        const sub: *DxgiDeviceSub = @ptrCast(@alignCast(self_raw));
+        return @fieldParentPtr("dxgi_iface", sub);
+    }
+
+    fn qi(self_raw: *anyopaque, riid: *const abi.Guid, ppv: *?*anyopaque) callconv(win_cc) i32 {
+        return Device.qi(owner(self_raw), riid, ppv);
+    }
+    fn addRef(self_raw: *anyopaque) callconv(win_cc) u32 {
+        return Device.addRef(owner(self_raw));
+    }
+    fn release(self_raw: *anyopaque) callconv(win_cc) u32 {
+        return Device.release(owner(self_raw));
+    }
+    fn setPrivateData(_: *anyopaque, _: *const abi.Guid, _: u32, _: ?*const anyopaque) callconv(win_cc) i32 {
+        return HResult.S_OK;
+    }
+    fn setPrivateDataInterface(_: *anyopaque, _: *const abi.Guid, _: ?*const anyopaque) callconv(win_cc) i32 {
+        return HResult.S_OK;
+    }
+    fn getPrivateData(_: *anyopaque, _: *const abi.Guid, _: *u32, _: ?*anyopaque) callconv(win_cc) i32 {
+        return HResult.DXGI_ERROR_NOT_FOUND;
+    }
+    fn getParent(self_raw: *anyopaque, riid: *const abi.Guid, ppv: *?*anyopaque) callconv(win_cc) i32 {
+        const dev = owner(self_raw);
+        const ad = dev.ensureDxgiAdapter() orelse {
+            ppv.* = null;
+            return HResult.E_NOINTERFACE;
+        };
+        return ad.lpVtbl.QueryInterface(ad, riid, ppv);
+    }
+    fn getAdapter(self_raw: *anyopaque, pp_adapter: *?*anyopaque) callconv(win_cc) i32 {
+        const dev = owner(self_raw);
+        const ad = dev.ensureDxgiAdapter() orelse {
+            pp_adapter.* = null;
+            return HResult.E_FAIL;
+        };
+        return ad.lpVtbl.QueryInterface(ad, &abi.IID.IDXGIAdapter, pp_adapter);
+    }
+    fn createSurface(_: *anyopaque, _: ?*const anyopaque, _: u32, _: u32, _: ?*const anyopaque, pp_surface: *?*anyopaque) callconv(win_cc) i32 {
+        pp_surface.* = null;
+        return HResult.E_NOTIMPL;
+    }
+    fn queryResourceResidency(_: *anyopaque, _: ?[*]const ?*anyopaque, residency_status: ?[*]u32, num_resources: u32) callconv(win_cc) i32 {
+        if (residency_status) |arr| {
+            for (0..num_resources) |i| {
+                arr[i] = 1; // DXGI_RESIDENCY_FULLY_RESIDENT
+            }
+        }
+        return HResult.S_OK;
+    }
+    fn setGpuThreadPriority(self_raw: *anyopaque, priority: i32) callconv(win_cc) i32 {
+        if (priority < -7 or priority > 7) return HResult.E_INVALIDARG;
+        owner(self_raw).gpu_thread_priority = priority;
+        return HResult.S_OK;
+    }
+    fn getGpuThreadPriority(self_raw: *anyopaque, out_priority: *i32) callconv(win_cc) i32 {
+        out_priority.* = owner(self_raw).gpu_thread_priority;
+        return HResult.S_OK;
+    }
+    fn setMaximumFrameLatency(self_raw: *anyopaque, max_latency: u32) callconv(win_cc) i32 {
+        if (max_latency > 16) return HResult.DXGI_ERROR_INVALID_CALL;
+        owner(self_raw).max_frame_latency = if (max_latency == 0) 3 else max_latency;
+        return HResult.S_OK;
+    }
+    fn getMaximumFrameLatency(self_raw: *anyopaque, out_latency: *u32) callconv(win_cc) i32 {
+        out_latency.* = owner(self_raw).max_frame_latency;
+        return HResult.S_OK;
+    }
+    fn offerResources(_: *anyopaque, _: u32, _: ?[*]const ?*anyopaque, _: u32) callconv(win_cc) i32 {
+        return HResult.S_OK;
+    }
+    fn reclaimResources(_: *anyopaque, _: u32, _: ?[*]const ?*anyopaque, discarded: ?*i32) callconv(win_cc) i32 {
+        if (discarded) |d| d.* = 0;
+        return HResult.S_OK;
+    }
+    fn enqueueSetEvent(_: *anyopaque, _: ?*anyopaque) callconv(win_cc) i32 {
+        return HResult.S_OK;
+    }
+    fn trim(_: *anyopaque) callconv(win_cc) void {}
+};
+
+const dxgi_device_vtbl = IDXGIDevice3Vtbl{
+    .QueryInterface = DxgiDeviceSub.qi,
+    .AddRef = DxgiDeviceSub.addRef,
+    .Release = DxgiDeviceSub.release,
+    .SetPrivateData = DxgiDeviceSub.setPrivateData,
+    .SetPrivateDataInterface = DxgiDeviceSub.setPrivateDataInterface,
+    .GetPrivateData = DxgiDeviceSub.getPrivateData,
+    .GetParent = DxgiDeviceSub.getParent,
+    .GetAdapter = DxgiDeviceSub.getAdapter,
+    .CreateSurface = DxgiDeviceSub.createSurface,
+    .QueryResourceResidency = DxgiDeviceSub.queryResourceResidency,
+    .SetGPUThreadPriority = DxgiDeviceSub.setGpuThreadPriority,
+    .GetGPUThreadPriority = DxgiDeviceSub.getGpuThreadPriority,
+    .SetMaximumFrameLatency = DxgiDeviceSub.setMaximumFrameLatency,
+    .GetMaximumFrameLatency = DxgiDeviceSub.getMaximumFrameLatency,
+    .OfferResources = DxgiDeviceSub.offerResources,
+    .ReclaimResources = DxgiDeviceSub.reclaimResources,
+    .EnqueueSetEvent = DxgiDeviceSub.enqueueSetEvent,
+    .Trim = DxgiDeviceSub.trim,
+};
+
+/// Embedded cross-DLL IBittersVulkanBridge COM interface on Device.
+pub const VulkanBridgeSub = extern struct {
+    lpVtbl: *const abi.IBittersVulkanBridgeVtbl = &vulkan_bridge_vtbl,
+
+    fn owner(self_raw: *anyopaque) *Device {
+        const sub: *VulkanBridgeSub = @ptrCast(@alignCast(self_raw));
+        return @fieldParentPtr("bridge_iface", sub);
+    }
+
+    fn qi(self_raw: *anyopaque, riid: *const abi.Guid, ppv: *?*anyopaque) callconv(win_cc) i32 {
+        return Device.qi(owner(self_raw), riid, ppv);
+    }
+    fn addRef(self_raw: *anyopaque) callconv(win_cc) u32 {
+        return Device.addRef(owner(self_raw));
+    }
+    fn release(self_raw: *anyopaque) callconv(win_cc) u32 {
+        return Device.release(owner(self_raw));
+    }
+    fn createBackbufferTexture(
+        _: *anyopaque,
+        width: u32,
+        height: u32,
+        dxgi_format: u32,
+        sample_count: u32,
+        sample_quality: u32,
+        out_info: *abi.BittersBackbufferInfo,
+    ) callconv(win_cc) i32 {
+        const fmt: dxgi.DXGI_FORMAT = @enumFromInt(dxgi_format);
+        const bb_desc = d3d.D3D11_TEXTURE2D_DESC{
+            .Width = @max(width, 1),
+            .Height = @max(height, 1),
+            .MipLevels = 1,
+            .ArraySize = 1,
+            .Format = if (fmt == .UNKNOWN) .B8G8R8A8_UNORM else fmt,
+            .SampleDesc = .{ .Count = @max(sample_count, 1), .Quality = sample_quality },
+            .Usage = .DEFAULT,
+            .BindFlags = d3d.D3D11_BIND_FLAG.RENDER_TARGET,
+        };
+        const bb = res.Texture2D.create(bb_desc, null) orelse {
+            out_info.* = .{};
+            return HResult.E_OUTOFMEMORY;
+        };
+        const is_rgba = bb.desc.Format == .R8G8B8A8_UNORM or bb.desc.Format == .R8G8B8A8_UNORM_SRGB;
+        out_info.* = .{
+            .texture_unk = @ptrCast(bb),
+            .pixels_ptr = bb.slice().ptr,
+            .pixels_len = bb.slice().len,
+            .row_pitch = bb.row_pitch,
+            .is_rgba = if (is_rgba) 1 else 0,
+        };
+        return HResult.S_OK;
+    }
+    fn flushForPresent(self_raw: *anyopaque, backbuffer_unk: ?*anyopaque) callconv(win_cc) void {
+        onSwapChainBeforePresent(owner(self_raw), backbuffer_unk);
+    }
+};
+
+const vulkan_bridge_vtbl = abi.IBittersVulkanBridgeVtbl{
+    .QueryInterface = VulkanBridgeSub.qi,
+    .AddRef = VulkanBridgeSub.addRef,
+    .Release = VulkanBridgeSub.release,
+    .CreateBackbufferTexture = VulkanBridgeSub.createBackbufferTexture,
+    .FlushForPresent = VulkanBridgeSub.flushForPresent,
 };
 
 pub const Device = extern struct {
-    lpVtbl: *const ID3D11DeviceVtbl = &device_vtbl,
+    lpVtbl: *const ID3D11Device1Vtbl = &device_vtbl,
+    dxgi_iface: DxgiDeviceSub = .{},
+    bridge_iface: VulkanBridgeSub = .{},
     refs: abi.ComRefCount = .{},
     feature_level: u32 = 0xB000,
     creation_flags: u32 = 0,
     exception_mode: u32 = 0,
+    max_frame_latency: u32 = 3,
+    gpu_thread_priority: i32 = 0,
     immediate_ctx: ?*Context = null,
+    dxgi_adapter: ?*abi.IUnknown = null,
     gpu_dev: ?*anyopaque = null,
     gpu_init_attempted: bool = false,
 
@@ -743,13 +1219,43 @@ pub const Device = extern struct {
         return null;
     }
 
+    pub fn ensureDxgiAdapter(self: *Device) ?*abi.IUnknown {
+        if (@atomicLoad(?*abi.IUnknown, &self.dxgi_adapter, .acquire)) |ad| return ad;
+        var fac_raw: ?*anyopaque = null;
+        if (HResult.failed(dxgi_factory.createFactoryCommon(&abi.IID.IDXGIFactory2, &fac_raw)) or fac_raw == null) {
+            return null;
+        }
+        const fac: *dxgi_factory.Factory = @ptrCast(@alignCast(fac_raw.?));
+        defer _ = fac.lpVtbl.Release(fac);
+        var ad_raw: ?*anyopaque = null;
+        if (HResult.failed(fac.lpVtbl.EnumAdapters1(fac, 0, &ad_raw)) or ad_raw == null) {
+            return null;
+        }
+        const ad_unk: *abi.IUnknown = @ptrCast(@alignCast(ad_raw.?));
+        if (@cmpxchgStrong(?*abi.IUnknown, &self.dxgi_adapter, null, ad_unk, .acq_rel, .acquire)) |existing| {
+            _ = ad_unk.lpVtbl.Release(ad_unk);
+            return existing;
+        }
+        return ad_unk;
+    }
+
     pub fn create(feature_level: u32, creation_flags: u32) ?*Device {
+        return createWithAdapter(null, feature_level, creation_flags);
+    }
+
+    pub fn createWithAdapter(adapter_raw: ?*anyopaque, feature_level: u32, creation_flags: u32) ?*Device {
         const self = std.heap.page_allocator.create(Device) catch return null;
         self.* = .{
             .feature_level = feature_level,
             .creation_flags = creation_flags,
         };
+        if (adapter_raw) |ap| {
+            const ad_unk: *abi.IUnknown = @ptrCast(@alignCast(ap));
+            _ = ad_unk.lpVtbl.AddRef(ad_unk);
+            self.dxgi_adapter = ad_unk;
+        }
         self.immediate_ctx = Context.create(self) orelse {
+            if (self.dxgi_adapter) |ad| _ = ad.lpVtbl.Release(ad);
             std.heap.page_allocator.destroy(self);
             return null;
         };
@@ -762,9 +1268,27 @@ pub const Device = extern struct {
 
     fn qi(self_raw: *anyopaque, riid: *const abi.Guid, ppv: *?*anyopaque) callconv(win_cc) i32 {
         const self = fromOpaque(self_raw);
-        if (riid.eql(abi.IID.IUnknown) or riid.eql(abi.IID.ID3D11Device)) {
+        if (riid.eql(abi.IID.IUnknown) or
+            riid.eql(abi.IID.ID3D11Device) or
+            riid.eql(abi.IID.ID3D11Device1))
+        {
             _ = self.refs.addRef();
             ppv.* = self;
+            return HResult.S_OK;
+        }
+        if (riid.eql(abi.IID.IDXGIObject) or
+            riid.eql(abi.IID.IDXGIDevice) or
+            riid.eql(abi.IID.IDXGIDevice1) or
+            riid.eql(abi.IID.IDXGIDevice2) or
+            riid.eql(abi.IID.IDXGIDevice3))
+        {
+            _ = self.refs.addRef();
+            ppv.* = &self.dxgi_iface;
+            return HResult.S_OK;
+        }
+        if (riid.eql(abi.IID.IBittersVulkanBridge)) {
+            _ = self.refs.addRef();
+            ppv.* = &self.bridge_iface;
             return HResult.S_OK;
         }
         ppv.* = null;
@@ -781,6 +1305,7 @@ pub const Device = extern struct {
                 const gpu: *executor.GpuDevice = @ptrCast(@alignCast(gp));
                 gpu.destroy();
             }
+            if (self.dxgi_adapter) |ad| _ = ad.lpVtbl.Release(ad);
             if (self.immediate_ctx) |c| _ = Context.release(c);
             std.heap.page_allocator.destroy(self);
         }
@@ -964,9 +1489,72 @@ pub const Device = extern struct {
     fn getExceptionMode(self_raw: *anyopaque) callconv(win_cc) u32 {
         return fromOpaque(self_raw).exception_mode;
     }
+    // ID3D11Device1 (43..49)
+    fn getImmediateContext1(self_raw: *anyopaque, out: *?*anyopaque) callconv(win_cc) void {
+        getImmediateContext(self_raw, out);
+    }
+    fn createDeferredContext1(self_raw: *anyopaque, flags: u32, out: ?*?*anyopaque) callconv(win_cc) i32 {
+        return createDeferredContext(self_raw, flags, out);
+    }
+    fn createBlendState1(self_raw: *anyopaque, desc1: *const d3d.D3D11_BLEND_DESC1, out: ?*?*anyopaque) callconv(win_cc) i32 {
+        var desc = d3d.D3D11_BLEND_DESC{
+            .AlphaToCoverageEnable = desc1.AlphaToCoverageEnable,
+            .IndependentBlendEnable = desc1.IndependentBlendEnable,
+        };
+        for (0..8) |i| {
+            const rt = desc1.RenderTarget[i];
+            desc.RenderTarget[i] = .{
+                .BlendEnable = rt.BlendEnable,
+                .SrcBlend = rt.SrcBlend,
+                .DestBlend = rt.DestBlend,
+                .BlendOp = rt.BlendOp,
+                .SrcBlendAlpha = rt.SrcBlendAlpha,
+                .DestBlendAlpha = rt.DestBlendAlpha,
+                .BlendOpAlpha = rt.BlendOpAlpha,
+                .RenderTargetWriteMask = rt.RenderTargetWriteMask,
+            };
+        }
+        return createBlendState(self_raw, &desc, out);
+    }
+    fn createRasterizerState1(self_raw: *anyopaque, desc1: *const d3d.D3D11_RASTERIZER_DESC1, out: ?*?*anyopaque) callconv(win_cc) i32 {
+        const desc = d3d.D3D11_RASTERIZER_DESC{
+            .FillMode = desc1.FillMode,
+            .CullMode = desc1.CullMode,
+            .FrontCounterClockwise = desc1.FrontCounterClockwise,
+            .DepthBias = desc1.DepthBias,
+            .DepthBiasClamp = desc1.DepthBiasClamp,
+            .SlopeScaledDepthBias = desc1.SlopeScaledDepthBias,
+            .DepthClipEnable = desc1.DepthClipEnable,
+            .ScissorEnable = desc1.ScissorEnable,
+            .MultisampleEnable = desc1.MultisampleEnable,
+            .AntialiasedLineEnable = desc1.AntialiasedLineEnable,
+        };
+        return createRasterizerState(self_raw, &desc, out);
+    }
+    fn createDeviceContextState(
+        _: *anyopaque,
+        _: u32,
+        _: ?[*]const u32,
+        _: u32,
+        _: u32,
+        _: *const abi.Guid,
+        _: ?*u32,
+        out: ?*?*anyopaque,
+    ) callconv(win_cc) i32 {
+        if (out) |o| o.* = null;
+        return HResult.E_NOTIMPL;
+    }
+    fn openSharedResource1(_: *anyopaque, _: ?*anyopaque, _: *const abi.Guid, out: ?*?*anyopaque) callconv(win_cc) i32 {
+        if (out) |o| o.* = null;
+        return HResult.E_NOTIMPL;
+    }
+    fn openSharedResourceByName(_: *anyopaque, _: ?*const u16, _: u32, _: *const abi.Guid, out: ?*?*anyopaque) callconv(win_cc) i32 {
+        if (out) |o| o.* = null;
+        return HResult.E_NOTIMPL;
+    }
 };
 
-const device_vtbl = ID3D11DeviceVtbl{
+const device_vtbl = ID3D11Device1Vtbl{
     .QueryInterface = Device.qi,
     .AddRef = Device.addRef,
     .Release = Device.release,
@@ -1010,9 +1598,17 @@ const device_vtbl = ID3D11DeviceVtbl{
     .GetImmediateContext = Device.getImmediateContext,
     .SetExceptionMode = Device.setExceptionMode,
     .GetExceptionMode = Device.getExceptionMode,
+    .GetImmediateContext1 = Device.getImmediateContext1,
+    .CreateDeferredContext1 = Device.createDeferredContext1,
+    .CreateBlendState1 = Device.createBlendState1,
+    .CreateRasterizerState1 = Device.createRasterizerState1,
+    .CreateDeviceContextState = Device.createDeviceContextState,
+    .OpenSharedResource1 = Device.openSharedResource1,
+    .OpenSharedResourceByName = Device.openSharedResourceByName,
 };
 
-pub fn createDeviceCommon(
+pub fn createDeviceWithAdapter(
+    adapter_raw: ?*anyopaque,
     flags: u32,
     feature_levels: ?[*]const u32,
     feature_level_count: u32,
@@ -1021,7 +1617,7 @@ pub fn createDeviceCommon(
     pp_context: ?*?*anyopaque,
 ) i32 {
     const selected_fl: u32 = if (feature_levels != null and feature_level_count > 0) feature_levels.?[0] else 0xB000;
-    const dev = Device.create(selected_fl, flags) orelse return HResult.E_OUTOFMEMORY;
+    const dev = Device.createWithAdapter(adapter_raw, selected_fl, flags) orelse return HResult.E_OUTOFMEMORY;
 
     if (p_feature_level) |fl| fl.* = selected_fl;
     if (pp_context) |ctx_out| {
@@ -1035,7 +1631,52 @@ pub fn createDeviceCommon(
     return HResult.S_OK;
 }
 
-pub fn createDeviceAndSwapChainCommon(
+pub fn createDeviceCommon(
+    flags: u32,
+    feature_levels: ?[*]const u32,
+    feature_level_count: u32,
+    pp_device: ?*?*anyopaque,
+    p_feature_level: ?*u32,
+    pp_context: ?*?*anyopaque,
+) i32 {
+    return createDeviceWithAdapter(null, flags, feature_levels, feature_level_count, pp_device, p_feature_level, pp_context);
+}
+
+pub fn createDeviceOn12Common(
+    _: ?*anyopaque,
+    _: u32,
+    _: ?[*]const u32,
+    _: u32,
+    _: ?[*]const ?*anyopaque,
+    _: u32,
+    _: u32,
+    pp_device: ?*?*anyopaque,
+    pp_immediate_context: ?*?*anyopaque,
+    p_chosen_feature_level: ?*u32,
+) i32 {
+    if (pp_device) |p| p.* = null;
+    if (pp_immediate_context) |p| p.* = null;
+    if (p_chosen_feature_level) |p| p.* = 0;
+    return HResult.E_NOINTERFACE;
+}
+
+fn onSwapChainBeforePresent(dev_raw: ?*anyopaque, backbuf_raw: ?*anyopaque) void {
+    const dp = dev_raw orelse return;
+    const dev: *Device = @ptrCast(@alignCast(dp));
+    const gp = dev.gpu_dev orelse return;
+    const gpu: *executor.GpuDevice = @ptrCast(@alignCast(gp));
+    if (backbuf_raw) |bb_p| {
+        const bb: *res.Texture2D = @ptrCast(@alignCast(bb_p));
+        if (bb.cpu_stale) {
+            gpu.readbackTextureToCpu(bb);
+            return;
+        }
+    }
+    if (gpu.frame_active) gpu.flushFrame();
+}
+
+pub fn createDeviceAndSwapChainWithAdapter(
+    adapter_raw: ?*anyopaque,
     flags: u32,
     feature_levels: ?[*]const u32,
     feature_level_count: u32,
@@ -1046,7 +1687,7 @@ pub fn createDeviceAndSwapChainCommon(
     pp_context: ?*?*anyopaque,
 ) i32 {
     var dev_raw: ?*anyopaque = null;
-    const hr = createDeviceCommon(flags, feature_levels, feature_level_count, &dev_raw, p_feature_level, pp_context);
+    const hr = createDeviceWithAdapter(adapter_raw, flags, feature_levels, feature_level_count, &dev_raw, p_feature_level, pp_context);
     if (HResult.failed(hr)) return hr;
 
     if (pp_swapchain) |sc_out| {
@@ -1060,25 +1701,28 @@ pub fn createDeviceAndSwapChainCommon(
                 const schr = fac.lpVtbl.CreateSwapChain(fac, dev_raw, &desc_copy, &sc_raw);
                 if (HResult.succeeded(schr) and sc_raw != null) {
                     const sc: *dxgi_swapchain.SwapChain = @ptrCast(@alignCast(sc_raw.?));
-                    const bb_desc = d3d.D3D11_TEXTURE2D_DESC{
-                        .Width = sc.desc1.Width,
-                        .Height = sc.desc1.Height,
-                        .MipLevels = 1,
-                        .ArraySize = 1,
-                        .Format = sc.desc1.Format,
-                        .SampleDesc = sc.desc1.SampleDesc,
-                        .Usage = .DEFAULT,
-                        .BindFlags = d3d.D3D11_BIND_FLAG.RENDER_TARGET,
-                    };
-                    if (res.Texture2D.create(bb_desc, null)) |bb| {
-                        sc.attachBackbuffer(
-                            @ptrCast(bb),
-                            bb.slice().ptr,
-                            bb.slice().len,
-                            bb.row_pitch,
-                            bb.desc.Format == .R8G8B8A8_UNORM or bb.desc.Format == .R8G8B8A8_UNORM_SRGB,
-                        );
-                        _ = res.Texture2D.release(bb);
+                    if (sc.backbuffer_unk == null) {
+                        const bb_desc = d3d.D3D11_TEXTURE2D_DESC{
+                            .Width = sc.desc1.Width,
+                            .Height = sc.desc1.Height,
+                            .MipLevels = 1,
+                            .ArraySize = 1,
+                            .Format = sc.desc1.Format,
+                            .SampleDesc = sc.desc1.SampleDesc,
+                            .Usage = .DEFAULT,
+                            .BindFlags = d3d.D3D11_BIND_FLAG.RENDER_TARGET,
+                        };
+                        if (res.Texture2D.create(bb_desc, null)) |bb| {
+                            sc.attachBackbuffer(
+                                @ptrCast(bb),
+                                bb.slice().ptr,
+                                bb.slice().len,
+                                bb.row_pitch,
+                                bb.desc.Format == .R8G8B8A8_UNORM or bb.desc.Format == .R8G8B8A8_UNORM_SRGB,
+                            );
+                            sc.setPresentFlushHook(onSwapChainBeforePresent, dev_raw);
+                            _ = res.Texture2D.release(bb);
+                        }
                     }
                     sc_out.* = sc_raw;
                 } else {
@@ -1099,6 +1743,29 @@ pub fn createDeviceAndSwapChainCommon(
         _ = Device.release(d);
     }
     return HResult.S_OK;
+}
+
+pub fn createDeviceAndSwapChainCommon(
+    flags: u32,
+    feature_levels: ?[*]const u32,
+    feature_level_count: u32,
+    swapchain_desc: ?*const dxgi.DXGI_SWAP_CHAIN_DESC,
+    pp_swapchain: ?*?*anyopaque,
+    pp_device: ?*?*anyopaque,
+    p_feature_level: ?*u32,
+    pp_context: ?*?*anyopaque,
+) i32 {
+    return createDeviceAndSwapChainWithAdapter(
+        null,
+        flags,
+        feature_levels,
+        feature_level_count,
+        swapchain_desc,
+        pp_swapchain,
+        pp_device,
+        p_feature_level,
+        pp_context,
+    );
 }
 
 test "D3D11 Device + Context resource creation, Map/Unmap, ClearRTV, DrawIndexed, Dispatch" {
@@ -1164,4 +1831,221 @@ test "D3D11 Device + Context resource creation, Map/Unmap, ClearRTV, DrawIndexed
     try std.testing.expectEqual(@as(u64, 1), ctx.draw_calls);
     try std.testing.expectEqual(@as(u64, 1), ctx.dispatch_calls);
     try std.testing.expectEqual(@as(u64, 1), ctx.clear_calls);
+}
+
+test "IDXGIDevice QI -> GetAdapter -> GetParent(IDXGIFactory2/4/6) -> CreateSwapChainForHwnd -> GetBuffer" {
+    var dev_raw: ?*anyopaque = null;
+    var ctx_raw: ?*anyopaque = null;
+    try std.testing.expectEqual(HResult.S_OK, createDeviceCommon(0, null, 0, &dev_raw, null, &ctx_raw));
+    const dev: *Device = @ptrCast(@alignCast(dev_raw.?));
+    const ctx: *Context = @ptrCast(@alignCast(ctx_raw.?));
+    defer _ = dev.lpVtbl.Release(dev);
+    defer _ = ctx.lpVtbl.Release(ctx);
+
+    // QI for IDXGIDevice, IDXGIDevice1, IDXGIDevice2, IDXGIDevice3.
+    const dxgi_iids = [_]abi.Guid{
+        abi.IID.IDXGIDevice,
+        abi.IID.IDXGIDevice1,
+        abi.IID.IDXGIDevice2,
+        abi.IID.IDXGIDevice3,
+    };
+    var dxgi_dev_raw: ?*anyopaque = null;
+    for (dxgi_iids) |iid| {
+        var tmp: ?*anyopaque = null;
+        try std.testing.expectEqual(HResult.S_OK, dev.lpVtbl.QueryInterface(dev, &iid, &tmp));
+        try std.testing.expect(tmp != null);
+        if (dxgi_dev_raw == null) {
+            dxgi_dev_raw = tmp;
+        } else {
+            const sub: *DxgiDeviceSub = @ptrCast(@alignCast(tmp.?));
+            _ = sub.lpVtbl.Release(sub);
+        }
+    }
+    const dxgi_dev: *DxgiDeviceSub = @ptrCast(@alignCast(dxgi_dev_raw.?));
+    defer _ = dxgi_dev.lpVtbl.Release(dxgi_dev);
+
+    // Round-trip QI from IDXGIDevice back to IUnknown, ID3D11Device, and ID3D11Device1 (COM identity).
+    var unk_from_dev: ?*anyopaque = null;
+    var unk_from_dxgi: ?*anyopaque = null;
+    try std.testing.expectEqual(HResult.S_OK, dev.lpVtbl.QueryInterface(dev, &abi.IID.IUnknown, &unk_from_dev));
+    try std.testing.expectEqual(HResult.S_OK, dxgi_dev.lpVtbl.QueryInterface(dxgi_dev, &abi.IID.IUnknown, &unk_from_dxgi));
+    try std.testing.expectEqual(unk_from_dev, unk_from_dxgi);
+    _ = dev.lpVtbl.Release(unk_from_dev.?);
+    _ = dev.lpVtbl.Release(unk_from_dxgi.?);
+
+    var d11_back: ?*anyopaque = null;
+    try std.testing.expectEqual(HResult.S_OK, dxgi_dev.lpVtbl.QueryInterface(dxgi_dev, &abi.IID.ID3D11Device1, &d11_back));
+    try std.testing.expectEqual(@as(?*anyopaque, dev), d11_back);
+    _ = dev.lpVtbl.Release(d11_back.?);
+
+    // Latency & GPU thread priority getters/setters.
+    var latency: u32 = 0;
+    try std.testing.expectEqual(HResult.S_OK, dxgi_dev.lpVtbl.GetMaximumFrameLatency(dxgi_dev, &latency));
+    try std.testing.expectEqual(@as(u32, 3), latency);
+    try std.testing.expectEqual(HResult.S_OK, dxgi_dev.lpVtbl.SetMaximumFrameLatency(dxgi_dev, 2));
+    try std.testing.expectEqual(HResult.S_OK, dxgi_dev.lpVtbl.GetMaximumFrameLatency(dxgi_dev, &latency));
+    try std.testing.expectEqual(@as(u32, 2), latency);
+    try std.testing.expectEqual(HResult.DXGI_ERROR_INVALID_CALL, dxgi_dev.lpVtbl.SetMaximumFrameLatency(dxgi_dev, 17));
+
+    var prio: i32 = 99;
+    try std.testing.expectEqual(HResult.S_OK, dxgi_dev.lpVtbl.GetGPUThreadPriority(dxgi_dev, &prio));
+    try std.testing.expectEqual(@as(i32, 0), prio);
+    try std.testing.expectEqual(HResult.S_OK, dxgi_dev.lpVtbl.SetGPUThreadPriority(dxgi_dev, 5));
+    try std.testing.expectEqual(HResult.S_OK, dxgi_dev.lpVtbl.GetGPUThreadPriority(dxgi_dev, &prio));
+    try std.testing.expectEqual(@as(i32, 5), prio);
+    try std.testing.expectEqual(HResult.E_INVALIDARG, dxgi_dev.lpVtbl.SetGPUThreadPriority(dxgi_dev, 8));
+    dxgi_dev.lpVtbl.Trim(dxgi_dev);
+
+    // GetAdapter + GetParent on IDXGIDevice.
+    var ad_raw: ?*anyopaque = null;
+    try std.testing.expectEqual(HResult.S_OK, dxgi_dev.lpVtbl.GetAdapter(dxgi_dev, &ad_raw));
+    const ad: *dxgi_adapter.Adapter = @ptrCast(@alignCast(ad_raw.?));
+    defer _ = ad.lpVtbl.Release(ad);
+
+    var ad1_raw: ?*anyopaque = null;
+    try std.testing.expectEqual(HResult.S_OK, dxgi_dev.lpVtbl.GetParent(dxgi_dev, &abi.IID.IDXGIAdapter1, &ad1_raw));
+    const ad1: *dxgi_adapter.Adapter = @ptrCast(@alignCast(ad1_raw.?));
+    defer _ = ad1.lpVtbl.Release(ad1);
+
+    // Adapter::GetParent for IDXGIFactory, IDXGIFactory1, IDXGIFactory2, IDXGIFactory4, IDXGIFactory6.
+    const fac_iids = [_]abi.Guid{
+        abi.IID.IDXGIFactory,
+        abi.IID.IDXGIFactory1,
+        abi.IID.IDXGIFactory2,
+        abi.IID.IDXGIFactory4,
+        abi.IID.IDXGIFactory6,
+    };
+    var fac2_raw: ?*anyopaque = null;
+    for (fac_iids) |fiid| {
+        var ftmp: ?*anyopaque = null;
+        try std.testing.expectEqual(HResult.S_OK, ad.lpVtbl.GetParent(ad, &fiid, &ftmp));
+        try std.testing.expect(ftmp != null);
+        if (fiid.eql(abi.IID.IDXGIFactory2)) {
+            fac2_raw = ftmp;
+        } else {
+            const f: *dxgi_factory.Factory = @ptrCast(@alignCast(ftmp.?));
+            _ = f.lpVtbl.Release(f);
+        }
+    }
+    const fac: *dxgi_factory.Factory = @ptrCast(@alignCast(fac2_raw.?));
+    defer _ = fac.lpVtbl.Release(fac);
+
+    // CreateSwapChainForHwnd with D3D11 device -> GetBuffer(0, ID3D11Texture2D) + flush hook.
+    const sc_desc1 = dxgi.DXGI_SWAP_CHAIN_DESC1{
+        .Width = 640,
+        .Height = 360,
+        .Format = .R8G8B8A8_UNORM,
+        .SampleDesc = .{ .Count = 1, .Quality = 0 },
+        .BufferUsage = 0x20,
+        .BufferCount = 2,
+        .SwapEffect = .FLIP_DISCARD,
+    };
+    var sc_raw: ?*anyopaque = null;
+    try std.testing.expectEqual(
+        HResult.S_OK,
+        fac.lpVtbl.CreateSwapChainForHwnd(fac, dev, null, &sc_desc1, null, null, &sc_raw),
+    );
+    const sc: *dxgi_swapchain.SwapChain = @ptrCast(@alignCast(sc_raw.?));
+    defer _ = sc.lpVtbl.Release(sc);
+
+    try std.testing.expect(sc.present_flush_cb != null);
+
+    var bb_raw: ?*anyopaque = null;
+    try std.testing.expectEqual(HResult.S_OK, sc.lpVtbl.GetBuffer(sc, 0, &abi.IID.ID3D11Texture2D, &bb_raw));
+    const bb: *res.Texture2D = @ptrCast(@alignCast(bb_raw.?));
+    defer _ = bb.lpVtbl.Release(bb);
+
+    var bb_desc = d3d.D3D11_TEXTURE2D_DESC{};
+    bb.lpVtbl.GetDesc(bb, &bb_desc);
+    try std.testing.expectEqual(@as(u32, 640), bb_desc.Width);
+    try std.testing.expectEqual(@as(u32, 360), bb_desc.Height);
+    try std.testing.expectEqual(dxgi.DXGI_FORMAT.R8G8B8A8_UNORM, bb_desc.Format);
+
+    // Create RTV on swapchain backbuffer, clear it, and present.
+    var rtv_raw: ?*anyopaque = null;
+    try std.testing.expectEqual(HResult.S_OK, dev.lpVtbl.CreateRenderTargetView(dev, bb, null, &rtv_raw));
+    const rtv: *res.View = @ptrCast(@alignCast(rtv_raw.?));
+    defer _ = rtv.lpVtbl.Release(rtv);
+
+    const col = [4]f32{ 1.0, 0.0, 0.5, 1.0 };
+    ctx.lpVtbl.ClearRenderTargetView(ctx, rtv, &col);
+    try std.testing.expectEqual(@as(u8, 255), bb.slice()[0]);
+    try std.testing.expectEqual(HResult.S_OK, sc.lpVtbl.Present(sc, 1, 0));
+
+    // ResizeBuffers updates the attached D3D11 backbuffer texture too.
+    try std.testing.expectEqual(HResult.S_OK, sc.lpVtbl.ResizeBuffers(sc, 2, 1280, 720, .B8G8R8A8_UNORM, 0));
+    var bb2_raw: ?*anyopaque = null;
+    try std.testing.expectEqual(HResult.S_OK, sc.lpVtbl.GetBuffer(sc, 0, &abi.IID.ID3D11Texture2D, &bb2_raw));
+    const bb2: *res.Texture2D = @ptrCast(@alignCast(bb2_raw.?));
+    defer _ = bb2.lpVtbl.Release(bb2);
+    var bb2_desc = d3d.D3D11_TEXTURE2D_DESC{};
+    bb2.lpVtbl.GetDesc(bb2, &bb2_desc);
+    try std.testing.expectEqual(@as(u32, 1280), bb2_desc.Width);
+    try std.testing.expectEqual(@as(u32, 720), bb2_desc.Height);
+    try std.testing.expectEqual(dxgi.DXGI_FORMAT.B8G8R8A8_UNORM, bb2_desc.Format);
+
+    // Legacy CreateSwapChain with IDXGIDevice* as pDevice also attaches backbuffer cleanly.
+    var legacy_desc = dxgi.DXGI_SWAP_CHAIN_DESC{
+        .BufferDesc = .{ .Width = 320, .Height = 240, .Format = .B8G8R8A8_UNORM },
+        .BufferCount = 2,
+        .Windowed = 1,
+    };
+    var sc2_raw: ?*anyopaque = null;
+    try std.testing.expectEqual(HResult.S_OK, fac.lpVtbl.CreateSwapChain(fac, dxgi_dev, &legacy_desc, &sc2_raw));
+    const sc2: *dxgi_swapchain.SwapChain = @ptrCast(@alignCast(sc2_raw.?));
+    defer _ = sc2.lpVtbl.Release(sc2);
+    var sc2_bb_raw: ?*anyopaque = null;
+    try std.testing.expectEqual(HResult.S_OK, sc2.lpVtbl.GetBuffer(sc2, 0, &abi.IID.ID3D11Texture2D, &sc2_bb_raw));
+    const sc2_bb: *res.Texture2D = @ptrCast(@alignCast(sc2_bb_raw.?));
+    defer _ = sc2_bb.lpVtbl.Release(sc2_bb);
+    try std.testing.expectEqual(@as(u32, 320), sc2_bb.desc.Width);
+}
+
+test "ID3D11Device1 / ID3D11DeviceContext1 QI and D3D11On12CreateDevice" {
+    var dev_raw: ?*anyopaque = null;
+    var ctx_raw: ?*anyopaque = null;
+    try std.testing.expectEqual(HResult.S_OK, createDeviceCommon(0, null, 0, &dev_raw, null, &ctx_raw));
+    const dev: *Device = @ptrCast(@alignCast(dev_raw.?));
+    const ctx: *Context = @ptrCast(@alignCast(ctx_raw.?));
+    defer _ = dev.lpVtbl.Release(dev);
+    defer _ = ctx.lpVtbl.Release(ctx);
+
+    var dev1_raw: ?*anyopaque = null;
+    try std.testing.expectEqual(HResult.S_OK, dev.lpVtbl.QueryInterface(dev, &abi.IID.ID3D11Device1, &dev1_raw));
+    const dev1: *Device = @ptrCast(@alignCast(dev1_raw.?));
+    defer _ = dev1.lpVtbl.Release(dev1);
+
+    var ctx1_raw: ?*anyopaque = null;
+    dev1.lpVtbl.GetImmediateContext1(dev1, &ctx1_raw);
+    try std.testing.expect(ctx1_raw != null);
+    const ctx1: *Context = @ptrCast(@alignCast(ctx1_raw.?));
+    defer _ = ctx1.lpVtbl.Release(ctx1);
+
+    var ctx1_qi: ?*anyopaque = null;
+    try std.testing.expectEqual(HResult.S_OK, ctx.lpVtbl.QueryInterface(ctx, &abi.IID.ID3D11DeviceContext1, &ctx1_qi));
+    try std.testing.expectEqual(@as(?*anyopaque, ctx), ctx1_qi);
+    _ = ctx.lpVtbl.Release(ctx1_qi.?);
+
+    const bdesc1 = d3d.D3D11_BLEND_DESC1{};
+    var bs1_raw: ?*anyopaque = null;
+    try std.testing.expectEqual(HResult.S_OK, dev1.lpVtbl.CreateBlendState1(dev1, &bdesc1, &bs1_raw));
+    const bs1: *res.StateObject = @ptrCast(@alignCast(bs1_raw.?));
+    defer _ = bs1.lpVtbl.Release(bs1);
+
+    const rdesc1 = d3d.D3D11_RASTERIZER_DESC1{};
+    var rs1_raw: ?*anyopaque = null;
+    try std.testing.expectEqual(HResult.S_OK, dev1.lpVtbl.CreateRasterizerState1(dev1, &rdesc1, &rs1_raw));
+    const rs1: *res.StateObject = @ptrCast(@alignCast(rs1_raw.?));
+    defer _ = rs1.lpVtbl.Release(rs1);
+
+    // D3D11On12CreateDevice cleanly returns E_NOINTERFACE (-2147467262) and nulls out-pointers.
+    var out_d: ?*anyopaque = dev_raw;
+    var out_c: ?*anyopaque = ctx_raw;
+    var out_fl: u32 = 0xB000;
+    const hr12 = createDeviceOn12Common(null, 0, null, 0, null, 0, 0, &out_d, &out_c, &out_fl);
+    try std.testing.expectEqual(@as(i32, -2147467262), hr12);
+    try std.testing.expectEqual(HResult.E_NOINTERFACE, hr12);
+    try std.testing.expectEqual(@as(?*anyopaque, null), out_d);
+    try std.testing.expectEqual(@as(?*anyopaque, null), out_c);
+    try std.testing.expectEqual(@as(u32, 0), out_fl);
 }

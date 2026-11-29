@@ -99,6 +99,10 @@ pub const Buffer = extern struct {
     desc: d3d.D3D11_BUFFER_DESC = .{},
     eviction_priority: u32 = 0,
     vk_buffer: vk.Buffer = vk.NULL_HANDLE,
+    vk_mem: vk.DeviceMemory = vk.NULL_HANDLE,
+    vk_mapped: ?[*]u8 = null,
+    vk_capacity: u64 = 0,
+    gpu_dirty: bool = true,
     data_ptr: ?[*]u8 = null,
     data_len: usize = 0,
 
@@ -212,6 +216,8 @@ pub const Texture2D = extern struct {
     clear_color: [4]f32 = .{ 0, 0, 0, 1 },
     clear_depth: f32 = 1.0,
     has_contents: bool = false,
+    gpu_dirty: bool = false,
+    cpu_stale: bool = false,
 
     pub fn create(desc_in: d3d.D3D11_TEXTURE2D_DESC, init_data: ?*const d3d.D3D11_SUBRESOURCE_DATA) ?*Texture2D {
         const self = std.heap.page_allocator.create(Texture2D) catch return null;
@@ -247,6 +253,7 @@ pub const Texture2D = extern struct {
             .data_ptr = mem.ptr,
             .data_len = mem.len,
             .has_contents = init_data != null,
+            .gpu_dirty = init_data != null,
         };
         return self;
     }
@@ -529,6 +536,7 @@ pub const StateObject = extern struct {
     depth_stencil_desc: d3d.D3D11_DEPTH_STENCIL_DESC = .{},
     rasterizer_desc: d3d.D3D11_RASTERIZER_DESC = .{},
     sampler_desc: d3d.D3D11_SAMPLER_DESC = .{},
+    vk_sampler: vk.Sampler = vk.NULL_HANDLE,
 
     pub fn create(kind: StateKind, state_hash: u64, element_count: u32) ?*StateObject {
         const self = std.heap.page_allocator.create(StateObject) catch return null;

@@ -65,6 +65,75 @@ comptime {
     abi.assertVtableSlot(IDXGISwapChain1Vtbl, "GetRotation", 28);
 }
 
+const D3D11Texture2DDescAbi = extern struct {
+    Width: u32 = 0,
+    Height: u32 = 0,
+    MipLevels: u32 = 1,
+    ArraySize: u32 = 1,
+    Format: dxgi.DXGI_FORMAT = .B8G8R8A8_UNORM,
+    SampleDesc: dxgi.DXGI_SAMPLE_DESC = .{},
+    Usage: u32 = 0, // DEFAULT
+    BindFlags: u32 = 0x20, // RENDER_TARGET
+    CPUAccessFlags: u32 = 0,
+    MiscFlags: u32 = 0,
+};
+
+const ComD3D11DeviceVtblView = extern struct {
+    QueryInterface: *const fn (*anyopaque, *const abi.Guid, *?*anyopaque) callconv(win_cc) i32,
+    AddRef: *const fn (*anyopaque) callconv(win_cc) u32,
+    Release: *const fn (*anyopaque) callconv(win_cc) u32,
+    _slot3: usize,
+    _slot4: usize,
+    CreateTexture2D: *const fn (*anyopaque, *const D3D11Texture2DDescAbi, ?*const anyopaque, ?*?*anyopaque) callconv(win_cc) i32,
+    _slots6_39: [34]usize,
+    GetImmediateContext: *const fn (*anyopaque, *?*anyopaque) callconv(win_cc) void,
+};
+
+const ComD3D11DeviceView = extern struct {
+    lpVtbl: *const ComD3D11DeviceVtblView,
+};
+
+const ComD3D11ContextVtblView = extern struct {
+    QueryInterface: *const fn (*anyopaque, *const abi.Guid, *?*anyopaque) callconv(win_cc) i32,
+    AddRef: *const fn (*anyopaque) callconv(win_cc) u32,
+    Release: *const fn (*anyopaque) callconv(win_cc) u32,
+    _slots3_110: [108]usize,
+    Flush: *const fn (*anyopaque) callconv(win_cc) void,
+};
+
+const ComD3D11ContextView = extern struct {
+    lpVtbl: *const ComD3D11ContextVtblView,
+};
+
+comptime {
+    if (@sizeOf(D3D11Texture2DDescAbi) != 44) @compileError("D3D11Texture2DDescAbi size mismatch");
+    abi.assertVtableSlot(ComD3D11DeviceVtblView, "CreateTexture2D", 5);
+    abi.assertVtableSlot(ComD3D11DeviceVtblView, "GetImmediateContext", 40);
+    abi.assertVtableSlot(ComD3D11ContextVtblView, "Flush", 111);
+}
+
+fn bridgePresentFlush(ctx_raw: ?*anyopaque, backbuf_raw: ?*anyopaque) void {
+    const p = ctx_raw orelse return;
+    const br: *abi.IBittersVulkanBridge = @ptrCast(@alignCast(p));
+    br.lpVtbl.FlushForPresent(br, backbuf_raw);
+}
+
+fn comDevicePresentFlush(ctx_raw: ?*anyopaque, _: ?*anyopaque) void {
+    const p = ctx_raw orelse return;
+    const du: *abi.IUnknown = @ptrCast(@alignCast(p));
+    var dev_raw: ?*anyopaque = null;
+    if (HResult.failed(du.lpVtbl.QueryInterface(du, &abi.IID.ID3D11Device, &dev_raw)) or dev_raw == null) return;
+    const dev: *ComD3D11DeviceView = @ptrCast(@alignCast(dev_raw.?));
+    defer _ = dev.lpVtbl.Release(dev);
+    var imm_raw: ?*anyopaque = null;
+    dev.lpVtbl.GetImmediateContext(dev, &imm_raw);
+    if (imm_raw) |ic| {
+        const ctx: *ComD3D11ContextView = @ptrCast(@alignCast(ic));
+        ctx.lpVtbl.Flush(ctx);
+        _ = ctx.lpVtbl.Release(ctx);
+    }
+}
+
 pub const SwapChain = extern struct {
     lpVtbl: *const IDXGISwapChain1Vtbl = &swapchain_vtbl,
     refs: abi.ComRefCount = .{},
@@ -73,6 +142,7 @@ pub const SwapChain = extern struct {
     parent_release: ?*const fn (*anyopaque) callconv(win_cc) u32 = null,
     parent_qi: ?*const fn (*anyopaque, *const abi.Guid, *?*anyopaque) callconv(win_cc) i32 = null,
     device_unk: ?*abi.IUnknown = null,
+    bridge: ?*abi.IBittersVulkanBridge = null,
     hwnd: ?*anyopaque = null,
     desc: dxgi.DXGI_SWAP_CHAIN_DESC = .{},
     desc1: dxgi.DXGI_SWAP_CHAIN_DESC1 = .{},
@@ -102,12 +172,19 @@ pub const SwapChain = extern struct {
     backbuffer_pixels_len: usize = 0,
     backbuffer_row_pitch: u32 = 0,
     backbuffer_is_rgba: bool = false,
+    present_flush_cb: ?*const fn (?*anyopaque, ?*anyopaque) void = null,
+    present_flush_ctx: ?*anyopaque = null,
     owns_vk_device: bool = false,
+
+    pub fn setPresentFlushHook(self: *SwapChain, cb: *const fn (?*anyopaque, ?*anyopaque) void, ctx: ?*anyopaque) void {
+        self.present_flush_cb = cb;
+        self.present_flush_ctx = ctx;
+    }
 
     pub fn attachBackbuffer(
         self: *SwapChain,
         tex_unk: *abi.IUnknown,
-        pixels: [*]const u8,
+        pixels: ?[*]const u8,
         len: usize,
         row_pitch: u32,
         is_rgba: bool,
@@ -119,6 +196,73 @@ pub const SwapChain = extern struct {
         self.backbuffer_pixels_len = len;
         self.backbuffer_row_pitch = row_pitch;
         self.backbuffer_is_rgba = is_rgba;
+    }
+
+    fn allocateBackbufferFromBridge(self: *SwapChain, br: *abi.IBittersVulkanBridge) void {
+        var info = abi.BittersBackbufferInfo{};
+        const hr = br.lpVtbl.CreateBackbufferTexture(
+            br,
+            self.desc1.Width,
+            self.desc1.Height,
+            @intFromEnum(self.desc1.Format),
+            @max(self.desc1.SampleDesc.Count, 1),
+            self.desc1.SampleDesc.Quality,
+            &info,
+        );
+        if (HResult.succeeded(hr)) {
+            if (info.texture_unk) |tex_unk| {
+                self.attachBackbuffer(
+                    tex_unk,
+                    info.pixels_ptr,
+                    info.pixels_len,
+                    info.row_pitch,
+                    info.is_rgba != 0,
+                );
+                _ = tex_unk.lpVtbl.Release(tex_unk);
+            }
+        }
+    }
+
+    fn allocateBackbufferViaComDevice(self: *SwapChain, du: *abi.IUnknown) void {
+        var dev_raw: ?*anyopaque = null;
+        if (HResult.failed(du.lpVtbl.QueryInterface(du, &abi.IID.ID3D11Device, &dev_raw)) or dev_raw == null) return;
+        const dev: *ComD3D11DeviceView = @ptrCast(@alignCast(dev_raw.?));
+        defer _ = dev.lpVtbl.Release(dev);
+
+        const tex_desc = D3D11Texture2DDescAbi{
+            .Width = self.desc1.Width,
+            .Height = self.desc1.Height,
+            .MipLevels = 1,
+            .ArraySize = 1,
+            .Format = self.desc1.Format,
+            .SampleDesc = .{
+                .Count = @max(self.desc1.SampleDesc.Count, 1),
+                .Quality = self.desc1.SampleDesc.Quality,
+            },
+            .Usage = 0,
+            .BindFlags = 0x20,
+        };
+        var tex_raw: ?*anyopaque = null;
+        if (HResult.succeeded(dev.lpVtbl.CreateTexture2D(dev, &tex_desc, null, &tex_raw)) and tex_raw != null) {
+            const tex_unk: *abi.IUnknown = @ptrCast(@alignCast(tex_raw.?));
+            const is_rgba = self.desc1.Format == .R8G8B8A8_UNORM or self.desc1.Format == .R8G8B8A8_UNORM_SRGB;
+            self.attachBackbuffer(tex_unk, null, 0, self.desc1.Width * 4, is_rgba);
+            _ = tex_unk.lpVtbl.Release(tex_unk);
+        }
+    }
+
+    fn initDeviceBackbuffer(self: *SwapChain) void {
+        const du = self.device_unk orelse return;
+        var bridge_raw: ?*anyopaque = null;
+        if (HResult.succeeded(du.lpVtbl.QueryInterface(du, &abi.IID.IBittersVulkanBridge, &bridge_raw)) and bridge_raw != null) {
+            const br: *abi.IBittersVulkanBridge = @ptrCast(@alignCast(bridge_raw.?));
+            self.bridge = br;
+            self.allocateBackbufferFromBridge(br);
+            self.setPresentFlushHook(bridgePresentFlush, br);
+            return;
+        }
+        self.allocateBackbufferViaComDevice(du);
+        self.setPresentFlushHook(comDevicePresentFlush, du);
     }
 
     pub fn create(
@@ -165,6 +309,7 @@ pub const SwapChain = extern struct {
             _ = du.lpVtbl.AddRef(du);
         }
 
+        ptr.initDeviceBackbuffer();
         ptr.initVulkanWsi(graphics_queue_family);
         return ptr;
     }
@@ -375,6 +520,7 @@ pub const SwapChain = extern struct {
                 }
             }
             if (self.backbuffer_unk) |bb| _ = bb.lpVtbl.Release(bb);
+            if (self.bridge) |br| _ = br.lpVtbl.Release(br);
             if (self.device_unk) |du| _ = du.lpVtbl.Release(du);
             if (self.parent_factory) |pf| {
                 if (self.parent_release) |rel| _ = rel(pf);
@@ -527,6 +673,10 @@ pub const SwapChain = extern struct {
         const self = fromOpaque(self_raw);
         _ = flags;
 
+        if (self.present_flush_cb) |cb| {
+            cb(self.present_flush_ctx, self.backbuffer_unk);
+        }
+
         if (self.vk_loader_ptr) |loader| {
             if (self.vk_device != null and self.vk_queue != null and self.vk_swapchain != vk.NULL_HANDLE) {
                 var img_idx: u32 = self.current_image_index;
@@ -606,6 +756,11 @@ pub const SwapChain = extern struct {
         if (new_format != .UNKNOWN) self.desc1.Format = new_format;
         self.desc1.Flags = flags;
         self.syncLegacyDesc();
+        if (self.bridge) |br| {
+            self.allocateBackbufferFromBridge(br);
+        } else if (self.device_unk) |du| {
+            if (self.backbuffer_unk != null) self.allocateBackbufferViaComDevice(du);
+        }
         self.recreateVkSwapchain(1);
         return HResult.S_OK;
     }
