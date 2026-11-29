@@ -5,7 +5,7 @@
 <h1 align="center">Bitters</h1>
 
 <p align="center">
-  <strong>Direct3D 8/9/10/11 &amp; DXGI to Vulkan 1.4 translation layer built from scratch in Zig for <a href="https://github.com/buntatoes/pisco">Pisco</a> and <a href="https://github.com/buntatoes/vodka">Vodka</a>.</strong>
+  <strong>Direct3D 8–12 &amp; DXGI to Vulkan 1.4 translation layer built from scratch in Zig for <a href="https://github.com/buntatoes/pisco">Pisco</a> and <a href="https://github.com/buntatoes/vodka">Vodka</a>.</strong>
 </p>
 
 <p align="center">
@@ -17,17 +17,14 @@
 
 ---
 
-> [!NOTE]
-> **Developer's Note:** I started this project simply because I enjoy building things—it was never intended for, nor expected to see, widespread adoption. I built it as a gamer as personal insurance in case Valve ever steps away from Proton or Linux gaming. Because Proton's GPL and licensing constraints are difficult to work around, this stack is meant to serve as a cleaner, faster alternative.
-
 ## Overview
 
-**Bitters** is a from-scratch implementation of **DXGI**, **Direct3D 11**, **Direct3D 10**, **Direct3D 9**, and **Direct3D 8** on top of **Vulkan 1.4** (`VK_KHR_dynamic_rendering`, `VK_KHR_synchronization2`, `VK_EXT_graphics_pipeline_library`, and timeline semaphores).
+**Bitters** is a from-scratch implementation of **DXGI**, **Direct3D 12** (`d3d12.dll` + `d3d12core.dll`), **Direct3D 11**, **Direct3D 10**, **Direct3D 9**, and **Direct3D 8** on top of **Vulkan 1.4** (`VK_KHR_dynamic_rendering`, `VK_KHR_synchronization2`, `VK_EXT_graphics_pipeline_library`, and timeline semaphores).
 
 Designed as the graphics translation layer for the **[Pisco](https://github.com/buntatoes/pisco)** compatibility stack alongside the **[Vodka](https://github.com/buntatoes/vodka)** standalone Windows runtime and the **[Tonic](https://github.com/buntatoes/tonic)** SAPI 5 speech engine, Bitters is authored completely from scratch in **Zig** under the **Apache License 2.0 (Apache-2.0)** — with zero third-party translation source copied from upstream projects.
 
 > [!IMPORTANT]
-> **Early-Alpha Development Status:** Bitters now includes from-scratch Vulkan 1.3/1.4 implementations for **DXGI** (`IDXGIFactory`–`6`, `IDXGISwapChain`), **Direct3D 11 / 11.1** (`d3d11.dll`), **Direct3D 10 / 10.1** (`d3d10core.dll`), **Direct3D 9 / 9Ex** (`d3d9.dll` with fixed-function FVF + programmable pipelines), **Direct3D 8** (`d3d8.dll`), and built-in **DXBC (SM 4.0–5.0)** and **DXSO (SM 1.x–3.0)** to **SPIR-V 1.6** shader compilers. It is under active bring-up for real-world games and is not yet ready for general daily-driver gaming. See [docs/ROADMAP.md](docs/ROADMAP.md) for current progress.
+> **Early-Alpha Development Status:** Bitters includes from-scratch Vulkan 1.3/1.4 implementations for **DXGI** (`IDXGIFactory`–`6`, `IDXGISwapChain`), **Direct3D 12** (`d3d12.dll` + `d3d12core.dll`), **Direct3D 11 / 11.1** (`d3d11.dll`), **Direct3D 10 / 10.1** (`d3d10core.dll`), **Direct3D 9 / 9Ex** (`d3d9.dll` with fixed-function FVF + programmable pipelines), **Direct3D 8** (`d3d8.dll`), and built-in **DXIL (SM 6.x)**, **DXBC (SM 4.0–5.1)**, and **DXSO (SM 1.x–3.0)** to **SPIR-V 1.6** shader compilers. It is under active bring-up for real-world games and is not yet ready for general daily-driver gaming. See [docs/ROADMAP.md](docs/ROADMAP.md) for current progress.
 
 > [!NOTE]
 > **Hardware Support Matrix:**
@@ -38,10 +35,11 @@ Designed as the graphics translation layer for the **[Pisco](https://github.com/
 
 ## Key Design Goals
 
-- **100% From-Scratch Zig Implementation**: Cross-compiles directly to Windows PE DLLs (`dxgi.dll`, `d3d11.dll`, `d3d10core.dll`, `d3d9.dll`, `d3d8.dll`) for `x86_64-windows`, `i386-windows`, and `aarch64-windows` using Zig's built-in cross-compiler — no MinGW/Meson container required.
+- **100% From-Scratch Zig Implementation**: Cross-compiles directly to Windows PE DLLs (`dxgi.dll`, `d3d12.dll`, `d3d12core.dll`, `d3d11.dll`, `d3d10core.dll`, `d3d9.dll`, `d3d8.dll`) for `x86_64-windows`, `i386-windows`, and `aarch64-windows` using Zig's built-in cross-compiler — no MinGW/Meson container required.
 - **Vulkan 1.4-First Backend**: Targets modern Vulkan 1.4 features natively (`vkCmdBeginRendering`, `vkCmdPipelineBarrier2`, dynamic state 3, timeline semaphores, buffer device address, and descriptor updates) to minimize CPU overhead and pipeline hitching.
-- **Built-In Shader Compiler**: Translates Direct3D bytecode (**DXBC** Shader Model 4.0–5.1 and **DXSO** Shader Model 1.1–3.0) directly into validated **SPIR-V 1.6** with zero external LLVM or glslang runtime dependencies.
-- **Inlined Graphics Spec & Frontend Modules**: Houses **Soju** (Vulkan 1.4 & SPIR-V 1.6 bindings/headers replacing `Vulkan-Headers` & `SPIRV-Headers`) and **Schnapps** (reserved future GLSL frontend replacing unused `glslang`) — see [docs/INLINED_SUBSYSTEMS.md](docs/INLINED_SUBSYSTEMS.md).
+- **Built-In Shader Compiler**: Translates Direct3D bytecode (**DXIL** Shader Model 6.x, **DXBC** Shader Model 4.0–5.1, and **DXSO** Shader Model 1.1–3.0) directly into validated **SPIR-V 1.6** with zero external LLVM or third-party shader compiler runtime dependencies.
+- **Inlined Graphics Spec & Frontend Modules**: Houses **Soju** (Vulkan 1.4 & SPIR-V 1.6 bindings/headers) and **Schnapps** (reserved future GLSL frontend) — see [docs/INLINED_SUBSYSTEMS.md](docs/INLINED_SUBSYSTEMS.md).
+- **Compartmentalized Per-Game Fixes (`src/game_fixes.zig`)**: Universal DXGI, Direct3D, SPIR-V, and Vulkan ABI fixes belong in core subsystems so every game benefits, while title-specific workarounds are isolated strictly by executable basename in `src/game_fixes.zig`.
 - **First-Class Vodka & Pisco Integration**: Built to pair seamlessly with Vodka's native Wayland WSI (`VK_KHR_win32_surface` → `VK_KHR_wayland_surface`) and dynamic Vulkan 1.4 dispatch bridge.
 
 ---
@@ -82,9 +80,10 @@ zig build test
 
 Bitters is the Direct3D/DXGI graphics layer of an Apache-2.0 Zig compatibility stack:
 
-- **[Pisco](https://github.com/buntatoes/pisco)** — Steam Play compatibility tool and zero-Python native Zig launcher/tooling.
+- **[Pisco](https://github.com/buntatoes/pisco)** — Steam Play compatibility tool, native Zig launcher/tooling, and inlined **Campari** / **Cask** / **Decant**.
 - **[Vodka](https://github.com/buntatoes/vodka)** — Standalone Windows compatibility runtime built from scratch in Zig and inline assembly.
 - **[Tonic](https://github.com/buntatoes/tonic)** — From-scratch SAPI 5 (`sapi.dll`) speech synthesis (Klatt formant TTS, optional host `libspeechd` bridge) & finite-grammar MFCC/DTW voice-command engine in Zig (early alpha).
+- **[Coupe](https://github.com/buntatoes/coupe)**, **[Potato](https://github.com/buntatoes/potato)**, & **[Tumbler](https://github.com/buntatoes/tumbler)** — Companion Apache-2.0 Zig SIMD math (`libgraphene-1.0`), XR 1.1 loader/bridge (`libopenxr_loader.so` + `vodkaopenxr`), and AV1 decoder (`libdav1d` C-ABI) libraries.
 
 ---
 
@@ -93,8 +92,8 @@ Bitters is the Direct3D/DXGI graphics layer of an Apache-2.0 Zig compatibility s
 - **Source Code (Apache-2.0)**: All source code in this repository is `Copyright (c) 2026 buntatoes` and licensed under the **Apache License, Version 2.0** — see [LICENSE](LICENSE).
 - **Name & Logo (All Rights Reserved)**: The **Bitters** name, wordmark, and logo (`assets/bitters-logo.png`) are `Copyright (c) 2026 buntatoes. All rights reserved.` The Apache-2.0 license does not grant trademark rights to use the Bitters name or logo except as required for reasonable and customary attribution.
 
-## Trademarks
+## Trademarks & Non-Affiliation
 
-- Vulkan and the Vulkan logo are registered trademarks of the Khronos Group Inc.
-- DirectX, Direct3D, DXGI, and Windows are trademarks or registered trademarks of Microsoft Corporation. AMD, Radeon, and Ryzen are trademarks of Advanced Micro Devices, Inc. NVIDIA and GeForce are trademarks of NVIDIA Corporation. Intel and Arc are trademarks of Intel Corporation. All other trademarks and product names are the property of their respective owners.
-- Bitters is an independent open-source project and is not affiliated with, endorsed by, or sponsored by the Khronos Group, Microsoft, AMD, NVIDIA, or Intel.
+- Vulkan, SPIR-V, and the Vulkan logo are trademarks or registered trademarks of The Khronos Group Inc.
+- DirectX, Direct3D, DXGI, and Windows are trademarks or registered trademarks of Microsoft Corporation. Steam, Steam Play, and Proton are trademarks or registered trademarks of Valve Corporation. AMD, Radeon, and Ryzen are trademarks of Advanced Micro Devices, Inc. NVIDIA and GeForce are trademarks of NVIDIA Corporation. Intel and Arc are trademarks of Intel Corporation. All other trademarks and product names are the property of their respective owners.
+- Bitters is an independent open-source project by `buntatoes` and is not affiliated with, endorsed by, or sponsored by The Khronos Group Inc., Microsoft Corporation, Valve Corporation, AMD, NVIDIA, or Intel.
