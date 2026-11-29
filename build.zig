@@ -11,6 +11,8 @@ const PeDllSpec = struct {
 
 const pe_dlls = [_]PeDllSpec{
     .{ .name = "dxgi", .src = "src/dxgi/dllmain.zig", .out_file = "dxgi.dll" },
+    .{ .name = "d3d12", .src = "src/d3d12/dllmain.zig", .out_file = "d3d12.dll" },
+    .{ .name = "d3d12core", .src = "src/d3d12/core_dllmain.zig", .out_file = "d3d12core.dll" },
     .{ .name = "d3d11", .src = "src/d3d11/dllmain.zig", .out_file = "d3d11.dll" },
     .{ .name = "d3d10core", .src = "src/d3d10/dllmain.zig", .out_file = "d3d10core.dll" },
     .{ .name = "d3d9", .src = "src/d3d9/dllmain.zig", .out_file = "d3d9.dll" },

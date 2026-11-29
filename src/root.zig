@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (c) 2026 buntatoes
 //
-// Bitters — Direct3D 8/9/10/11 & DXGI to Vulkan 1.4 translation layer written from scratch in Zig.
+// Bitters — Direct3D 8/9/10/11/12 & DXGI to Vulkan 1.4 translation layer written from scratch in Zig.
 
 const std = @import("std");
 
@@ -10,6 +10,7 @@ pub const simd = @import("simd/root.zig");
 pub const vk = @import("vk/root.zig");
 pub const shader = @import("shader/root.zig");
 pub const dxgi = @import("dxgi/root.zig");
+pub const d3d12 = @import("d3d12/root.zig");
 pub const d3d11 = @import("d3d11/root.zig");
 pub const d3d10 = @import("d3d10/root.zig");
 pub const d3d9 = @import("d3d9/root.zig");
@@ -47,6 +48,7 @@ pub fn isValidDxbcPrefix(bytes: []const u8) bool {
 test "Bitters core ABI constants, GUID equality, and DXBC header check" {
     std.testing.refAllDecls(@This());
     std.testing.refAllDecls(shader);
+    std.testing.refAllDecls(d3d12);
     std.testing.refAllDecls(d3d10);
     std.testing.refAllDecls(d3d9);
     std.testing.refAllDecls(d3d8);

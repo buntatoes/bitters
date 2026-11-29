@@ -267,14 +267,14 @@ pub fn generateFixedFuncPsSpirv(allocator: std.mem.Allocator, key: FvfKey) ![]u3
             .kind = .sampled_image_2d,
             .d3d_slot = 0,
             .set = 0,
-            .binding = ir.BindingBase.srv + 0,
+            .binding = ir.BindingBase.stageOffset(.fragment) + ir.BindingBase.srv + 0,
         });
         const samp_b: u32 = @intCast(mod.bindings.items.len);
         try mod.bindings.append(allocator, .{
             .kind = .sampler,
             .d3d_slot = 0,
             .set = 0,
-            .binding = ir.BindingBase.sampler + 0,
+            .binding = ir.BindingBase.stageOffset(.fragment) + ir.BindingBase.sampler + 0,
         });
 
         const uv4 = try mod.emit(allocator, blk, ir.Type.vec4f, .{ .load_input = .{ .io_index = in_uv_idx } });

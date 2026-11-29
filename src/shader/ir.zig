@@ -88,15 +88,18 @@ pub const DescriptorKind = enum {
 };
 
 /// Flat Vulkan descriptor set 0 binding layout bases:
-/// - b# (cbuffers):          0 .. 15
-/// - t# (SRVs / textures):  16 .. 143
-/// - s# (samplers):        144 .. 159
-/// - u# (UAVs):            160 .. 223
+/// - VS/CS: b# 0..15, t# 16..143, s# 144..159, u# 160..223
+/// - PS:    offset by +256 so VS and PS slots never collide in Set 0
 pub const BindingBase = struct {
     pub const cbuffer: u32 = 0;
     pub const srv: u32 = 16;
     pub const sampler: u32 = 144;
     pub const uav: u32 = 160;
+    pub const fragment_offset: u32 = 256;
+
+    pub fn stageOffset(stage: ShaderStage) u32 {
+        return if (stage == .fragment) fragment_offset else 0;
+    }
 };
 
 pub const DescriptorBinding = struct {
@@ -466,7 +469,8 @@ const LowerCtx = struct {
                 return @intCast(idx);
             }
         }
-        const binding_num: u32 = switch (kind) {
+        const stage_off = BindingBase.stageOffset(self.ir.stage);
+        const binding_num: u32 = stage_off + switch (kind) {
             .uniform_buffer => BindingBase.cbuffer + slot,
             .sampled_image_2d, .storage_buffer_ro => BindingBase.srv + slot,
             .sampler => BindingBase.sampler + slot,
@@ -505,6 +509,13 @@ const LowerCtx = struct {
         return z;
     }
 
+    fn applySwizzle(self: *LowerCtx, val: ValueId, sw: [4]u2) LowerError!ValueId {
+        if (sw[0] == 0 and sw[1] == 1 and sw[2] == 2 and sw[3] == 3) return val;
+        return self.ir.emit(self.allocator, self.cur_block, Type.vec4f, .{
+            .swizzle = .{ .src = val, .swizzle = sw, .out_count = 4 },
+        });
+    }
+
     fn readSourceVec4Raw(self: *LowerCtx, op: dxbc.Operand) LowerError!ValueId {
         var base: ValueId = switch (op.operand_type) {
             .temp => try self.readTemp(op.indices[0]),
@@ -521,6 +532,18 @@ const LowerCtx = struct {
                 } else if (io_ty.eql(Type.vec4i)) {
                     break :blk try self.ir.emit(self.allocator, self.cur_block, Type.vec4f, .{
                         .bitcast_vec4i_to_vec4f = loaded,
+                    });
+                } else if (io_ty.eql(Type.u32_ty)) {
+                    // Scalar u32 built-ins (SV_VertexID, SV_InstanceID) -> bitcast to f32 and splat to vec4f.
+                    const as_f = try self.ir.emit(self.allocator, self.cur_block, Type.f32_ty, .{
+                        .bitcast_u32_to_f32 = loaded,
+                    });
+                    break :blk try self.ir.emit(self.allocator, self.cur_block, Type.vec4f, .{
+                        .splat_f32_to_vec4 = as_f,
+                    });
+                } else if (io_ty.eql(Type.f32_ty)) {
+                    break :blk try self.ir.emit(self.allocator, self.cur_block, Type.vec4f, .{
+                        .splat_f32_to_vec4 = loaded,
                     });
                 }
                 break :blk loaded;
@@ -748,15 +771,20 @@ pub fn lowerDxbcToIr(allocator: std.mem.Allocator, mod: *const dxbc.DxbcModule) 
     var ir = IrModule{ .stage = stage };
     errdefer ir.deinit(allocator);
 
-    // Pre-register signature inputs and outputs.
-    var next_in_loc: u32 = 0;
+    // Pre-register signature inputs and outputs using exact DXBC register indices as Vulkan
+    // locations so VS outputs <-> PS inputs and InputLayout ISGN registers always match 1:1.
     for (mod.inputs) |el| {
         const builtin = mapBuiltin(stage, .input, el.system_value_type, el.semantic_name);
-        const loc = if (builtin == .none) blk: {
-            const l = next_in_loc;
-            next_in_loc += 1;
-            break :blk l;
-        } else 0;
+        // Deduplicate packed semantics sharing the same input register (e.g. v1.xy + v1.zw).
+        var exists = false;
+        for (ir.io_vars.items) |existing| {
+            if (existing.direction == .input and existing.register == el.register and existing.builtin == builtin) {
+                exists = true;
+                break;
+            }
+        }
+        if (exists) continue;
+        const loc: u32 = if (builtin == .none) el.register else 0;
         try ir.io_vars.append(allocator, .{
             .register = el.register,
             .direction = .input,
@@ -768,14 +796,22 @@ pub fn lowerDxbcToIr(allocator: std.mem.Allocator, mod: *const dxbc.DxbcModule) 
         });
     }
 
-    var next_out_loc: u32 = 0;
     for (mod.outputs) |el| {
         const builtin = mapBuiltin(stage, .output, el.system_value_type, el.semantic_name);
-        const loc = if (builtin == .none or builtin == .frag_color) blk: {
-            const l = if (builtin == .frag_color) el.semantic_index else next_out_loc;
-            next_out_loc += 1;
-            break :blk l;
-        } else 0;
+        var exists = false;
+        for (ir.io_vars.items) |existing| {
+            if (existing.direction == .output and existing.register == el.register and existing.builtin == builtin) {
+                exists = true;
+                break;
+            }
+        }
+        if (exists) continue;
+        const loc: u32 = if (builtin == .frag_color)
+            el.semantic_index
+        else if (builtin == .none)
+            el.register
+        else
+            0;
         try ir.io_vars.append(allocator, .{
             .register = el.register,
             .direction = .output,
@@ -1292,7 +1328,8 @@ pub fn lowerDxbcToIr(allocator: std.mem.Allocator, mod: *const dxbc.DxbcModule) 
                         .coord = coord,
                     },
                 });
-                try ctx.writeDest(inst.operands[0], sampled, inst.saturate);
+                const swizzled = try ctx.applySwizzle(sampled, inst.operands[2].swizzle);
+                try ctx.writeDest(inst.operands[0], swizzled, inst.saturate);
             },
             .sample_l => {
                 // sample_l dst, srcAddress, srcResource(t#), srcSampler(s#), srcLOD
@@ -1311,7 +1348,8 @@ pub fn lowerDxbcToIr(allocator: std.mem.Allocator, mod: *const dxbc.DxbcModule) 
                         .lod = lod,
                     },
                 });
-                try ctx.writeDest(inst.operands[0], sampled, inst.saturate);
+                const swizzled = try ctx.applySwizzle(sampled, inst.operands[2].swizzle);
+                try ctx.writeDest(inst.operands[0], swizzled, inst.saturate);
             },
             .sample_b => {
                 // sample_b dst, srcAddress, srcResource(t#), srcSampler(s#), srcLODBias
@@ -1330,7 +1368,8 @@ pub fn lowerDxbcToIr(allocator: std.mem.Allocator, mod: *const dxbc.DxbcModule) 
                         .bias = bias,
                     },
                 });
-                try ctx.writeDest(inst.operands[0], sampled, inst.saturate);
+                const swizzled = try ctx.applySwizzle(sampled, inst.operands[2].swizzle);
+                try ctx.writeDest(inst.operands[0], swizzled, inst.saturate);
             },
             .sample_d => {
                 // sample_d dst, srcAddress, srcResource(t#), srcSampler(s#), srcXDerivatives, srcYDerivatives
@@ -1357,7 +1396,8 @@ pub fn lowerDxbcToIr(allocator: std.mem.Allocator, mod: *const dxbc.DxbcModule) 
                         .ddy = ddy_v2,
                     },
                 });
-                try ctx.writeDest(inst.operands[0], sampled, inst.saturate);
+                const swizzled = try ctx.applySwizzle(sampled, inst.operands[2].swizzle);
+                try ctx.writeDest(inst.operands[0], swizzled, inst.saturate);
             },
             .sample_c, .sample_c_lz => {
                 // sample_c[_lz] dst, srcAddress, srcResource(t#), srcSampler(s#), srcReferenceValue
@@ -1403,7 +1443,8 @@ pub fn lowerDxbcToIr(allocator: std.mem.Allocator, mod: *const dxbc.DxbcModule) 
                         .lod = lod_i,
                     },
                 });
-                try ctx.writeDest(inst.operands[0], fetched, inst.saturate);
+                const swizzled = try ctx.applySwizzle(fetched, inst.operands[2].swizzle);
+                try ctx.writeDest(inst.operands[0], swizzled, inst.saturate);
             },
             .resinfo => {
                 // resinfo[_rcpFloat|_uint] dst, srcMipLevel, srcResource(t#)
@@ -1416,7 +1457,8 @@ pub fn lowerDxbcToIr(allocator: std.mem.Allocator, mod: *const dxbc.DxbcModule) 
                         .return_type = inst.resinfo_return_type,
                     },
                 });
-                try ctx.writeDest(inst.operands[0], info, inst.saturate);
+                const swizzled = try ctx.applySwizzle(info, inst.operands[2].swizzle);
+                try ctx.writeDest(inst.operands[0], swizzled, inst.saturate);
             },
             .ld_structured => {
                 // ld_structured dst, srcAddress(elem_idx), srcByteOffset, srcSRV/UAV(t# or u#)
@@ -1435,7 +1477,8 @@ pub fn lowerDxbcToIr(allocator: std.mem.Allocator, mod: *const dxbc.DxbcModule) 
                         .byte_offset = byte_off,
                     },
                 });
-                try ctx.writeDest(inst.operands[0], loaded, inst.saturate);
+                const swizzled = try ctx.applySwizzle(loaded, res_op.swizzle);
+                try ctx.writeDest(inst.operands[0], swizzled, inst.saturate);
             },
             .store_structured => {
                 // store_structured dstUAV(u#), dstAddress(elem_idx), dstByteOffset, srcValue
@@ -1469,7 +1512,8 @@ pub fn lowerDxbcToIr(allocator: std.mem.Allocator, mod: *const dxbc.DxbcModule) 
                         .byte_offset = byte_off,
                     },
                 });
-                try ctx.writeDest(inst.operands[0], loaded, inst.saturate);
+                const swizzled = try ctx.applySwizzle(loaded, res_op.swizzle);
+                try ctx.writeDest(inst.operands[0], swizzled, inst.saturate);
             },
             .store_raw => {
                 // store_raw dstUAV(u#), dstByteOffset, srcValue
@@ -2185,4 +2229,88 @@ test "IR lowering, constant folding, and dead-code elimination" {
         },
         else => return error.TestUnexpectedResult,
     }
+}
+
+test "IR lowering applies resource operand swizzle on sample_b" {
+    const allocator = std.testing.allocator;
+    var words: std.ArrayList(u32) = .empty;
+    defer words.deinit(allocator);
+
+    // dcl_temps 1
+    try words.append(allocator, dxbc.encodeOpcodeToken(.dcl_temps, 2, 0));
+    try words.append(allocator, 1);
+
+    // dcl_resource_texture2d t0
+    {
+        const s = words.items.len;
+        try words.append(allocator, 0);
+        try words.append(allocator, dxbc.encodeOperandToken(.resource, .zero, .mask, 0, 1, false));
+        try words.append(allocator, 0);
+        try words.append(allocator, 0x5555); // float4 return type
+        words.items[s] = dxbc.encodeOpcodeToken(.dcl_resource, @intCast(words.items.len - s), @intFromEnum(dxbc.ResourceDim.texture2d));
+    }
+    // dcl_sampler s0
+    {
+        const s = words.items.len;
+        try words.append(allocator, 0);
+        try words.append(allocator, dxbc.encodeOperandToken(.sampler, .zero, .mask, 0, 1, false));
+        try words.append(allocator, 0);
+        words.items[s] = dxbc.encodeOpcodeToken(.dcl_sampler, @intCast(words.items.len - s), 0);
+    }
+
+    // sample_b r0.xyzw, l(0.5,0.5,0,0), t0.yzxw, s0, l(0.0)
+    {
+        const s = words.items.len;
+        try words.append(allocator, 0);
+        try dxbc.appendDstReg(&words, allocator, .temp, 0, 0xF);
+        try dxbc.appendImm4f(&words, allocator, .{ 0.5, 0.5, 0.0, 0.0 });
+        try dxbc.appendSrcReg(&words, allocator, .resource, 0, dxbc.packSwizzle(1, 2, 0, 3), false, false);
+        try words.append(allocator, dxbc.encodeOperandToken(.sampler, .zero, .mask, 0, 1, false));
+        try words.append(allocator, 0);
+        try dxbc.appendImm4f(&words, allocator, .{ 0.0, 0.0, 0.0, 0.0 });
+        words.items[s] = dxbc.encodeOpcodeToken(.sample_b, @intCast(words.items.len - s), 0);
+    }
+
+    // mov o0, r0
+    {
+        const s = words.items.len;
+        try words.append(allocator, 0);
+        try dxbc.appendDstReg(&words, allocator, .output, 0, 0xF);
+        try dxbc.appendSrcReg(&words, allocator, .temp, 0, dxbc.SWIZZLE_XYZW, false, false);
+        words.items[s] = dxbc.encodeOpcodeToken(.mov, @intCast(words.items.len - s), 0);
+    }
+    try words.append(allocator, dxbc.encodeOpcodeToken(.ret, 1, 0));
+
+    const bin = try dxbc.buildTestDxbc(
+        allocator,
+        .pixel,
+        5,
+        0,
+        &.{},
+        &.{.{ .semantic_name = "SV_Target", .system_value_type = .target, .register = 0 }},
+        words.items,
+    );
+    defer allocator.free(bin);
+
+    var mod = try dxbc.decodeModule(allocator, bin);
+    defer mod.deinit(allocator);
+
+    var ir_mod = try lowerDxbcToIr(allocator, &mod);
+    defer ir_mod.deinit(allocator);
+
+    var saw_sample_bias = false;
+    var saw_res_swizzle = false;
+    for (ir_mod.blocks.items[0].insts.items) |vid| {
+        switch (ir_mod.values.items[vid].op) {
+            .sample_2d_bias => saw_sample_bias = true,
+            .swizzle => |sw| {
+                if (sw.out_count == 4 and sw.swizzle[0] == 1 and sw.swizzle[1] == 2 and sw.swizzle[2] == 0 and sw.swizzle[3] == 3) {
+                    saw_res_swizzle = true;
+                }
+            },
+            else => {},
+        }
+    }
+    try std.testing.expect(saw_sample_bias);
+    try std.testing.expect(saw_res_swizzle);
 }

@@ -432,13 +432,45 @@ pub const SwapChain = extern struct {
         const present_mode = vk_loader.choosePresentMode(available_modes[0..mode_count], sync_interval, allow_tearing);
 
         const vk_fmt = dxgi.toVkFormat(self.desc1.Format);
-        const chosen_fmt: vk.Format = if (vk_fmt == .undefined) .b8g8r8a8_unorm else vk_fmt;
+        var chosen_fmt: vk.Format = if (vk_fmt == .undefined) .b8g8r8a8_unorm else vk_fmt;
+        var chosen_cs: vk.ColorSpaceKHR = .srgb_nonlinear_khr;
+        if (self.vk_phys_dev) |phys| {
+            if (loader.vkGetPhysicalDeviceSurfaceFormatsKHR) |get_fmts| {
+                var fmt_count: u32 = 0;
+                if (get_fmts(phys, self.vk_surface, &fmt_count, null) == .success and fmt_count > 0) {
+                    var surf_fmts: [16]vk.SurfaceFormatKHR = undefined;
+                    var cap: u32 = @min(fmt_count, 16);
+                    if (get_fmts(phys, self.vk_surface, &cap, &surf_fmts) == .success and cap > 0) {
+                        var matched = false;
+                        for (surf_fmts[0..cap]) |sf| {
+                            if (sf.format == chosen_fmt) {
+                                chosen_cs = sf.colorSpace;
+                                matched = true;
+                                break;
+                            }
+                        }
+                        if (!matched) {
+                            // Prefer B8G8R8A8_UNORM or R8G8B8A8_UNORM so upload swizzle is exact.
+                            chosen_fmt = surf_fmts[0].format;
+                            chosen_cs = surf_fmts[0].colorSpace;
+                            for (surf_fmts[0..cap]) |sf| {
+                                if (sf.format == .b8g8r8a8_unorm or sf.format == .r8g8b8a8_unorm) {
+                                    chosen_fmt = sf.format;
+                                    chosen_cs = sf.colorSpace;
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
         self.vk_swapchain_fmt = chosen_fmt;
         const sci = vk.SwapchainCreateInfoKHR{
             .surface = self.vk_surface,
             .minImageCount = @max(self.desc1.BufferCount, 2),
             .imageFormat = chosen_fmt,
-            .imageColorSpace = .srgb_nonlinear_khr,
+            .imageColorSpace = chosen_cs,
             .imageExtent = .{ .width = self.desc1.Width, .height = self.desc1.Height },
             .imageArrayLayers = 1,
             .imageUsage = vk.ImageUsageFlags.COLOR_ATTACHMENT | vk.ImageUsageFlags.TRANSFER_DST | vk.ImageUsageFlags.TRANSFER_SRC,

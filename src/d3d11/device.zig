@@ -14,6 +14,7 @@ const dxgi_swapchain = @import("../dxgi/swapchain.zig");
 const d3d = @import("types.zig");
 const res = @import("resources.zig");
 const executor = @import("executor.zig");
+const trace = @import("trace.zig");
 
 const win_cc = abi.win_cc;
 const HResult = abi.HResult;
@@ -163,7 +164,13 @@ pub const Context = extern struct {
     ib_format: dxgi.DXGI_FORMAT = .R16_UINT,
     ib_offset: u32 = 0,
     bound_vs_cbs: [executor.MAX_BOUND_CBS]?*res.Buffer = @splat(null),
+    bound_vs_cb_offsets: [executor.MAX_BOUND_CBS]u32 = @splat(0),
+    bound_vs_cb_ranges: [executor.MAX_BOUND_CBS]u32 = @splat(0),
     bound_ps_cbs: [executor.MAX_BOUND_CBS]?*res.Buffer = @splat(null),
+    bound_ps_cb_offsets: [executor.MAX_BOUND_CBS]u32 = @splat(0),
+    bound_ps_cb_ranges: [executor.MAX_BOUND_CBS]u32 = @splat(0),
+    bound_vs_srvs: [executor.MAX_BOUND_SRVS]?*res.View = @splat(null),
+    bound_vs_samplers: [executor.MAX_BOUND_SRVS]?*res.StateObject = @splat(null),
     bound_ps_srvs: [executor.MAX_BOUND_SRVS]?*res.View = @splat(null),
     bound_ps_samplers: [executor.MAX_BOUND_SRVS]?*res.StateObject = @splat(null),
     draw_calls: u64 = 0,
@@ -228,6 +235,24 @@ pub const Context = extern struct {
             const slot = start_slot + i;
             if (slot >= executor.MAX_BOUND_CBS) break;
             self.bound_vs_cbs[slot] = if (buffers) |arr| (if (arr[i]) |p| @ptrCast(@alignCast(p)) else null) else null;
+            self.bound_vs_cb_offsets[slot] = 0;
+            self.bound_vs_cb_ranges[slot] = 0;
+        }
+    }
+    fn vsSetShaderResources(self_raw: *anyopaque, start_slot: u32, num_views: u32, views: ?[*]const ?*anyopaque) callconv(win_cc) void {
+        const self = fromOpaque(self_raw);
+        for (0..num_views) |i| {
+            const slot = start_slot + i;
+            if (slot >= executor.MAX_BOUND_SRVS) break;
+            self.bound_vs_srvs[slot] = if (views) |arr| (if (arr[i]) |p| @ptrCast(@alignCast(p)) else null) else null;
+        }
+    }
+    fn vsSetSamplers(self_raw: *anyopaque, start_slot: u32, num_samplers: u32, samplers: ?[*]const ?*anyopaque) callconv(win_cc) void {
+        const self = fromOpaque(self_raw);
+        for (0..num_samplers) |i| {
+            const slot = start_slot + i;
+            if (slot >= executor.MAX_BOUND_SRVS) break;
+            self.bound_vs_samplers[slot] = if (samplers) |arr| (if (arr[i]) |p| @ptrCast(@alignCast(p)) else null) else null;
         }
     }
     fn psSetShaderResources(self_raw: *anyopaque, start_slot: u32, num_views: u32, views: ?[*]const ?*anyopaque) callconv(win_cc) void {
@@ -265,7 +290,12 @@ pub const Context = extern struct {
         self.draw_calls += 1;
         const vs = self.bound_vs orelse return;
         const ps = self.bound_ps orelse return;
-        if (vs.spirvWords().len == 0 or ps.spirvWords().len == 0) return;
+        if (vs.spirvWords().len == 0 or ps.spirvWords().len == 0) {
+            if (self.draw_calls <= 20) {
+                trace.log("bitters-draw: skipped #{d} empty spirv vs={d} ps={d}\n", .{ self.draw_calls, vs.spirvWords().len, ps.spirvWords().len });
+            }
+            return;
+        }
 
         const rtv = self.bound_rtvs[0] orelse return;
         const rtv_res = rtv.resource orelse return;
@@ -303,10 +333,17 @@ pub const Context = extern struct {
             .ib_format = self.ib_format,
             .ib_offset = self.ib_offset,
             .vs_cbs = self.bound_vs_cbs,
+            .vs_cb_offsets = self.bound_vs_cb_offsets,
+            .vs_cb_ranges = self.bound_vs_cb_ranges,
             .ps_cbs = self.bound_ps_cbs,
+            .ps_cb_offsets = self.bound_ps_cb_offsets,
+            .ps_cb_ranges = self.bound_ps_cb_ranges,
+            .vs_srvs = self.bound_vs_srvs,
+            .vs_samplers = self.bound_vs_samplers,
             .ps_srvs = self.bound_ps_srvs,
             .ps_samplers = self.bound_ps_samplers,
             .rtv_tex = rtv_tex,
+            .rtv_view = rtv,
             .dsv_tex = dsv_tex,
             .rasterizer = self.bound_rs,
             .depth_stencil = self.bound_ds,
@@ -316,7 +353,13 @@ pub const Context = extern struct {
         };
         if (gpu.recordDraw(&draw_state)) {
             self.gpu_draws_executed += 1;
-        } else |_| {}
+        } else |err| {
+            if (self.draw_calls <= 30 or (self.draw_calls % 200) == 0) {
+                trace.log("bitters-draw: recordDraw #{d} FAILED err={s} rt={d}x{d} fmt={d} cnt={d} idx={d}\n", .{
+                    self.draw_calls, @errorName(err), rtv_tex.desc.Width, rtv_tex.desc.Height, @intFromEnum(rtv_tex.desc.Format), count, @as(u32, if (indexed) 1 else 0),
+                });
+            }
+        }
     }
 
     fn drawIndexed(self_raw: *anyopaque, index_count: u32, start_index: u32, base_vertex: i32) callconv(win_cc) void {
@@ -397,6 +440,8 @@ pub const Context = extern struct {
             const slot = start_slot + i;
             if (slot >= executor.MAX_BOUND_CBS) break;
             self.bound_ps_cbs[slot] = if (buffers) |arr| (if (arr[i]) |p| @ptrCast(@alignCast(p)) else null) else null;
+            self.bound_ps_cb_offsets[slot] = 0;
+            self.bound_ps_cb_ranges[slot] = 0;
         }
     }
     fn iaSetInputLayout(self_raw: *anyopaque, il: ?*anyopaque) callconv(win_cc) void {
@@ -470,12 +515,21 @@ pub const Context = extern struct {
             tex.pending_clear = true;
             tex.clear_color = color.*;
             tex.has_contents = true;
-            if (tex.desc.Format == .R8G8B8A8_UNORM or tex.desc.Format == .B8G8R8A8_UNORM) {
+            tex.cpu_stale = false;
+            if ((g_present_trace_n == 0 or g_present_trace_n == 200) and trace.enabled()) {
+                trace.log("bitters-f{d}-clear: rt={d}x{d} fmt={d} rgba=({d:.2},{d:.2},{d:.2},{d:.2})\n", .{
+                    g_present_trace_n, tex.desc.Width, tex.desc.Height, @intFromEnum(tex.desc.Format), color[0], color[1], color[2], color[3],
+                });
+            }
+            if (tex.desc.Format == .R8G8B8A8_UNORM or tex.desc.Format == .R8G8B8A8_UNORM_SRGB or tex.desc.Format == .R8G8B8A8_TYPELESS or
+                tex.desc.Format == .B8G8R8A8_UNORM or tex.desc.Format == .B8G8R8A8_UNORM_SRGB or tex.desc.Format == .B8G8R8A8_TYPELESS)
+            {
                 const r: u8 = @intFromFloat(std.math.clamp(color[0], 0.0, 1.0) * 255.0);
                 const g: u8 = @intFromFloat(std.math.clamp(color[1], 0.0, 1.0) * 255.0);
                 const b: u8 = @intFromFloat(std.math.clamp(color[2], 0.0, 1.0) * 255.0);
                 const a: u8 = @intFromFloat(std.math.clamp(color[3], 0.0, 1.0) * 255.0);
-                const px: [4]u8 = if (tex.desc.Format == .B8G8R8A8_UNORM) .{ b, g, r, a } else .{ r, g, b, a };
+                const is_bgra = tex.desc.Format == .B8G8R8A8_UNORM or tex.desc.Format == .B8G8R8A8_UNORM_SRGB or tex.desc.Format == .B8G8R8A8_TYPELESS;
+                const px: [4]u8 = if (is_bgra) .{ b, g, r, a } else .{ r, g, b, a };
                 const buf = tex.slice();
                 var i: usize = 0;
                 while (i + 4 <= buf.len) : (i += 4) {
@@ -627,12 +681,12 @@ pub const Context = extern struct {
     fn copySubresourceRegion(
         self_raw: *anyopaque,
         dst_raw: ?*anyopaque,
-        _: u32,
+        dst_sub: u32,
         dst_x: u32,
         dst_y: u32,
         _: u32,
         src_raw: ?*anyopaque,
-        _: u32,
+        src_sub: u32,
         src_box: ?*const d3d.D3D11_BOX,
     ) callconv(win_cc) void {
         const self = fromOpaque(self_raw);
@@ -642,6 +696,7 @@ pub const Context = extern struct {
         const dh: *const Header = @ptrCast(@alignCast(d));
         const sh: *const Header = @ptrCast(@alignCast(s));
         if (dh.tag == .texture2d and sh.tag == .texture2d) {
+            if (dst_sub != 0 or src_sub != 0) return;
             const dt: *res.Texture2D = @ptrCast(@alignCast(d));
             const st: *res.Texture2D = @ptrCast(@alignCast(s));
             if (st.cpu_stale) {
@@ -652,21 +707,30 @@ pub const Context = extern struct {
                     }
                 }
             }
-            const bpp = d3d.formatBytesPerPixel(dt.desc.Format);
+            const layout = d3d.formatRowPitchAndRows(dt.desc.Format, dt.desc.Width, dt.desc.Height);
+            const bdim: u32 = layout.block_dim;
+            const elem_bytes: usize = if (bdim > 1) d3d.formatBlockBytes(dt.desc.Format) else d3d.formatBytesPerPixel(dt.desc.Format);
             const sx: u32 = if (src_box) |b| b.left else 0;
             const sy: u32 = if (src_box) |b| b.top else 0;
             const sw: u32 = if (src_box) |b| (if (b.right > b.left) b.right - b.left else 0) else st.desc.Width;
             const sh_h: u32 = if (src_box) |b| (if (b.bottom > b.top) b.bottom - b.top else 0) else st.desc.Height;
             const copy_w = @min(sw, if (dt.desc.Width > dst_x) dt.desc.Width - dst_x else 0);
             const copy_h = @min(sh_h, if (dt.desc.Height > dst_y) dt.desc.Height - dst_y else 0);
-            const row_bytes = @as(usize, copy_w) * bpp;
-            for (0..copy_h) |y| {
-                const s_off = (@as(usize, sy + @as(u32, @intCast(y))) * st.row_pitch) + @as(usize, sx) * bpp;
-                const d_off = (@as(usize, dst_y + @as(u32, @intCast(y))) * dt.row_pitch) + @as(usize, dst_x) * bpp;
+            if (copy_w == 0 or copy_h == 0) return;
+            const copy_layout = d3d.formatRowPitchAndRows(dt.desc.Format, copy_w, copy_h);
+            const row_bytes = copy_layout.row_pitch;
+            const sx_off = @as(usize, sx / bdim) * elem_bytes;
+            const dx_off = @as(usize, dst_x / bdim) * elem_bytes;
+            const sy_row = sy / bdim;
+            const dy_row = dst_y / bdim;
+            for (0..copy_layout.row_count) |y| {
+                const s_off = (@as(usize, sy_row) + y) * st.row_pitch + sx_off;
+                const d_off = (@as(usize, dy_row) + y) * dt.row_pitch + dx_off;
                 if (s_off + row_bytes <= st.slice().len and d_off + row_bytes <= dt.slice().len) {
                     @memcpy(dt.slice()[d_off..][0..row_bytes], st.slice()[s_off..][0..row_bytes]);
                 }
             }
+            dt.pending_clear = false;
             dt.has_contents = true;
             dt.gpu_dirty = true;
             dt.cpu_stale = false;
@@ -738,20 +802,34 @@ pub const Context = extern struct {
         start_slot: u32,
         num_buffers: u32,
         buffers: ?[*]const ?*anyopaque,
-        _: ?[*]const u32,
-        _: ?[*]const u32,
+        first_constants: ?[*]const u32,
+        num_constants: ?[*]const u32,
     ) callconv(win_cc) void {
-        vsSetConstantBuffers(self_raw, start_slot, num_buffers, buffers);
+        const self = fromOpaque(self_raw);
+        for (0..num_buffers) |i| {
+            const slot = start_slot + i;
+            if (slot >= executor.MAX_BOUND_CBS) break;
+            self.bound_vs_cbs[slot] = if (buffers) |arr| (if (arr[i]) |p| @ptrCast(@alignCast(p)) else null) else null;
+            self.bound_vs_cb_offsets[slot] = if (first_constants) |fc| fc[i] *| 16 else 0;
+            self.bound_vs_cb_ranges[slot] = if (num_constants) |nc| nc[i] *| 16 else 0;
+        }
     }
     fn psSetConstantBuffers1(
         self_raw: *anyopaque,
         start_slot: u32,
         num_buffers: u32,
         buffers: ?[*]const ?*anyopaque,
-        _: ?[*]const u32,
-        _: ?[*]const u32,
+        first_constants: ?[*]const u32,
+        num_constants: ?[*]const u32,
     ) callconv(win_cc) void {
-        psSetConstantBuffers(self_raw, start_slot, num_buffers, buffers);
+        const self = fromOpaque(self_raw);
+        for (0..num_buffers) |i| {
+            const slot = start_slot + i;
+            if (slot >= executor.MAX_BOUND_CBS) break;
+            self.bound_ps_cbs[slot] = if (buffers) |arr| (if (arr[i]) |p| @ptrCast(@alignCast(p)) else null) else null;
+            self.bound_ps_cb_offsets[slot] = if (first_constants) |fc| fc[i] *| 16 else 0;
+            self.bound_ps_cb_ranges[slot] = if (num_constants) |nc| nc[i] *| 16 else 0;
+        }
     }
     fn noopSetConstantBuffers1(
         _: *anyopaque,
@@ -811,8 +889,8 @@ pub const ContextVtbl = extern struct {
     GSSetConstantBuffers: *const fn (*anyopaque, usize, usize, usize) callconv(win_cc) void,
     GSSetShader: *const fn (*anyopaque, usize, usize, usize) callconv(win_cc) void,
     IASetPrimitiveTopology: *const fn (*anyopaque, d3d.D3D_PRIMITIVE_TOPOLOGY) callconv(win_cc) void,
-    VSSetShaderResources: *const fn (*anyopaque, usize, usize, usize) callconv(win_cc) void,
-    VSSetSamplers: *const fn (*anyopaque, usize, usize, usize) callconv(win_cc) void,
+    VSSetShaderResources: *const fn (*anyopaque, u32, u32, ?[*]const ?*anyopaque) callconv(win_cc) void,
+    VSSetSamplers: *const fn (*anyopaque, u32, u32, ?[*]const ?*anyopaque) callconv(win_cc) void,
     Begin: *const fn (*anyopaque, usize) callconv(win_cc) void,
     End: *const fn (*anyopaque, usize) callconv(win_cc) void,
     GetData: *const fn (*anyopaque, ?*anyopaque, ?*anyopaque, u32, u32) callconv(win_cc) i32,
@@ -976,8 +1054,8 @@ const context_vtbl = ContextVtbl{
     .GSSetConstantBuffers = Context.noopArgs3,
     .GSSetShader = Context.noopArgs3,
     .IASetPrimitiveTopology = Context.iaSetPrimitiveTopology,
-    .VSSetShaderResources = Context.noopArgs3,
-    .VSSetSamplers = Context.noopArgs3,
+    .VSSetShaderResources = Context.vsSetShaderResources,
+    .VSSetSamplers = Context.vsSetSamplers,
     .Begin = Context.noopArgs1,
     .End = Context.noopArgs1,
     .GetData = Context.noopGetData,
@@ -1236,7 +1314,7 @@ pub const VulkanBridgeSub = extern struct {
             out_info.* = .{};
             return HResult.E_OUTOFMEMORY;
         };
-        const is_rgba = bb.desc.Format == .R8G8B8A8_UNORM or bb.desc.Format == .R8G8B8A8_UNORM_SRGB;
+        const is_rgba = bb.desc.Format == .R8G8B8A8_UNORM or bb.desc.Format == .R8G8B8A8_UNORM_SRGB or bb.desc.Format == .R8G8B8A8_TYPELESS;
         out_info.* = .{
             .texture_unk = @ptrCast(bb),
             .pixels_ptr = bb.slice().ptr,
@@ -1430,7 +1508,7 @@ pub const Device = extern struct {
         out.?.* = v;
         return HResult.S_OK;
     }
-    fn createInputLayout(_: *anyopaque, elems: ?[*]const d3d.D3D11_INPUT_ELEMENT_DESC, count: u32, _: ?*const anyopaque, _: usize, out: ?*?*anyopaque) callconv(win_cc) i32 {
+    fn createInputLayout(_: *anyopaque, elems: ?[*]const d3d.D3D11_INPUT_ELEMENT_DESC, count: u32, sig_ptr: ?*const anyopaque, sig_len: usize, out: ?*?*anyopaque) callconv(win_cc) i32 {
         if (out == null) return HResult.S_FALSE;
         var h: u64 = count;
         if (elems) |arr| {
@@ -1438,7 +1516,15 @@ pub const Device = extern struct {
                 h ^= simd_hash.hashStateStruct(d3d.D3D11_INPUT_ELEMENT_DESC, &arr[i]);
             }
         }
-        const il = res.StateObject.createInputLayout(h, elems, count) orelse return HResult.E_OUTOFMEMORY;
+        const sig_slice: ?[]const u8 = if (sig_ptr) |p|
+            (if (sig_len > 0) @as([*]const u8, @ptrCast(p))[0..sig_len] else null)
+        else
+            null;
+        if (sig_slice) |sb| {
+            const key = simd_hash.hashBytecodeBlake3(sb);
+            h ^= std.mem.readInt(u64, key[0..8], .little);
+        }
+        const il = res.StateObject.createInputLayout(h, elems, count, sig_slice) orelse return HResult.E_OUTOFMEMORY;
         out.?.* = il;
         return HResult.S_OK;
     }
@@ -1734,16 +1820,55 @@ pub fn createDeviceOn12Common(
     return HResult.E_NOINTERFACE;
 }
 
+var g_present_trace_n: u64 = 0;
+
 fn onSwapChainBeforePresent(dev_raw: ?*anyopaque, backbuf_raw: ?*anyopaque) void {
     const dp = dev_raw orelse return;
     const dev: *Device = @ptrCast(@alignCast(dp));
     const gp = dev.gpu_dev orelse return;
     const gpu: *executor.GpuDevice = @ptrCast(@alignCast(gp));
+    g_present_trace_n += 1;
+    const dc: u64 = if (dev.immediate_ctx) |c| c.draw_calls else 0;
+    const gdc: u64 = if (dev.immediate_ctx) |c| c.gpu_draws_executed else 0;
+    const cc: u64 = if (dev.immediate_ctx) |c| c.clear_calls else 0;
     if (backbuf_raw) |bb_p| {
         const bb: *res.Texture2D = @ptrCast(@alignCast(bb_p));
         if (bb.cpu_stale) {
             gpu.readbackTextureToCpu(bb);
+            if (trace.enabled() and (g_present_trace_n <= 5 or g_present_trace_n == 200 or g_present_trace_n == 240 or (g_present_trace_n % 60) == 0)) {
+                const s = bb.slice();
+                const w = bb.desc.Width;
+                const h = bb.desc.Height;
+                const p0: [4]u8 = if (s.len >= 4) s[0..4].* else .{ 0, 0, 0, 0 };
+                const mid = (@as(usize, h / 2) * bb.row_pitch) + @as(usize, w / 2) * 4;
+                const pm: [4]u8 = if (mid + 4 <= s.len) s[mid..][0..4].* else .{ 0, 0, 0, 0 };
+                var max_r: u8 = 0;
+                var max_g: u8 = 0;
+                var max_b: u8 = 0;
+                var lit_px: u32 = 0;
+                var off: usize = 0;
+                while (off + 4 <= s.len) : (off += 16) {
+                    const r = s[off];
+                    const g = s[off + 1];
+                    const b = s[off + 2];
+                    if (r > max_r) max_r = r;
+                    if (g > max_g) max_g = g;
+                    if (b > max_b) max_b = b;
+                    if (r > 16 or g > 16 or b > 16) lit_px += 1;
+                }
+                trace.log("bitters-present #{d}: fmt={d} draws={d} gpu={d} tl=({d},{d},{d},{d}) mid=({d},{d},{d},{d}) max=({d},{d},{d}) lit={d}\n", .{
+                    g_present_trace_n, @intFromEnum(bb.desc.Format), dc, gdc, p0[0], p0[1], p0[2], p0[3], pm[0], pm[1], pm[2], pm[3], max_r, max_g, max_b, lit_px,
+                });
+            }
             return;
+        }
+        if (g_present_trace_n <= 5 or (g_present_trace_n % 60) == 0) {
+            const s = bb.slice();
+            const mid = (s.len / 8) * 4;
+            const px: [4]u8 = if (mid + 4 <= s.len) s[mid..][0..4].* else .{ 0, 0, 0, 0 };
+            trace.log("bitters-present #{d}: NO_STALE draws={d} gpu_draws={d} clears={d} mid_px=({d},{d},{d},{d})\n", .{
+                g_present_trace_n, dc, gdc, cc, px[0], px[1], px[2], px[3],
+            });
         }
     }
     if (gpu.frame_active) gpu.flushFrame();

@@ -646,7 +646,8 @@ const LowerCtx = struct {
                 return @intCast(idx);
             }
         }
-        const binding_num: u32 = switch (kind) {
+        const stage_off = ir.BindingBase.stageOffset(self.ir_mod.stage);
+        const binding_num: u32 = stage_off + switch (kind) {
             .uniform_buffer => ir.BindingBase.cbuffer + slot,
             .sampled_image_2d, .storage_buffer_ro => ir.BindingBase.srv + slot,
             .sampler => ir.BindingBase.sampler + slot,

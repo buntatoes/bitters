@@ -2620,7 +2620,7 @@ pub const Device9 = extern struct {
         state.vs_cbs[0] = if (self.vs != null) self.vs_cb0 else self.ff_cb0;
         state.ps_cbs[0] = if (self.ps != null) self.ps_cb0 else null;
 
-        for (0..executor.MAX_BOUND_SRVS) |slot| {
+        for (0..@min(self.textures.len, executor.MAX_BOUND_SRVS)) |slot| {
             if (self.textures[slot]) |tex| {
                 state.ps_srvs[slot] = tex.srv;
                 state.ps_samplers[slot] = self.ensureSamplerObj(slot);

@@ -9,6 +9,7 @@ const simd_hash = @import("../simd/hash.zig");
 const shader_compiler = @import("../shader/root.zig");
 const vk = @import("../vk/types.zig");
 const d3d = @import("types.zig");
+const trace = @import("trace.zig");
 
 const win_cc = abi.win_cc;
 const HResult = abi.HResult;
@@ -251,6 +252,7 @@ pub const Texture2D = extern struct {
     vk_image: vk.Image = vk.NULL_HANDLE,
     vk_mem: vk.DeviceMemory = vk.NULL_HANDLE,
     vk_view: vk.ImageView = vk.NULL_HANDLE,
+    vk_fmt: vk.Format = .undefined,
     vk_layout: vk.ImageLayout = .undefined,
     data_ptr: ?[*]u8 = null,
     data_len: usize = 0,
@@ -511,6 +513,8 @@ pub const View = extern struct {
     dsv_desc: d3d.D3D11_DEPTH_STENCIL_VIEW_DESC = .{},
     srv_desc: d3d.D3D11_SHADER_RESOURCE_VIEW_DESC = .{},
     uav_desc: d3d.D3D11_UNORDERED_ACCESS_VIEW_DESC = .{},
+    vk_view: vk.ImageView = vk.NULL_HANDLE,
+    vk_view_fmt: vk.Format = .undefined,
 
     pub fn create(kind: ViewKind, resource_raw: ?*anyopaque) ?*View {
         const self = std.heap.page_allocator.create(View) catch return null;
@@ -646,7 +650,9 @@ pub const Shader = extern struct {
             if (shader_compiler.compileDxbcToSpirv(std.heap.page_allocator, bytecode)) |words| {
                 spv_ptr = words.ptr;
                 spv_len = words.len;
-            } else |_| {}
+            } else |err| {
+                trace.log("bitters-shader: compileDxbcToSpirv failed ({s}) kind={s} len={d}\n", .{ @errorName(err), @tagName(kind), bytecode.len });
+            }
         }
 
         self.* = .{
@@ -754,9 +760,32 @@ pub const StateObject = extern struct {
         return self;
     }
 
-    pub fn createInputLayout(state_hash: u64, elems: ?[*]const d3d.D3D11_INPUT_ELEMENT_DESC, count: u32) ?*StateObject {
-        const self = create(.input_layout, state_hash, @min(count, 16)) orelse return null;
+    pub fn createInputLayout(
+        state_hash: u64,
+        elems: ?[*]const d3d.D3D11_INPUT_ELEMENT_DESC,
+        count: u32,
+        sig_bytecode: ?[]const u8,
+    ) ?*StateObject {
+        const self = create(.input_layout, state_hash, 0) orelse return null;
         var slot_offsets: [16]u32 = @splat(0);
+
+        // Parse ISGN from shader bytecode when supplied so every (SemanticName, SemanticIndex)
+        // maps to its exact DXBC input register (`v#` -> Vulkan `location`).
+        var parsed_sigs: ?[]shader_compiler.dxbc.SignatureElement = null;
+        defer if (parsed_sigs) |s| std.heap.page_allocator.free(s);
+        if (sig_bytecode) |bc| {
+            if (bc.len >= 32 and std.mem.eql(u8, bc[0..4], "DXBC")) {
+                if (shader_compiler.dxbc.DxbcContainer.parse(bc)) |cont| {
+                    if (cont.inputSignatureChunk()) |isgn| {
+                        if (shader_compiler.dxbc.parseSignatureChunk(std.heap.page_allocator, isgn)) |sigs| {
+                            parsed_sigs = sigs;
+                        } else |_| {}
+                    }
+                } else |_| {}
+            }
+        }
+
+        var out_count: u32 = 0;
         if (elems) |arr| {
             const n = @min(count, 16);
             for (0..n) |i| {
@@ -768,15 +797,35 @@ pub const StateObject = extern struct {
                     e.AlignedByteOffset;
                 const elem_size = d3d.formatBytesPerPixel(e.Format);
                 slot_offsets[slot] = off + elem_size;
-                self.input_elements[i] = .{
-                    .location = @intCast(i),
+
+                var loc: u32 = @intCast(i);
+                var matched = true;
+                if (parsed_sigs) |sigs| {
+                    matched = false;
+                    if (e.SemanticName) |sem_c| {
+                        const sem_s = std.mem.span(sem_c);
+                        for (sigs) |sig| {
+                            if (sig.system_value_type != .undefined) continue;
+                            if (sig.semantic_index == e.SemanticIndex and std.ascii.eqlIgnoreCase(sig.semantic_name, sem_s)) {
+                                loc = sig.register;
+                                matched = true;
+                                break;
+                            }
+                        }
+                    }
+                }
+                if (!matched) continue;
+                self.input_elements[out_count] = .{
+                    .location = loc,
                     .input_slot = slot,
                     .format = e.Format,
                     .byte_offset = off,
                     .instance_step = e.InputSlotClass,
                 };
+                out_count += 1;
             }
         }
+        self.element_count = out_count;
         return self;
     }
 
