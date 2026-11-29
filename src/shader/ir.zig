@@ -1006,8 +1006,8 @@ pub fn lowerDxbcToIr(allocator: std.mem.Allocator, mod: *const dxbc.DxbcModule) 
                 const top = &ctx.cf_stack.items[ctx.cf_stack.items.len - 1];
                 switch (top.*) {
                     .if_block => |*ib| {
-                        try ctx.flushDirtyTemps();
                         if (!ctx.block_terminated) {
+                            try ctx.flushDirtyTemps();
                             ir.blocks.items[ctx.cur_block].terminator = .{ .branch = ib.merge_block };
                         }
                         ib.has_else = true;
@@ -1024,8 +1024,8 @@ pub fn lowerDxbcToIr(allocator: std.mem.Allocator, mod: *const dxbc.DxbcModule) 
                 const frame = ctx.cf_stack.pop().?;
                 switch (frame) {
                     .if_block => |ib| {
-                        try ctx.flushDirtyTemps();
                         if (!ctx.block_terminated) {
+                            try ctx.flushDirtyTemps();
                             ir.blocks.items[ctx.cur_block].terminator = .{ .branch = ib.merge_block };
                         }
                         if (!ib.has_else) {
@@ -1045,8 +1045,8 @@ pub fn lowerDxbcToIr(allocator: std.mem.Allocator, mod: *const dxbc.DxbcModule) 
                 const frame = ctx.cf_stack.pop().?;
                 switch (frame) {
                     .loop_block => |lb| {
-                        try ctx.flushDirtyTemps();
                         if (!ctx.block_terminated) {
+                            try ctx.flushDirtyTemps();
                             ir.blocks.items[ctx.cur_block].terminator = .{ .branch = lb.continue_block };
                         }
                         ir.blocks.items[lb.continue_block].terminator = .{ .branch = lb.header_block };
@@ -1839,6 +1839,7 @@ pub fn lowerDxbcToIr(allocator: std.mem.Allocator, mod: *const dxbc.DxbcModule) 
             .ret => {
                 ir.blocks.items[ctx.cur_block].terminator = .ret;
                 ctx.block_terminated = true;
+                ctx.invalidateSsaCache();
             },
             .retc => {
                 const cond_vec = try ctx.readSourceVec4(inst.operands[0]);

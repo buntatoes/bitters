@@ -60,6 +60,13 @@ pub fn build(b: *std.Build) void {
     });
     b.installArtifact(lib);
 
+    // Install Soju C interoperability headers (<vulkan/vulkan.h>, etc.) into zig-out/include/.
+    b.installDirectory(.{
+        .source_dir = b.path("include"),
+        .install_dir = .header,
+        .install_subdir = "",
+    });
+
     const test_step = b.step("test", "Run Bitters host unit tests");
     const unit_tests = b.addTest(.{ .root_module = bitters_mod });
     test_step.dependOn(&b.addRunArtifact(unit_tests).step);

@@ -831,7 +831,74 @@ pub fn emitSpirv(allocator: std.mem.Allocator, ir_mod: *const ir.IrModule) ![]u3
 
     try em.emitInst(&em.sec_func, .function, &.{ em.ty_void, main_fn_id, 0, em.ty_fn_void });
 
-    for (ir_mod.blocks.items, 0..) |blk, b_idx| {
+    // Compute Reverse Post-Order (RPO) over CFG + structured merge edges starting from
+    // entry block 0. SPIR-V 2.16.1 requires every dominating block to appear before all
+    // blocks it dominates; visiting merge/continue targets before body successors ensures
+    // loop continue/merge and selection merge blocks always follow their structured bodies.
+    var rpo_order: std.ArrayList(usize) = .empty;
+    defer rpo_order.deinit(allocator);
+    {
+        const n_blocks = ir_mod.blocks.items.len;
+        const visited = try allocator.alloc(bool, n_blocks);
+        defer allocator.free(visited);
+        @memset(visited, false);
+
+        const Frame = struct { blk: usize, stage: u8 };
+        var stack: std.ArrayList(Frame) = .empty;
+        defer stack.deinit(allocator);
+
+        if (n_blocks > 0) {
+            visited[0] = true;
+            try stack.append(allocator, .{ .blk = 0, .stage = 0 });
+        }
+
+        while (stack.items.len > 0) {
+            const top = &stack.items[stack.items.len - 1];
+            const b = &ir_mod.blocks.items[top.blk];
+            var next_succ: ?usize = null;
+
+            while (top.stage < 4 and next_succ == null) {
+                const st = top.stage;
+                top.stage += 1;
+                switch (st) {
+                    0 => switch (b.merge) {
+                        .selection => |s| next_succ = s.merge_block,
+                        .loop => |l| next_succ = l.merge_block,
+                        .none => {},
+                    },
+                    1 => switch (b.merge) {
+                        .loop => |l| next_succ = l.continue_block,
+                        else => {},
+                    },
+                    2 => switch (b.terminator) {
+                        .branch => |t| next_succ = t,
+                        .cond_branch => |cb| next_succ = cb.false_block,
+                        .ret, .none => {},
+                    },
+                    3 => switch (b.terminator) {
+                        .cond_branch => |cb| next_succ = cb.true_block,
+                        else => {},
+                    },
+                    else => {},
+                }
+                if (next_succ) |ns| {
+                    if (ns >= n_blocks or visited[ns]) next_succ = null;
+                }
+            }
+
+            if (next_succ) |ns| {
+                visited[ns] = true;
+                try stack.append(allocator, .{ .blk = ns, .stage = 0 });
+            } else {
+                const done_blk = stack.pop().?.blk;
+                try rpo_order.append(allocator, done_blk);
+            }
+        }
+        std.mem.reverse(usize, rpo_order.items);
+    }
+
+    for (rpo_order.items) |b_idx| {
+        const blk = ir_mod.blocks.items[b_idx];
         try em.emitInst(&em.sec_func, .label, &.{block_labels[b_idx]});
 
         // SPIR-V rule: all Function storage class OpVariables MUST appear first in entry block.
@@ -1755,10 +1822,14 @@ pub fn emitSpirv(allocator: std.mem.Allocator, ir_mod: *const ir.IrModule) ![]u3
         switch (blk.merge) {
             .none => {},
             .selection => |s| {
-                try em.emitInst(&em.sec_func, .selection_merge, &.{ block_labels[s.merge_block], 0 });
+                if (blk.terminator == .cond_branch) {
+                    try em.emitInst(&em.sec_func, .selection_merge, &.{ block_labels[s.merge_block], 0 });
+                }
             },
             .loop => |l| {
-                try em.emitInst(&em.sec_func, .loop_merge, &.{ block_labels[l.merge_block], block_labels[l.continue_block], 0 });
+                if (blk.terminator == .branch or blk.terminator == .cond_branch) {
+                    try em.emitInst(&em.sec_func, .loop_merge, &.{ block_labels[l.merge_block], block_labels[l.continue_block], 0 });
+                }
             },
         }
 
@@ -1766,9 +1837,12 @@ pub fn emitSpirv(allocator: std.mem.Allocator, ir_mod: *const ir.IrModule) ![]u3
         switch (blk.terminator) {
             .ret, .none => try em.emitInst(&em.sec_func, .ret, &.{}),
             .branch => |target| try em.emitInst(&em.sec_func, .branch, &.{block_labels[target]}),
-            .cond_branch => |cb| try em.emitInst(&em.sec_func, .branch_conditional, &.{
-                val_ids[cb.cond], block_labels[cb.true_block], block_labels[cb.false_block],
-            }),
+            .cond_branch => |cb| {
+                if (val_ids[cb.cond] == 0) return error.InvalidSpirv;
+                try em.emitInst(&em.sec_func, .branch_conditional, &.{
+                    val_ids[cb.cond], block_labels[cb.true_block], block_labels[cb.false_block],
+                });
+            },
         }
     }
 

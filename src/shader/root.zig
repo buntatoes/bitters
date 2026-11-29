@@ -303,3 +303,97 @@ test "End-to-end compileDxbcToSpirv with dynamic cbuffer, ICB, indexable temp, a
     defer allocator.free(spv);
     try spirv.validateWithSpirvVal(allocator, spv, "e2e_dyn_cb_icb_xtemp_odepth");
 }
+
+test "End-to-end compileDxbcToSpirv preserves SPIR-V RPO dominance for nested loop, breakc, if/else, and discard" {
+    const allocator = std.testing.allocator;
+    var words: std.ArrayList(u32) = .empty;
+    defer words.deinit(allocator);
+
+    // dcl_temps 2
+    try words.append(allocator, dxbc.encodeOpcodeToken(.dcl_temps, 2, 0));
+    try words.append(allocator, 2);
+
+    // mov r0, v0
+    {
+        const s = words.items.len;
+        try words.append(allocator, 0);
+        try dxbc.appendDstReg(&words, allocator, .temp, 0, 0xF);
+        try dxbc.appendSrcReg(&words, allocator, .input, 0, dxbc.SWIZZLE_XYZW, false, false);
+        words.items[s] = dxbc.encodeOpcodeToken(.mov, @intCast(words.items.len - s), 0);
+    }
+
+    // loop
+    try words.append(allocator, dxbc.encodeOpcodeToken(.loop, 1, 0));
+
+    // breakc_nz r0.x
+    {
+        const s = words.items.len;
+        try words.append(allocator, 0);
+        try dxbc.appendSrcReg(&words, allocator, .temp, 0, dxbc.packSwizzle(0, 0, 0, 0), false, false);
+        words.items[s] = dxbc.encodeOpcodeToken(.breakc, @intCast(words.items.len - s), 1 << 7);
+    }
+
+    // if_nz r0.y
+    {
+        const s = words.items.len;
+        try words.append(allocator, 0);
+        try dxbc.appendSrcReg(&words, allocator, .temp, 0, dxbc.packSwizzle(1, 1, 1, 1), false, false);
+        words.items[s] = dxbc.encodeOpcodeToken(.if_op, @intCast(words.items.len - s), 1 << 7);
+    }
+
+    // discard_nz r0.z
+    {
+        const s = words.items.len;
+        try words.append(allocator, 0);
+        try dxbc.appendSrcReg(&words, allocator, .temp, 0, dxbc.packSwizzle(2, 2, 2, 2), false, false);
+        words.items[s] = dxbc.encodeOpcodeToken(.discard, @intCast(words.items.len - s), 1 << 7);
+    }
+
+    // add r0, r0, l(1, 0, 0, 0)
+    {
+        const s = words.items.len;
+        try words.append(allocator, 0);
+        try dxbc.appendDstReg(&words, allocator, .temp, 0, 0xF);
+        try dxbc.appendSrcReg(&words, allocator, .temp, 0, dxbc.SWIZZLE_XYZW, false, false);
+        try dxbc.appendImm4f(&words, allocator, .{ 1.0, 0.0, 0.0, 0.0 });
+        words.items[s] = dxbc.encodeOpcodeToken(.add, @intCast(words.items.len - s), 0);
+    }
+
+    // else
+    try words.append(allocator, dxbc.encodeOpcodeToken(.else_op, 1, 0));
+
+    // break
+    try words.append(allocator, dxbc.encodeOpcodeToken(.break_op, 1, 0));
+
+    // endif
+    try words.append(allocator, dxbc.encodeOpcodeToken(.endif, 1, 0));
+
+    // endloop
+    try words.append(allocator, dxbc.encodeOpcodeToken(.endloop, 1, 0));
+
+    // mov o0, r0
+    {
+        const s = words.items.len;
+        try words.append(allocator, 0);
+        try dxbc.appendDstReg(&words, allocator, .output, 0, 0xF);
+        try dxbc.appendSrcReg(&words, allocator, .temp, 0, dxbc.SWIZZLE_XYZW, false, false);
+        words.items[s] = dxbc.encodeOpcodeToken(.mov, @intCast(words.items.len - s), 0);
+    }
+
+    try words.append(allocator, dxbc.encodeOpcodeToken(.ret, 1, 0));
+
+    const bin = try dxbc.buildTestDxbc(
+        allocator,
+        .pixel,
+        5,
+        0,
+        &.{.{ .semantic_name = "COLOR", .register = 0 }},
+        &.{.{ .semantic_name = "SV_Target", .system_value_type = .target, .register = 0 }},
+        words.items,
+    );
+    defer allocator.free(bin);
+
+    const spv = try compileDxbcToSpirv(allocator, bin);
+    defer allocator.free(spv);
+    try spirv.validateWithSpirvVal(allocator, spv, "e2e_rpo_loop_breakc_if_discard");
+}
