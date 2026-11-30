@@ -35,5 +35,5 @@ zig build -Dpe-dlls=false
 Current development is validated on an **AMD Ryzen CPU** and **AMD Radeon RX 7900 XT (Mesa RADV)** on Linux (X11/XWayland and Wayland). When reporting issues, please include:
 - GPU model and Vulkan driver version (`vulkaninfo --summary`).
 - Display server (**X11/XWayland** vs. native **Wayland** + compositor).
-- Direct3D API version (D3D8 / D3D9 / D3D10 / D3D11 / D3D12) and architecture (`x86_64` / `i386` / `aarch64`).
+- Direct3D API version (D3D8 / D3D9 / D3D10 / D3D11 / D3D12) and architecture (`x86_64` / `i386`).
 - Minimal reproduction steps and relevant log output (run with `BITTERS_TRACE=1` for opt-in D3D11 diagnostic tracing, scrubbed of personal paths or credentials).

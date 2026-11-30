@@ -8,9 +8,9 @@ Bitters is structured as a modular Direct3D-to-Vulkan translation stack built fr
 
 ```text
 +-------------------------------------------------------------------+
-|  Windows Application / Game (x86_64 / i386 / aarch64 PE)          |
+|  Windows Application / Game (x86_64 / i386 PE)                    |
 +-------------------------------------------------------------------+
-|  COM Frontends (Win64 / stdcall / aapcs ABI vtables)              |
+|  COM Frontends (Win64 / stdcall ABI vtables)                      |
 |   - dxgi.dll       (IDXGIFactory1..6, IDXGIAdapter1..4, SwapChain)|
 |   - d3d12.dll /    (ID3D12Device, CommandQueue/List, RootSig,     |
 |     d3d12core.dll   PSO, DescriptorHeaps, Fences)                 |
@@ -46,7 +46,7 @@ Bitters is structured as a modular Direct3D-to-Vulkan translation stack built fr
 
 ## 1. COM ABI & Multi-Architecture PE Exports
 
-Every Direct3D and DXGI interface is defined with explicit `extern struct` vtables matching the exact Windows COM slot order and calling convention (`win64` on `x86_64-windows`, `stdcall` on `i386-windows`, `aapcs` on `aarch64-windows`).
+Every Direct3D and DXGI interface is defined with explicit `extern struct` vtables matching the exact Windows COM slot order and calling convention (`win64` on `x86_64-windows`, `stdcall` on `i386-windows`).
 
 - Reference counting (`AddRef` / `Release`) uses lock-free atomic counters (`std.atomic.Value(u32)`).
 - `QueryInterface` validates exact 16-byte `GUID` values and supports interface inheritance hierarchies (`IUnknown` → `IDXGIObject` → `IDXGIDeviceSubObject` → `IDXGISwapChain3`, etc.).

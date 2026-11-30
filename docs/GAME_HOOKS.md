@@ -36,7 +36,7 @@ Bitters uses a **3-Tier Core + Engine + Direct-Hook (`GameHooks`) Architecture**
 | :--- | :--- | :--- |
 | **Tier 1 — Universal Core** | `src/dxgi/`, `src/d3d12/`, `src/d3d11/`, `src/d3d10/`, `src/d3d9/`, `src/d3d8/`, `src/shader/`, `src/vk/` | Standard DXGI, Direct3D, shader translation, and Vulkan behavior benefiting every game. Contains **zero** title-specific branches; calls into `src/game_fixes.zig` only at explicit hook seams. |
 | **Tier 2 — Engine Modules** | `src/engines/` (`registry.zig`, `unity.zig`, `ue4.zig`, `ue5.zig`) | Reusable graphics hooks scoped to an engine (`EngineKind`: `.unity`, `.ue4`, `.ue5`, `.source`, `.custom`, `.generic`). Automatically composed beneath any game profile targeting that engine. |
-| **Tier 3 — Isolated Per-Game Modules** | `src/games/` (`types.zig`, `registry.zig`, `g<appid>_<slug>.zig`) | Title-specific metadata, `GameFixFlags`, and optional `GameHooks` function pointers. Current examples include `g2784470_9kings.zig` (9 Kings, Unity, `.playable`) and `g548430_drg.zig` (Deep Rock Galactic, UE4, `.in_progress`). |
+| **Tier 3 — Isolated Per-Game Modules** | `src/games/` (`types.zig`, `registry.zig`, `g<appid>_<slug>.zig`) | Title-specific metadata, `GameFixFlags`, and optional `GameHooks` function pointers. Current examples include `g2784470_9kings.zig` (9 Kings, Unity, `.playable`), `g548430_drg.zig` (Deep Rock Galactic, UE4, `.in_progress`), and `g739630_phasmophobia.zig` (Phasmophobia, Unity 6, `.in_progress`). |
 
 ---
 

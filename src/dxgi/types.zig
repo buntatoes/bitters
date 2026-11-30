@@ -176,7 +176,18 @@ pub const DXGI_ALPHA_MODE = enum(u32) {
 };
 
 pub const DXGI_PRESENT_ALLOW_TEARING: u32 = 0x0000_0200;
+pub const DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT: u32 = 0x0000_0040;
 pub const DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING: u32 = 0x0000_0800;
+pub const DXGI_SWAP_CHAIN_COLOR_SPACE_SUPPORT_FLAG_PRESENT: u32 = 0x0000_0001;
+
+pub const DXGI_MATRIX_3X2_F = extern struct {
+    _11: f32 = 1.0,
+    _12: f32 = 0.0,
+    _21: f32 = 0.0,
+    _22: f32 = 1.0,
+    _31: f32 = 0.0,
+    _32: f32 = 0.0,
+};
 
 pub const DXGI_MODE_DESC = extern struct {
     Width: u32 = 0,

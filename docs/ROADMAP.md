@@ -6,7 +6,7 @@ Bitters is developed from scratch with incremental, testable milestones. Each fe
 
 ## Foundation, Soju & Per-Game Profiles *(Complete)*
 - [x] Repository setup (`stable` & `unstable` branches, Apache-2.0 license, architecture & shader compiler specs).
-- [x] Zig build system (`build.zig`) with multi-architecture PE target definitions (`-Dpe-dlls`, `-Dpe-archs=x86_64,i386,aarch64`, `-Doptimize=ReleaseSafe`).
+- [x] Zig build system (`build.zig`) with Windows PE target definitions (`-Dpe-dlls`, `-Dpe-archs=x86_64,i386`, `-Doptimize=ReleaseSafe`).
 - [x] **Soju** (`src/soju/root.zig` + `include/vulkan/` C headers) providing authoritative Vulkan 1.4 & SPIR-V 1.6 definitions and exported headers.
 - [x] Minimalist branding (`assets/bitters-logo.png`) & `@Vector` SIMD kernel test suite (`src/simd/`).
 - [x] Modular per-game graphics profiles under `src/games/` (dispatched via `src/game_fixes.zig`) isolating game-specific overrides from universal subsystems.

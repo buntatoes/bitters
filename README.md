@@ -35,7 +35,7 @@ Designed as the graphics translation layer for the **[Pisco](https://github.com/
 
 ## Key Design Goals
 
-- **100% From-Scratch Zig Implementation**: Cross-compiles directly to Windows PE DLLs (`dxgi.dll`, `d3d12.dll`, `d3d12core.dll`, `d3d11.dll`, `d3d10core.dll`, `d3d9.dll`, `d3d8.dll`) for `x86_64-windows`, `i386-windows`, and `aarch64-windows` using Zig's built-in cross-compiler — no MinGW/Meson container required.
+- **100% From-Scratch Zig Implementation**: Cross-compiles directly to Windows PE DLLs (`dxgi.dll`, `d3d12.dll`, `d3d12core.dll`, `d3d11.dll`, `d3d10core.dll`, `d3d9.dll`, `d3d8.dll`) for `x86_64-windows` and `i386-windows` (Win64 + WoW64 on Linux `x86_64`) using Zig's built-in cross-compiler — no MinGW/Meson container required. The entire implementation is pure Zig + Assembly with zero C/C++ source code; the only C-header files in the repository are 4 standard Vulkan ABI interop headers in `include/vulkan/` (`vulkan.h`, `vulkan_core.h`, `vulkan_win32.h`, `vk_platform.h`).
 - **Vulkan 1.4-First Backend**: Targets modern Vulkan 1.4 features natively (`vkCmdBeginRendering` with dynamic render pass coalescing, `vkCmdPipelineBarrier2`, extended dynamic state, timeline semaphores, `ID3D11Query`, async `Flush`, and GPU-to-GPU blit `Present`) to minimize CPU overhead and pipeline hitching.
 - **Built-In Shader Compiler**: Translates Direct3D bytecode (**DXIL** Shader Model 6.x, **DXBC** Shader Model 4.0–5.1, and **DXSO** Shader Model 1.1–3.0) directly into validated **SPIR-V 1.6** with zero external LLVM or third-party shader compiler runtime dependencies.
 - **Inlined Graphics Spec & Frontend Modules**: Houses **Soju** (`src/soju/root.zig` + `include/vulkan/` C headers for Vulkan 1.4 & SPIR-V 1.6) and **Schnapps** (reserved future GLSL frontend) — see [docs/INLINED_SUBSYSTEMS.md](docs/INLINED_SUBSYSTEMS.md).
@@ -67,7 +67,7 @@ zig build test
 Useful `build.zig` options:
 - `-Doptimize=ReleaseSafe` — optimized build with safety checks (strips PE DLLs; omit or use `Debug` to preserve debug symbols).
 - `-Dpe-dlls=false` — build only the host static library (`libbitters.a`) and Soju C headers (`zig-out/include/vulkan/`) without cross-compiling Windows PE DLLs.
-- `-Dpe-archs=x86_64` — comma-separated subset of PE target architectures (`x86_64`, `i386`, `aarch64`; default: `all`).
+- `-Dpe-archs=x86_64` — comma-separated subset of PE target architectures (`x86_64`, `i386`; default: `all`).
 
 ---
 

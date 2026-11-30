@@ -5,6 +5,7 @@
 // and VK_KHR_swapchain (bridging into Vodka's Wayland WSI or offscreen GPU presentation).
 
 const std = @import("std");
+const builtin = @import("builtin");
 const abi = @import("../com/abi.zig");
 const vk = @import("../vk/types.zig");
 const vk_loader = @import("../vk/loader.zig");
@@ -17,7 +18,29 @@ const game_fixes = @import("../game_fixes.zig");
 const win_cc = abi.win_cc;
 const HResult = abi.HResult;
 
-pub const IDXGISwapChain1Vtbl = extern struct {
+const win_k32 = if (builtin.os.tag == .windows) struct {
+    extern "kernel32" fn CreateEventW(lpEventAttributes: ?*anyopaque, bManualReset: i32, bInitialState: i32, lpName: ?[*:0]const u16) callconv(win_cc) ?*anyopaque;
+    extern "kernel32" fn LoadLibraryA(name: [*:0]const u8) callconv(win_cc) ?*anyopaque;
+    extern "kernel32" fn GetProcAddress(mod: *anyopaque, name: [*:0]const u8) callconv(win_cc) ?*anyopaque;
+} else struct {};
+
+fn queryWindowClientSize(hwnd: ?*anyopaque) ?struct { w: u32, h: u32 } {
+    if (builtin.os.tag != .windows) return null;
+    const hw = hwnd orelse return null;
+    const u32_mod = win_k32.LoadLibraryA("user32.dll") orelse return null;
+    const p_gcr = win_k32.GetProcAddress(u32_mod, "GetClientRect") orelse return null;
+    const PfnGetClientRect = *const fn (*anyopaque, *dxgi.RECT) callconv(win_cc) i32;
+    const get_cr: PfnGetClientRect = @ptrCast(@alignCast(p_gcr));
+    var rc = dxgi.RECT{};
+    if (get_cr(hw, &rc) != 0) {
+        const rw = rc.right - rc.left;
+        const rh = rc.bottom - rc.top;
+        if (rw > 0 and rh > 0) return .{ .w = @intCast(rw), .h = @intCast(rh) };
+    }
+    return null;
+}
+
+pub const IDXGISwapChain3Vtbl = extern struct {
     // IUnknown (0..2)
     QueryInterface: *const fn (*anyopaque, *const abi.Guid, *?*anyopaque) callconv(win_cc) i32,
     AddRef: *const fn (*anyopaque) callconv(win_cc) u32,
@@ -52,18 +75,38 @@ pub const IDXGISwapChain1Vtbl = extern struct {
     GetBackgroundColor: *const fn (*anyopaque, *dxgi.DXGI_RGBA) callconv(win_cc) i32,
     SetRotation: *const fn (*anyopaque, dxgi.DXGI_MODE_ROTATION) callconv(win_cc) i32,
     GetRotation: *const fn (*anyopaque, *dxgi.DXGI_MODE_ROTATION) callconv(win_cc) i32,
+    // IDXGISwapChain2 (29..35)
+    SetSourceSize: *const fn (*anyopaque, u32, u32) callconv(win_cc) i32,
+    GetSourceSize: *const fn (*anyopaque, *u32, *u32) callconv(win_cc) i32,
+    SetMaximumFrameLatency: *const fn (*anyopaque, u32) callconv(win_cc) i32,
+    GetMaximumFrameLatency: *const fn (*anyopaque, *u32) callconv(win_cc) i32,
+    GetFrameLatencyWaitableObject: *const fn (*anyopaque) callconv(win_cc) ?*anyopaque,
+    SetMatrixTransform: *const fn (*anyopaque, *const dxgi.DXGI_MATRIX_3X2_F) callconv(win_cc) i32,
+    GetMatrixTransform: *const fn (*anyopaque, *dxgi.DXGI_MATRIX_3X2_F) callconv(win_cc) i32,
+    // IDXGISwapChain3 (36..39)
+    GetCurrentBackBufferIndex: *const fn (*anyopaque) callconv(win_cc) u32,
+    CheckColorSpaceSupport: *const fn (*anyopaque, u32, *u32) callconv(win_cc) i32,
+    SetColorSpace1: *const fn (*anyopaque, u32) callconv(win_cc) i32,
+    ResizeBuffers1: *const fn (*anyopaque, u32, u32, u32, dxgi.DXGI_FORMAT, u32, ?[*]const u32, ?[*]const ?*anyopaque) callconv(win_cc) i32,
 };
 
+pub const IDXGISwapChain1Vtbl = IDXGISwapChain3Vtbl;
+
 comptime {
-    abi.assertVtableCount(IDXGISwapChain1Vtbl, 29);
-    abi.assertVtableSlot(IDXGISwapChain1Vtbl, "GetDevice", 7);
-    abi.assertVtableSlot(IDXGISwapChain1Vtbl, "Present", 8);
-    abi.assertVtableSlot(IDXGISwapChain1Vtbl, "GetBuffer", 9);
-    abi.assertVtableSlot(IDXGISwapChain1Vtbl, "GetDesc", 12);
-    abi.assertVtableSlot(IDXGISwapChain1Vtbl, "ResizeBuffers", 13);
-    abi.assertVtableSlot(IDXGISwapChain1Vtbl, "GetDesc1", 18);
-    abi.assertVtableSlot(IDXGISwapChain1Vtbl, "Present1", 22);
-    abi.assertVtableSlot(IDXGISwapChain1Vtbl, "GetRotation", 28);
+    abi.assertVtableCount(IDXGISwapChain3Vtbl, 40);
+    abi.assertVtableSlot(IDXGISwapChain3Vtbl, "GetDevice", 7);
+    abi.assertVtableSlot(IDXGISwapChain3Vtbl, "Present", 8);
+    abi.assertVtableSlot(IDXGISwapChain3Vtbl, "GetBuffer", 9);
+    abi.assertVtableSlot(IDXGISwapChain3Vtbl, "GetDesc", 12);
+    abi.assertVtableSlot(IDXGISwapChain3Vtbl, "ResizeBuffers", 13);
+    abi.assertVtableSlot(IDXGISwapChain3Vtbl, "GetDesc1", 18);
+    abi.assertVtableSlot(IDXGISwapChain3Vtbl, "Present1", 22);
+    abi.assertVtableSlot(IDXGISwapChain3Vtbl, "GetRotation", 28);
+    abi.assertVtableSlot(IDXGISwapChain3Vtbl, "SetSourceSize", 29);
+    abi.assertVtableSlot(IDXGISwapChain3Vtbl, "SetMaximumFrameLatency", 31);
+    abi.assertVtableSlot(IDXGISwapChain3Vtbl, "GetFrameLatencyWaitableObject", 33);
+    abi.assertVtableSlot(IDXGISwapChain3Vtbl, "GetCurrentBackBufferIndex", 36);
+    abi.assertVtableSlot(IDXGISwapChain3Vtbl, "ResizeBuffers1", 39);
 }
 
 const D3D11Texture2DDescAbi = extern struct {
@@ -150,6 +193,11 @@ pub const SwapChain = extern struct {
     fullscreen_desc: dxgi.DXGI_SWAP_CHAIN_FULLSCREEN_DESC = .{},
     bg_color: dxgi.DXGI_RGBA = .{},
     rotation: dxgi.DXGI_MODE_ROTATION = .IDENTITY,
+    source_w: u32 = 0,
+    source_h: u32 = 0,
+    max_frame_latency: u32 = 1,
+    matrix_transform: dxgi.DXGI_MATRIX_3X2_F = .{},
+    color_space: u32 = 0,
     fullscreen: i32 = 0,
     present_count: u32 = 0,
     current_image_index: u32 = 0,
@@ -288,13 +336,19 @@ pub const SwapChain = extern struct {
         graphics_queue_family: u32,
     ) ?*SwapChain {
         const ptr = std.heap.page_allocator.create(SwapChain) catch return null;
+        const host = adapter_mod.queryHostDisplayInfo();
         var d1 = desc1_in;
-        if (d1.Width == 0) d1.Width = 1280;
-        if (d1.Height == 0) d1.Height = 720;
+        if (d1.Width == 0 or d1.Height == 0) {
+            if (queryWindowClientSize(hwnd)) |csz| {
+                if (d1.Width == 0) d1.Width = csz.w;
+                if (d1.Height == 0) d1.Height = csz.h;
+            }
+        }
+        if (d1.Width == 0) d1.Width = if (host.width > 0) host.width else 1280;
+        if (d1.Height == 0) d1.Height = if (host.height > 0) host.height else 720;
         if (d1.BufferCount < 2) d1.BufferCount = 2;
         if (d1.Format == .UNKNOWN) d1.Format = .B8G8R8A8_UNORM;
 
-        const host = adapter_mod.queryHostDisplayInfo();
         ptr.* = .{
             .parent_factory = parent_factory,
             .parent_addref = parent_addref,
@@ -303,6 +357,8 @@ pub const SwapChain = extern struct {
             .device_unk = if (device_unk) |du| @ptrCast(@alignCast(du)) else null,
             .hwnd = hwnd,
             .desc1 = d1,
+            .source_w = d1.Width,
+            .source_h = d1.Height,
             .fullscreen_desc = fs_desc_in,
             .fullscreen = if (fs_desc_in.Windowed == 0) 1 else 0,
             .default_refresh_hz = host.refresh_hz,
@@ -595,7 +651,9 @@ pub const SwapChain = extern struct {
             riid.eql(abi.IID.IDXGIObject) or
             riid.eql(abi.IID.IDXGIDeviceSubObject) or
             riid.eql(abi.IID.IDXGISwapChain) or
-            riid.eql(abi.IID.IDXGISwapChain1))
+            riid.eql(abi.IID.IDXGISwapChain1) or
+            riid.eql(abi.IID.IDXGISwapChain2) or
+            riid.eql(abi.IID.IDXGISwapChain3))
         {
             _ = self.refs.addRef();
             ppv.* = self;
@@ -944,8 +1002,18 @@ pub const SwapChain = extern struct {
     fn resizeBuffers(self_raw: *anyopaque, buffer_count: u32, width: u32, height: u32, new_format: dxgi.DXGI_FORMAT, flags: u32) callconv(win_cc) i32 {
         const self = fromOpaque(self_raw);
         if (buffer_count > 0) self.desc1.BufferCount = @max(buffer_count, 2);
-        if (width > 0) self.desc1.Width = width;
-        if (height > 0) self.desc1.Height = height;
+        var eff_w = width;
+        var eff_h = height;
+        if (eff_w == 0 or eff_h == 0) {
+            if (queryWindowClientSize(self.hwnd)) |csz| {
+                if (eff_w == 0) eff_w = csz.w;
+                if (eff_h == 0) eff_h = csz.h;
+            }
+        }
+        if (eff_w > 0) self.desc1.Width = eff_w;
+        if (eff_h > 0) self.desc1.Height = eff_h;
+        self.source_w = self.desc1.Width;
+        self.source_h = self.desc1.Height;
         if (new_format != .UNKNOWN) self.desc1.Format = new_format;
         self.desc1.Flags = flags;
         self.syncLegacyDesc();
@@ -1043,9 +1111,90 @@ pub const SwapChain = extern struct {
         rot.* = fromOpaque(self_raw).rotation;
         return HResult.S_OK;
     }
+
+    // IDXGISwapChain2 (slots 29..35)
+    fn setSourceSize(self_raw: *anyopaque, width: u32, height: u32) callconv(win_cc) i32 {
+        const self = fromOpaque(self_raw);
+        if (width == 0 or height == 0 or width > self.desc1.Width or height > self.desc1.Height) {
+            return HResult.E_INVALIDARG;
+        }
+        self.source_w = width;
+        self.source_h = height;
+        return HResult.S_OK;
+    }
+
+    fn getSourceSize(self_raw: *anyopaque, p_width: *u32, p_height: *u32) callconv(win_cc) i32 {
+        const self = fromOpaque(self_raw);
+        p_width.* = if (self.source_w > 0) self.source_w else self.desc1.Width;
+        p_height.* = if (self.source_h > 0) self.source_h else self.desc1.Height;
+        return HResult.S_OK;
+    }
+
+    fn setMaximumFrameLatency(self_raw: *anyopaque, max_latency: u32) callconv(win_cc) i32 {
+        if (max_latency == 0 or max_latency > 16) return HResult.E_INVALIDARG;
+        fromOpaque(self_raw).max_frame_latency = max_latency;
+        return HResult.S_OK;
+    }
+
+    fn getMaximumFrameLatency(self_raw: *anyopaque, p_max_latency: *u32) callconv(win_cc) i32 {
+        p_max_latency.* = fromOpaque(self_raw).max_frame_latency;
+        return HResult.S_OK;
+    }
+
+    fn getFrameLatencyWaitableObject(_: *anyopaque) callconv(win_cc) ?*anyopaque {
+        if (builtin.os.tag == .windows) {
+            // Return an initially signaled manual-reset Win32 Event handle owned by the caller
+            // (matching DXGI spec: caller closes with CloseHandle; WaitForSingleObjectEx succeeds immediately).
+            return win_k32.CreateEventW(null, 1, 1, null);
+        }
+        return @ptrFromInt(0x7001);
+    }
+
+    fn setMatrixTransform(self_raw: *anyopaque, p_matrix: *const dxgi.DXGI_MATRIX_3X2_F) callconv(win_cc) i32 {
+        fromOpaque(self_raw).matrix_transform = p_matrix.*;
+        return HResult.S_OK;
+    }
+
+    fn getMatrixTransform(self_raw: *anyopaque, p_matrix: *dxgi.DXGI_MATRIX_3X2_F) callconv(win_cc) i32 {
+        p_matrix.* = fromOpaque(self_raw).matrix_transform;
+        return HResult.S_OK;
+    }
+
+    // IDXGISwapChain3 (slots 36..39)
+    fn getCurrentBackBufferIndex(self_raw: *anyopaque) callconv(win_cc) u32 {
+        const self = fromOpaque(self_raw);
+        return self.current_image_index % @max(self.desc1.BufferCount, 1);
+    }
+
+    fn checkColorSpaceSupport(_: *anyopaque, color_space: u32, p_support: *u32) callconv(win_cc) i32 {
+        // DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709 (0) and G10 (12) are standard presentable sRGB/linear spaces.
+        p_support.* = if (color_space == 0 or color_space == 12)
+            dxgi.DXGI_SWAP_CHAIN_COLOR_SPACE_SUPPORT_FLAG_PRESENT
+        else
+            0;
+        return HResult.S_OK;
+    }
+
+    fn setColorSpace1(self_raw: *anyopaque, color_space: u32) callconv(win_cc) i32 {
+        fromOpaque(self_raw).color_space = color_space;
+        return HResult.S_OK;
+    }
+
+    fn resizeBuffers1(
+        self_raw: *anyopaque,
+        buffer_count: u32,
+        width: u32,
+        height: u32,
+        new_format: dxgi.DXGI_FORMAT,
+        flags: u32,
+        _: ?[*]const u32,
+        _: ?[*]const ?*anyopaque,
+    ) callconv(win_cc) i32 {
+        return resizeBuffers(self_raw, buffer_count, width, height, new_format, flags);
+    }
 };
 
-const swapchain_vtbl = IDXGISwapChain1Vtbl{
+const swapchain_vtbl = IDXGISwapChain3Vtbl{
     .QueryInterface = SwapChain.queryInterface,
     .AddRef = SwapChain.addRef,
     .Release = SwapChain.release,
@@ -1075,4 +1224,15 @@ const swapchain_vtbl = IDXGISwapChain1Vtbl{
     .GetBackgroundColor = SwapChain.getBackgroundColor,
     .SetRotation = SwapChain.setRotation,
     .GetRotation = SwapChain.getRotation,
+    .SetSourceSize = SwapChain.setSourceSize,
+    .GetSourceSize = SwapChain.getSourceSize,
+    .SetMaximumFrameLatency = SwapChain.setMaximumFrameLatency,
+    .GetMaximumFrameLatency = SwapChain.getMaximumFrameLatency,
+    .GetFrameLatencyWaitableObject = SwapChain.getFrameLatencyWaitableObject,
+    .SetMatrixTransform = SwapChain.setMatrixTransform,
+    .GetMatrixTransform = SwapChain.getMatrixTransform,
+    .GetCurrentBackBufferIndex = SwapChain.getCurrentBackBufferIndex,
+    .CheckColorSpaceSupport = SwapChain.checkColorSpaceSupport,
+    .SetColorSpace1 = SwapChain.setColorSpace1,
+    .ResizeBuffers1 = SwapChain.resizeBuffers1,
 };
