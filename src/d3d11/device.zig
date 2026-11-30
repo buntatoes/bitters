@@ -1685,13 +1685,17 @@ pub const Device = extern struct {
     fn createComputeShader(_: *anyopaque, bc: ?*const anyopaque, len: usize, _: ?*anyopaque, out: ?*?*anyopaque) callconv(win_cc) i32 {
         return createShaderCommon(.compute, bc, len, out);
     }
-    fn createShaderNotImpl(_: *anyopaque, _: ?*const anyopaque, _: usize, _: ?*anyopaque, out: ?*?*anyopaque) callconv(win_cc) i32 {
-        if (out) |o| o.* = null;
-        return HResult.E_NOTIMPL;
+    fn createGeometryShader(_: *anyopaque, bc: ?*const anyopaque, len: usize, _: ?*anyopaque, out: ?*?*anyopaque) callconv(win_cc) i32 {
+        return createShaderCommon(.geometry, bc, len, out);
     }
-    fn createGsSo(_: *anyopaque, _: ?*const anyopaque, _: usize, _: ?*const anyopaque, _: u32, _: ?*const u32, _: u32, _: u32, _: ?*anyopaque, out: ?*?*anyopaque) callconv(win_cc) i32 {
-        if (out) |o| o.* = null;
-        return HResult.E_NOTIMPL;
+    fn createHullShader(_: *anyopaque, bc: ?*const anyopaque, len: usize, _: ?*anyopaque, out: ?*?*anyopaque) callconv(win_cc) i32 {
+        return createShaderCommon(.hull, bc, len, out);
+    }
+    fn createDomainShader(_: *anyopaque, bc: ?*const anyopaque, len: usize, _: ?*anyopaque, out: ?*?*anyopaque) callconv(win_cc) i32 {
+        return createShaderCommon(.domain, bc, len, out);
+    }
+    fn createGsSo(_: *anyopaque, bc: ?*const anyopaque, len: usize, _: ?*const anyopaque, _: u32, _: ?*const u32, _: u32, _: u32, _: ?*anyopaque, out: ?*?*anyopaque) callconv(win_cc) i32 {
+        return createShaderCommon(.geometry, bc, len, out);
     }
     fn createClassLinkage(_: *anyopaque, out: ?*?*anyopaque) callconv(win_cc) i32 {
         if (out) |o| o.* = null;
@@ -1879,11 +1883,11 @@ const device_vtbl = ID3D11Device1Vtbl{
     .CreateDepthStencilView = Device.createDsv,
     .CreateInputLayout = Device.createInputLayout,
     .CreateVertexShader = Device.createVertexShader,
-    .CreateGeometryShader = Device.createShaderNotImpl,
+    .CreateGeometryShader = Device.createGeometryShader,
     .CreateGeometryShaderWithStreamOutput = Device.createGsSo,
     .CreatePixelShader = Device.createPixelShader,
-    .CreateHullShader = Device.createShaderNotImpl,
-    .CreateDomainShader = Device.createShaderNotImpl,
+    .CreateHullShader = Device.createHullShader,
+    .CreateDomainShader = Device.createDomainShader,
     .CreateComputeShader = Device.createComputeShader,
     .CreateClassLinkage = Device.createClassLinkage,
     .CreateBlendState = Device.createBlendState,

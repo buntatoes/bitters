@@ -39,7 +39,7 @@ Designed as the graphics translation layer for the **[Pisco](https://github.com/
 - **Vulkan 1.4-First Backend**: Targets modern Vulkan 1.4 features natively (`vkCmdBeginRendering` with dynamic render pass coalescing, `vkCmdPipelineBarrier2`, extended dynamic state, timeline semaphores, `ID3D11Query`, async `Flush`, and GPU-to-GPU blit `Present`) to minimize CPU overhead and pipeline hitching.
 - **Built-In Shader Compiler**: Translates Direct3D bytecode (**DXIL** Shader Model 6.x, **DXBC** Shader Model 4.0–5.1, and **DXSO** Shader Model 1.1–3.0) directly into validated **SPIR-V 1.6** with zero external LLVM or third-party shader compiler runtime dependencies.
 - **Inlined Graphics Spec & Frontend Modules**: Houses **Soju** (`src/soju/root.zig` + `include/vulkan/` C headers for Vulkan 1.4 & SPIR-V 1.6) and **Schnapps** (reserved future GLSL frontend) — see [docs/INLINED_SUBSYSTEMS.md](docs/INLINED_SUBSYSTEMS.md).
-- **Compartmentalized Per-Game Profiles (`src/games/` + `src/game_fixes.zig`)**: Universal DXGI, Direct3D, SPIR-V, and Vulkan ABI fixes belong in core subsystems so every game benefits, while title-specific workarounds are isolated strictly in modular per-game files under `src/games/`.
+- **3-Tier Core + Engine + Direct-Hook (`GameHooks`) Architecture (`src/game_fixes.zig`, `src/engines/`, `src/games/`)**: Universal DXGI, Direct3D, SPIR-V, and Vulkan fixes stay in Tier 1 core subsystems, reusable engine hook bundles (`unity.zig`, `ue4.zig`, `ue5.zig`) live in Tier 2 `src/engines/`, and title-specific flags and zero-overhead optional `GameHooks` (`on_init`, `on_swapchain_create`, `on_present`, `on_create_shader`) are isolated in Tier 3 `src/games/g<appid>_<slug>.zig` modules with zero cross-game bleed — see [docs/GAME_HOOKS.md](docs/GAME_HOOKS.md).
 - **First-Class Vodka & Pisco Integration**: Pairs seamlessly with Vodka's dual **X11/XWayland** (`VK_KHR_xlib_surface`, default for Steam Overlay `LD_PRELOAD`) and opt-in native **Wayland** (`VK_KHR_wayland_surface`) WSI bridges, 90–240Hz triple-buffered swapchains, and fullscreen surface-extent scaling. Set `BITTERS_TRACE=1` for opt-in D3D11 diagnostic tracing.
 
 ---
@@ -74,6 +74,7 @@ Useful `build.zig` options:
 ## Documentation
 
 - [Architecture Overview](docs/ARCHITECTURE.md) — Layer stack, COM ABI layout, Vulkan 1.4 backend, memory allocator, and Vodka X11/XWayland + Wayland WSI integration.
+- [3-Tier Compatibility & Game Hooks](docs/GAME_HOOKS.md) — Tier 1 Core, Tier 2 Engine Modules (`src/engines/`), Tier 3 Per-Game Modules (`src/games/`), `GameHooks` seams, and staging-to-core promotion workflow.
 - [Shader Compiler Design](docs/SHADERS.md) — From-scratch DXIL (SM 6.x), DXBC (SM 4/5), and DXSO (SM 1–3) to SPIR-V 1.6 compiler pipeline.
 - [Engineering Roadmap](docs/ROADMAP.md) — Completed milestones and planned work across DXGI and Direct3D 8–12.
 - [Inlined Subsystems](docs/INLINED_SUBSYSTEMS.md) — Soju (`src/soju/root.zig` + `include/vulkan/`) and Schnapps.

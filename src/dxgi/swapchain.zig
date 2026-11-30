@@ -471,9 +471,19 @@ pub const SwapChain = extern struct {
             }
         }
 
-        const allow_tearing = allow_tearing_flag or ((self.desc1.Flags & dxgi.DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING) != 0);
-        const present_mode = vk_loader.choosePresentMode(available_modes[0..mode_count], sync_interval, allow_tearing);
-        self.current_sync_interval = sync_interval;
+        var sc_hook = game_fixes.SwapChainCreateHookInfo{
+            .width = self.desc1.Width,
+            .height = self.desc1.Height,
+            .sync_interval = sync_interval,
+            .allow_tearing = allow_tearing_flag or ((self.desc1.Flags & dxgi.DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING) != 0),
+            .scale_to_surface_extent = game_fixes.activeFlags().scale_to_surface_extent,
+        };
+        game_fixes.onSwapChainCreate(&sc_hook);
+
+        const allow_tearing = sc_hook.allow_tearing;
+        const eff_sync = sc_hook.sync_interval;
+        const present_mode = vk_loader.choosePresentMode(available_modes[0..mode_count], eff_sync, allow_tearing);
+        self.current_sync_interval = eff_sync;
         self.current_allow_tearing = allow_tearing;
 
         const vk_fmt = dxgi.toVkFormat(self.desc1.Format);
@@ -511,8 +521,8 @@ pub const SwapChain = extern struct {
             }
         }
         self.vk_swapchain_fmt = chosen_fmt;
-        var extent_w: u32 = self.desc1.Width;
-        var extent_h: u32 = self.desc1.Height;
+        var extent_w: u32 = sc_hook.width;
+        var extent_h: u32 = sc_hook.height;
         // Triple-buffer when running unlocked (MAILBOX / IMMEDIATE) so high-FPS rendering
         // (90/120/144/240fps) never stalls waiting for compositor scanout release.
         var desired_imgs: u32 = if (present_mode == .mailbox_khr or present_mode == .immediate_khr)
@@ -523,7 +533,7 @@ pub const SwapChain = extern struct {
             if (loader.vkGetPhysicalDeviceSurfaceCapabilitiesKHR) |get_caps| {
                 var caps = vk.SurfaceCapabilitiesKHR{};
                 if (get_caps(pd, self.vk_surface, &caps) == .success) {
-                    if (game_fixes.activeFlags().scale_to_surface_extent and caps.currentExtent.width != 0xFFFF_FFFF and caps.currentExtent.width > 0 and caps.currentExtent.height > 0) {
+                    if (sc_hook.scale_to_surface_extent and caps.currentExtent.width != 0xFFFF_FFFF and caps.currentExtent.width > 0 and caps.currentExtent.height > 0) {
                         extent_w = caps.currentExtent.width;
                         extent_h = caps.currentExtent.height;
                     } else {
@@ -787,8 +797,19 @@ pub const SwapChain = extern struct {
         return true;
     }
 
-    fn present(self_raw: *anyopaque, sync_interval: u32, flags: u32) callconv(win_cc) i32 {
+    fn present(self_raw: *anyopaque, sync_interval_in: u32, flags_in: u32) callconv(win_cc) i32 {
         const self = fromOpaque(self_raw);
+        var present_hook = game_fixes.PresentHookInfo{
+            .sync_interval = sync_interval_in,
+            .flags = flags_in,
+            .backbuffer_w = self.desc1.Width,
+            .backbuffer_h = self.desc1.Height,
+            .surface_w = self.vk_extent_w,
+            .surface_h = self.vk_extent_h,
+        };
+        game_fixes.onPresent(&present_hook);
+        const sync_interval = present_hook.sync_interval;
+        const flags = present_hook.flags;
         const want_tearing = ((flags & dxgi.DXGI_PRESENT_ALLOW_TEARING) != 0) or ((self.desc1.Flags & dxgi.DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING) != 0);
 
         if (self.vk_loader_ptr) |loader| {

@@ -106,7 +106,7 @@ pub fn queryHostDisplayInfo() HostDisplayInfo {
                     const get_caps: PfnGetDeviceCaps = @ptrCast(@alignCast(p_caps));
                     const hdc = get_dc(null);
                     const hz = get_caps(hdc, 116); // VREFRESH
-                    if (hz >= 60 and hz <= 1000) {
+                    if (hz >= 24) {
                         info.refresh_hz = @intCast(hz);
                     }
                     if (k32.GetProcAddress(u32_mod, "ReleaseDC")) |p_rel| {
@@ -122,13 +122,20 @@ pub fn queryHostDisplayInfo() HostDisplayInfo {
 
 const standard_resolutions = [_][2]u32{
     .{ 1280, 720 },
+    .{ 1280, 800 },
     .{ 1600, 900 },
     .{ 1920, 1080 },
+    .{ 1920, 1200 },
+    .{ 2560, 1080 },
     .{ 2560, 1440 },
+    .{ 2560, 1600 },
+    .{ 3440, 1440 },
     .{ 3840, 2160 },
+    .{ 5120, 1440 },
+    .{ 5120, 2160 },
 };
 
-pub const standard_refresh_rates = [_]u32{ 60, 90, 120, 144, 165, 240 };
+pub const standard_refresh_rates = [_]u32{ 30, 60, 75, 90, 120, 144, 165, 240, 300, 360, 480 };
 
 pub const Output = extern struct {
     lpVtbl: *const IDXGIOutputVtbl = &output_vtbl,
@@ -229,8 +236,8 @@ pub const Output = extern struct {
                 break;
             }
         }
-        const max_w = @max(self.width, 1920);
-        const max_h = @max(self.height, 1080);
+        const max_w = if (self.width > 0) self.width else 1920;
+        const max_h = if (self.height > 0) self.height else 1080;
 
         var avail: u32 = 0;
         const cap: u32 = if (desc != null) num_modes.* else 0;

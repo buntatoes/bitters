@@ -29,7 +29,8 @@ Bitters is structured as a modular Direct3D-to-Vulkan translation stack built fr
 |   - Dynamic Render Pass Coalescing & Async Flush / Blit Present   |
 |   - Sub-Allocated GPU Memory & Staging Ring Allocator             |
 |   - Automatic Image Layout & Sync2 Barrier Tracker                |
-|   - Modular Per-Game Profiles (src/games/ + src/game_fixes.zig)   |
+|   - 3-Tier Engine & Per-Game Hook Registry (src/game_fixes.zig,   |
+|     src/engines/, src/games/ - direct GameHooks seams)            |
 |   - Inlined Soju Vulkan 1.4 / SPIR-V 1.6 Specs (src/soju/)        |
 +-------------------------------------------------------------------+
 |  Vulkan 1.3/1.4 Backend (vulkan-1.dll -> Vodka -> Host ICD)       |
@@ -73,7 +74,7 @@ Bitters targets **Vulkan 1.4** (with graceful fallback to Vulkan 1.3 + KHR exten
 - **Async `Flush` & GPU-to-GPU Blit `Present`**: Command buffers are submitted asynchronously without stalling the CPU on `Flush`, and swapchain `Present` performs GPU-to-GPU blits into the acquired swapchain image (scaling cleanly to the live surface extent when the backbuffer resolution differs from the fullscreen/window surface).
 - **Queries (`ID3D11Query`)**: Supports event, occlusion, and timestamp queries for engine synchronization and GPU profiling.
 - **Diagnostic Tracing (`BITTERS_TRACE=1`)**: Opt-in tracing in `src/d3d11/trace.zig` emits structured D3D11/DXGI diagnostics when `BITTERS_TRACE=1` is set in the environment.
-- **Per-Game Profiles (`src/games/` + `src/game_fixes.zig`)**: Universal fixes stay in core modules; game-specific behavioral overrides (such as strict sync, mailbox preference, query flags, or surface-extent scaling) are isolated in per-title files under `src/games/`.
+- **3-Tier Compatibility & Direct-Hook Architecture (`src/game_fixes.zig`, `src/engines/`, `src/games/`)**: Universal fixes stay in core modules; engine-wide hooks (`unity.zig`, `ue4.zig`, `ue5.zig`) and per-title profiles/hooks (`games/g<appid>_<slug>.zig`) are bound once at `DllMain` attach (`initFromProcess`) with zero overhead when `null` and zero cross-game bleed. See Section 6 and [docs/GAME_HOOKS.md](GAME_HOOKS.md).
 
 ### Planned Enhancements
 - **Dedicated Command Stream (CS) Worker Thread**: Offload command-packet draining and `VkCommandBuffer` recording from the game thread onto a lock-free ring queue worker thread.
@@ -98,3 +99,15 @@ Bitters creates swapchains via `VK_KHR_win32_surface` + `VK_KHR_swapchain` on th
 
 - **Dual X11/XWayland + Wayland WSI**: Under **Vodka**, `VK_KHR_win32_surface` maps by default to **X11 / XWayland** (`VK_KHR_xlib_surface`) for Steam Overlay `LD_PRELOAD` compatibility, or to native **Wayland** (`VK_KHR_wayland_surface`, with `wp_fractional_scale_v1`) when opted in (`PISCO_ENABLE_WAYLAND=1` / `PROTON_ENABLE_WAYLAND=1` / `VODKA_FORCE_WAYLAND=1` / `GAMESCOPE_WAYLAND_DISPLAY`), as well as headless offscreen GPU swapchains during automated testing.
 - **High-FPS Triple-Buffered `SyncInterval` Swapchain Handling**: Supports high-refresh displays (**90–240Hz**) with triple-buffered swapchain image counts, fullscreen X11/XWayland surface-extent scaling, and `SyncInterval` mapping (`0` → `IMMEDIATE` / `MAILBOX` when available, `>= 1` → `FIFO`).
+
+---
+
+## 6. 3-Tier Compatibility & Direct-Hook (`GameHooks`) Architecture
+
+Bitters isolates engine-specific and title-specific graphics workarounds from universal DXGI/D3D/Vulkan core code using three tiers coordinated by `src/game_fixes.zig`:
+
+- **Tier 1 (Universal Core)**: `src/dxgi/`, `src/d3d12/`, `src/d3d11/`, `src/d3d10/`, `src/d3d9/`, `src/d3d8/`, `src/shader/`, and `src/vk/` implement standard API behavior with zero title-specific branches.
+- **Tier 2 (Engine Modules)**: `src/engines/` (`registry.zig`, `unity.zig`, `ue4.zig`, `ue5.zig`) provides reusable `EngineProfile` hook bundles resolved by `EngineKind`.
+- **Tier 3 (Isolated Per-Game Modules)**: `src/games/` (`types.zig`, `registry.zig`, `g<appid>_<slug>.zig`) binds per-title `GameProfile` metadata, `GameFixFlags`, and optional `GameHooks` (`on_init`, `on_swapchain_create`, `on_present`, `on_create_shader`).
+
+At `DLL_PROCESS_ATTACH` (`src/dxgi/dllmain.zig`, `src/d3d11/dllmain.zig`), `game_fixes.initFromProcess()` resolves the single active profile by Steam AppID (`PISCO_APPID` → `STEAM_COMPAT_APP_ID` → `SteamAppId`) or executable basename and composes per-game hooks over engine hooks (per-game takes final precedence; unbound `null` hooks incur zero overhead). Core swapchain paths in `src/dxgi/swapchain.zig` invoke `game_fixes.onSwapChainCreate` and `game_fixes.onPresent` directly. For full hook signatures, precedence rules, zero-bleed guarantees, and the staging-to-core promotion workflow, see [GAME_HOOKS.md](GAME_HOOKS.md).

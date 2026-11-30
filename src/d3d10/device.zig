@@ -1009,7 +1009,7 @@ pub const D3D10Shader = extern struct {
             switch (self.shader_kind) {
                 .vertex => riid.eql(d3d10.IID_ID3D10VertexShader),
                 .pixel => riid.eql(d3d10.IID_ID3D10PixelShader),
-                .compute => false,
+                .compute, .geometry, .hull, .domain => false,
             };
         if (match) {
             _ = self.refs.addRef();

@@ -629,7 +629,7 @@ const view_vtbl = ID3D11ViewVtbl{
     .GetDesc = View.getDesc,
 };
 
-pub const ShaderKind = enum(u8) { vertex, pixel, compute };
+pub const ShaderKind = enum(u8) { vertex, pixel, compute, geometry, hull, domain };
 
 /// Compiled shader object storing the original DXBC bytecode, BLAKE3 key, compiled SPIR-V 1.6 words, and Vulkan handle.
 pub const Shader = extern struct {
@@ -651,10 +651,12 @@ pub const Shader = extern struct {
         };
         @memcpy(copy, bytecode);
 
-        // Compile DXBC -> SSA IR -> SPIR-V 1.6 when valid DXBC container bytecode is supplied.
+        // Compile DXBC -> SSA IR -> SPIR-V 1.6 when valid DXBC container bytecode is supplied
+        // for vertex, pixel, and compute stages.
         var spv_ptr: ?[*]u32 = null;
         var spv_len: usize = 0;
-        if (bytecode.len >= 32 and std.mem.eql(u8, bytecode[0..4], "DXBC")) {
+        const compilable_stage = (kind == .vertex or kind == .pixel or kind == .compute);
+        if (compilable_stage and bytecode.len >= 32 and std.mem.eql(u8, bytecode[0..4], "DXBC")) {
             if (shader_compiler.compileDxbcToSpirv(std.heap.page_allocator, bytecode)) |words| {
                 spv_ptr = words.ptr;
                 spv_len = words.len;
@@ -702,6 +704,7 @@ pub const Shader = extern struct {
             .vertex => riid.eql(abi.IID.ID3D11VertexShader),
             .pixel => riid.eql(abi.IID.ID3D11PixelShader),
             .compute => riid.eql(abi.IID.ID3D11ComputeShader),
+            .geometry, .hull, .domain => false,
         };
         if (match) {
             _ = self.refs.addRef();
