@@ -7,11 +7,12 @@ const PeDllSpec = struct {
     name: []const u8,
     src: []const u8,
     out_file: []const u8,
+    def_file: ?[]const u8 = null,
 };
 
 const pe_dlls = [_]PeDllSpec{
     .{ .name = "dxgi", .src = "src/dxgi/dllmain.zig", .out_file = "dxgi.dll" },
-    .{ .name = "d3d12", .src = "src/d3d12/dllmain.zig", .out_file = "d3d12.dll" },
+    .{ .name = "d3d12", .src = "src/d3d12/dllmain.zig", .out_file = "d3d12.dll", .def_file = "src/d3d12/d3d12.def" },
     .{ .name = "d3d12core", .src = "src/d3d12/core_dllmain.zig", .out_file = "d3d12core.dll" },
     .{ .name = "d3d11", .src = "src/d3d11/dllmain.zig", .out_file = "d3d11.dll" },
     .{ .name = "d3d10core", .src = "src/d3d10/dllmain.zig", .out_file = "d3d10core.dll" },
@@ -104,6 +105,9 @@ pub fn build(b: *std.Build) void {
                     .linkage = .dynamic,
                     .root_module = dll_mod,
                 });
+                if (ds.def_file) |df| {
+                    dll.win32_module_definition = b.path(df);
+                }
 
                 const inst = b.addInstallFileWithDir(
                     dll.getEmittedBin(),

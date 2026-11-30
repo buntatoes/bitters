@@ -155,7 +155,10 @@ pub const Context = extern struct {
     bound_cs: ?*res.Shader = null,
     bound_il: ?*res.StateObject = null,
     bound_blend: ?*res.StateObject = null,
+    blend_factor: [4]f32 = .{ 1, 1, 1, 1 },
+    sample_mask: u32 = 0xFFFF_FFFF,
     bound_ds: ?*res.StateObject = null,
+    stencil_ref: u32 = 0,
     bound_rs: ?*res.StateObject = null,
     bound_vbs: [executor.MAX_BOUND_VBS]?*res.Buffer = @splat(null),
     vb_strides: [executor.MAX_BOUND_VBS]u32 = @splat(0),
@@ -289,20 +292,38 @@ pub const Context = extern struct {
     ) void {
         self.draw_calls += 1;
         const vs = self.bound_vs orelse return;
-        const ps = self.bound_ps orelse return;
-        if (vs.spirvWords().len == 0 or ps.spirvWords().len == 0) {
+        const ps = self.bound_ps;
+        if (vs.spirvWords().len == 0) {
             if (self.draw_calls <= 20) {
-                trace.log("bitters-draw: skipped #{d} empty spirv vs={d} ps={d}\n", .{ self.draw_calls, vs.spirvWords().len, ps.spirvWords().len });
+                trace.log("bitters-draw: skipped #{d} empty vs spirv\n", .{self.draw_calls});
             }
             return;
         }
+        if (ps) |p| {
+            if (p.spirvWords().len == 0) {
+                if (self.draw_calls <= 20) {
+                    trace.log("bitters-draw: skipped #{d} empty ps spirv\n", .{self.draw_calls});
+                }
+                return;
+            }
+        }
 
-        const rtv = self.bound_rtvs[0] orelse return;
-        const rtv_res = rtv.resource orelse return;
         const Header = extern struct { lpVtbl: usize, tag: res.ResourceTag };
-        const rhdr: *const Header = @ptrCast(@alignCast(rtv_res));
-        if (rhdr.tag != .texture2d) return;
-        const rtv_tex: *res.Texture2D = @ptrCast(@alignCast(rtv_res));
+        var rtv_texs: [executor.MAX_BOUND_RTVS]?*res.Texture2D = @splat(null);
+        var rtv_views: [executor.MAX_BOUND_RTVS]?*res.View = @splat(null);
+        var rtv_count: u32 = 0;
+        for (0..executor.MAX_BOUND_RTVS) |i| {
+            if (self.bound_rtvs[i]) |rtv| {
+                if (rtv.resource) |rtv_res| {
+                    const rhdr: *const Header = @ptrCast(@alignCast(rtv_res));
+                    if (rhdr.tag == .texture2d) {
+                        rtv_texs[i] = @ptrCast(@alignCast(rtv_res));
+                        rtv_views[i] = rtv;
+                        rtv_count = @intCast(i + 1);
+                    }
+                }
+            }
+        }
 
         var dsv_tex: ?*res.Texture2D = null;
         if (self.bound_dsv) |dsv| {
@@ -311,6 +332,8 @@ pub const Context = extern struct {
                 if (dhdr.tag == .texture2d) dsv_tex = @ptrCast(@alignCast(dres));
             }
         }
+        if (rtv_count == 0 and dsv_tex == null) return;
+        if (rtv_count > 0 and ps == null) return;
 
         const dev = self.parent_device orelse return;
         const gpu = dev.ensureGpuDevice() orelse return;
@@ -342,12 +365,15 @@ pub const Context = extern struct {
             .vs_samplers = self.bound_vs_samplers,
             .ps_srvs = self.bound_ps_srvs,
             .ps_samplers = self.bound_ps_samplers,
-            .rtv_tex = rtv_tex,
-            .rtv_view = rtv,
+            .rtv_count = rtv_count,
+            .rtv_texs = rtv_texs,
+            .rtv_views = rtv_views,
             .dsv_tex = dsv_tex,
             .rasterizer = self.bound_rs,
             .depth_stencil = self.bound_ds,
+            .stencil_ref = self.stencil_ref,
             .blend = self.bound_blend,
+            .blend_factor = self.blend_factor,
             .viewport = if (self.viewport_count > 0) self.viewports[0] else null,
             .scissor = if (self.scissor_count > 0) self.scissors[0] else null,
         };
@@ -355,8 +381,9 @@ pub const Context = extern struct {
             self.gpu_draws_executed += 1;
         } else |err| {
             if (self.draw_calls <= 30 or (self.draw_calls % 200) == 0) {
+                const ref_tex = rtv_texs[0] orelse dsv_tex.?;
                 trace.log("bitters-draw: recordDraw #{d} FAILED err={s} rt={d}x{d} fmt={d} cnt={d} idx={d}\n", .{
-                    self.draw_calls, @errorName(err), rtv_tex.desc.Width, rtv_tex.desc.Height, @intFromEnum(rtv_tex.desc.Format), count, @as(u32, if (indexed) 1 else 0),
+                    self.draw_calls, @errorName(err), ref_tex.desc.Width, ref_tex.desc.Height, @intFromEnum(ref_tex.desc.Format), count, @as(u32, if (indexed) 1 else 0),
                 });
             }
         }
@@ -497,11 +524,16 @@ pub const Context = extern struct {
     ) callconv(win_cc) void {
         copyResource(self_raw, dst_raw, src_raw);
     }
-    fn omSetBlendState(self_raw: *anyopaque, state_raw: ?*anyopaque, _: ?*const [4]f32, _: u32) callconv(win_cc) void {
-        fromOpaque(self_raw).bound_blend = if (state_raw) |p| @ptrCast(@alignCast(p)) else null;
+    fn omSetBlendState(self_raw: *anyopaque, state_raw: ?*anyopaque, blend_factor: ?*const [4]f32, sample_mask: u32) callconv(win_cc) void {
+        const self = fromOpaque(self_raw);
+        self.bound_blend = if (state_raw) |p| @ptrCast(@alignCast(p)) else null;
+        self.blend_factor = if (blend_factor) |bf| bf.* else .{ 1, 1, 1, 1 };
+        self.sample_mask = sample_mask;
     }
-    fn omSetDepthStencilState(self_raw: *anyopaque, state_raw: ?*anyopaque, _: u32) callconv(win_cc) void {
-        fromOpaque(self_raw).bound_ds = if (state_raw) |p| @ptrCast(@alignCast(p)) else null;
+    fn omSetDepthStencilState(self_raw: *anyopaque, state_raw: ?*anyopaque, stencil_ref: u32) callconv(win_cc) void {
+        const self = fromOpaque(self_raw);
+        self.bound_ds = if (state_raw) |p| @ptrCast(@alignCast(p)) else null;
+        self.stencil_ref = stencil_ref;
     }
     fn rsSetState(self_raw: *anyopaque, state_raw: ?*anyopaque) callconv(win_cc) void {
         fromOpaque(self_raw).bound_rs = if (state_raw) |p| @ptrCast(@alignCast(p)) else null;
@@ -560,9 +592,11 @@ pub const Context = extern struct {
             }
         }
     }
-    fn clearDepthStencilView(self_raw: *anyopaque, dsv_raw: ?*anyopaque, clear_flags: u32, depth: f32, _: u8) callconv(win_cc) void {
+    fn clearDepthStencilView(self_raw: *anyopaque, dsv_raw: ?*anyopaque, clear_flags: u32, depth: f32, stencil: u8) callconv(win_cc) void {
         fromOpaque(self_raw).clear_calls += 1;
-        if ((clear_flags & 1) == 0) return; // Only clear depth when D3D11_CLEAR_DEPTH (1) is set
+        const clear_d = (clear_flags & 1) != 0;
+        const clear_s = (clear_flags & 2) != 0;
+        if (!clear_d and !clear_s) return;
         const dsv_p = dsv_raw orelse return;
         const view: *res.View = @ptrCast(@alignCast(dsv_p));
         const res_unk = view.resource orelse return;
@@ -570,8 +604,14 @@ pub const Context = extern struct {
         const hdr: *const Header = @ptrCast(@alignCast(res_unk));
         if (hdr.tag == .texture2d) {
             const tex: *res.Texture2D = @ptrCast(@alignCast(res_unk));
-            tex.pending_clear = true;
-            tex.clear_depth = depth;
+            if (clear_d) {
+                tex.pending_clear = true;
+                tex.clear_depth = depth;
+            }
+            if (clear_s) {
+                tex.pending_stencil_clear = true;
+                tex.clear_stencil = stencil;
+            }
             tex.has_contents = true;
         }
     }
@@ -774,14 +814,9 @@ pub const Context = extern struct {
     fn csSetShader(self_raw: *anyopaque, cs: ?*anyopaque, _: ?*const anyopaque, _: u32) callconv(win_cc) void {
         fromOpaque(self_raw).bound_cs = if (cs) |p| @ptrCast(@alignCast(p)) else null;
     }
-    fn flush(self_raw: *anyopaque) callconv(win_cc) void {
-        const self = fromOpaque(self_raw);
-        if (self.parent_device) |dev| {
-            if (dev.gpu_dev) |gp| {
-                const gpu: *executor.GpuDevice = @ptrCast(@alignCast(gp));
-                gpu.flushFrame();
-            }
-        }
+    fn flush(_: *anyopaque) callconv(win_cc) void {
+        // D3D11 ID3D11DeviceContext::Flush is an asynchronous submission hint, not a CPU-GPU fence stall.
+        // Batched commands are submitted asynchronously on Present (or on-demand before CPU readback).
     }
     fn noopVoid(_: *anyopaque) callconv(win_cc) void {}
     fn noopArgs1(_: *anyopaque, _: usize) callconv(win_cc) void {}

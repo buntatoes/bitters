@@ -399,6 +399,7 @@ const LowerCtx = struct {
     ssa_regs: std.ArrayList(ValueId) = .empty,
     reg_dirty: std.ArrayList(bool) = .empty,
     out_regs: std.ArrayList(ValueId) = .empty,
+    out_shadow_temps: std.ArrayList(u32) = .empty,
     cf_stack: std.ArrayList(CfFrame) = .empty,
     thread_id_io: ?u32 = null,
 
@@ -406,7 +407,21 @@ const LowerCtx = struct {
         self.ssa_regs.deinit(self.allocator);
         self.reg_dirty.deinit(self.allocator);
         self.out_regs.deinit(self.allocator);
+        self.out_shadow_temps.deinit(self.allocator);
         self.cf_stack.deinit(self.allocator);
+    }
+
+    fn ensureOutShadowTemp(self: *LowerCtx, io_idx: u32) !u32 {
+        while (self.out_shadow_temps.items.len <= io_idx) {
+            try self.out_shadow_temps.append(self.allocator, INVALID_VALUE);
+        }
+        if (self.out_shadow_temps.items[io_idx] == INVALID_VALUE) {
+            const slot = self.ir.temp_count;
+            try self.ensureTempCount(slot + 1);
+            self.out_shadow_temps.items[io_idx] = slot;
+            self.ir.uses_temp_slots = true;
+        }
+        return self.out_shadow_temps.items[io_idx];
     }
 
     fn ensureTempCount(self: *LowerCtx, count: u32) !void {
@@ -677,6 +692,10 @@ const LowerCtx = struct {
             .output => blk: {
                 const reg = op.indices[0];
                 const io_idx = try self.findOrCreateIo(.output, reg);
+                if (self.has_control_flow) {
+                    const shadow = try self.ensureOutShadowTemp(io_idx);
+                    break :blk try self.readTemp(shadow);
+                }
                 if (io_idx < self.out_regs.items.len and self.out_regs.items[io_idx] != INVALID_VALUE) {
                     break :blk self.out_regs.items[io_idx];
                 }
@@ -853,21 +872,33 @@ const LowerCtx = struct {
             .output => {
                 const reg = dst.indices[0];
                 const io_idx = try self.findOrCreateIo(.output, reg);
-                while (self.out_regs.items.len <= io_idx) {
-                    try self.out_regs.append(self.allocator, INVALID_VALUE);
-                }
-                if (dst.write_mask != 0xF) {
-                    const prev = if (self.out_regs.items[io_idx] != INVALID_VALUE)
-                        self.out_regs.items[io_idx]
-                    else
-                        try self.ir.emit(self.allocator, self.cur_block, Type.vec4f, .{
-                            .const_vec4f = .{ 0.0, 0.0, 0.0, 0.0 },
+                if (self.has_control_flow) {
+                    const shadow = try self.ensureOutShadowTemp(io_idx);
+                    if (dst.write_mask != 0xF) {
+                        const prev = try self.readTemp(shadow);
+                        val = try self.ir.emit(self.allocator, self.cur_block, Type.vec4f, .{
+                            .write_mask_merge = .{ .dst = prev, .src = val, .mask = dst.write_mask },
                         });
-                    val = try self.ir.emit(self.allocator, self.cur_block, Type.vec4f, .{
-                        .write_mask_merge = .{ .dst = prev, .src = val, .mask = dst.write_mask },
-                    });
+                    }
+                    self.ssa_regs.items[shadow] = val;
+                    self.reg_dirty.items[shadow] = true;
+                } else {
+                    while (self.out_regs.items.len <= io_idx) {
+                        try self.out_regs.append(self.allocator, INVALID_VALUE);
+                    }
+                    if (dst.write_mask != 0xF) {
+                        const prev = if (self.out_regs.items[io_idx] != INVALID_VALUE)
+                            self.out_regs.items[io_idx]
+                        else
+                            try self.ir.emit(self.allocator, self.cur_block, Type.vec4f, .{
+                                .const_vec4f = .{ 0.0, 0.0, 0.0, 0.0 },
+                            });
+                        val = try self.ir.emit(self.allocator, self.cur_block, Type.vec4f, .{
+                            .write_mask_merge = .{ .dst = prev, .src = val, .mask = dst.write_mask },
+                        });
+                    }
+                    self.out_regs.items[io_idx] = val;
                 }
-                self.out_regs.items[io_idx] = val;
                 const io_ty = self.ir.io_vars.items[io_idx].ty;
                 const store_val: ValueId = if (io_ty.eql(Type.vec4u))
                     try self.ir.emit(self.allocator, self.cur_block, Type.vec4u, .{
@@ -1618,23 +1649,49 @@ pub fn lowerDxbcToIr(allocator: std.mem.Allocator, mod: *const dxbc.DxbcModule) 
             },
             .ld => {
                 // ld dst, srcAddress(ivec4: xy=coord, w=lod), srcResource(t#)
-                const addr_i4 = try ctx.readSourceVec4I32(inst.operands[1]);
-                const coord_i2 = try ir.emit(allocator, ctx.cur_block, Type.vec2i, .{
-                    .swizzle = .{ .src = addr_i4, .swizzle = .{ 0, 1, 0, 0 }, .out_count = 2 },
-                });
-                const lod_i = try ir.emit(allocator, ctx.cur_block, Type.i32_ty, .{
-                    .extract = .{ .src = addr_i4, .index = 3 },
-                });
-                const tex_b = try ctx.findOrCreateBinding(.sampled_image_2d, inst.operands[2].indices[0], 0, 0);
-                const fetched = try ir.emit(allocator, ctx.cur_block, Type.vec4f, .{
-                    .texel_fetch_2d = .{
-                        .texture_binding = tex_b,
-                        .coord = coord_i2,
-                        .lod = lod_i,
-                    },
-                });
-                const swizzled = try ctx.applySwizzle(fetched, inst.operands[2].swizzle);
-                try ctx.writeDest(inst.operands[0], swizzled, inst.saturate);
+                const res_slot = inst.operands[2].indices[0];
+                var existing_buf_b: ?u32 = null;
+                for (ir.bindings.items, 0..) |b, bi| {
+                    if (b.kind == .storage_buffer_ro and b.d3d_slot == res_slot) {
+                        existing_buf_b = @intCast(bi);
+                        break;
+                    }
+                }
+                if (existing_buf_b) |buf_b| {
+                    // Typed Buffer<T> SRV load: index by address.x with 16-byte vec4 stride.
+                    if (ir.bindings.items[buf_b].stride_bytes < 16) {
+                        ir.bindings.items[buf_b].stride_bytes = 16;
+                    }
+                    const elem_idx = try ctx.readSourceScalarU32(inst.operands[1]);
+                    const zero_off = try ir.emit(allocator, ctx.cur_block, Type.u32_ty, .{ .const_u32 = 0 });
+                    const loaded = try ir.emit(allocator, ctx.cur_block, Type.vec4f, .{
+                        .load_structured = .{
+                            .binding_index = buf_b,
+                            .elem_index = elem_idx,
+                            .byte_offset = zero_off,
+                        },
+                    });
+                    const swizzled = try ctx.applySwizzle(loaded, inst.operands[2].swizzle);
+                    try ctx.writeDest(inst.operands[0], swizzled, inst.saturate);
+                } else {
+                    const addr_i4 = try ctx.readSourceVec4I32(inst.operands[1]);
+                    const coord_i2 = try ir.emit(allocator, ctx.cur_block, Type.vec2i, .{
+                        .swizzle = .{ .src = addr_i4, .swizzle = .{ 0, 1, 0, 0 }, .out_count = 2 },
+                    });
+                    const lod_i = try ir.emit(allocator, ctx.cur_block, Type.i32_ty, .{
+                        .extract = .{ .src = addr_i4, .index = 3 },
+                    });
+                    const tex_b = try ctx.findOrCreateBinding(.sampled_image_2d, res_slot, 0, 0);
+                    const fetched = try ir.emit(allocator, ctx.cur_block, Type.vec4f, .{
+                        .texel_fetch_2d = .{
+                            .texture_binding = tex_b,
+                            .coord = coord_i2,
+                            .lod = lod_i,
+                        },
+                    });
+                    const swizzled = try ctx.applySwizzle(fetched, inst.operands[2].swizzle);
+                    try ctx.writeDest(inst.operands[0], swizzled, inst.saturate);
+                }
             },
             .resinfo => {
                 // resinfo[_rcpFloat|_uint] dst, srcMipLevel, srcResource(t#)

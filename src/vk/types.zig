@@ -590,6 +590,8 @@ pub const IndexType = enum(u32) {
 pub const DynamicState = enum(u32) {
     viewport = 0,
     scissor = 1,
+    blend_constants = 4,
+    stencil_reference = 8,
 };
 
 pub const AttachmentLoadOp = enum(u32) {

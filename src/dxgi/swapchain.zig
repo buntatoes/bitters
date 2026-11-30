@@ -153,6 +153,10 @@ pub const SwapChain = extern struct {
     present_count: u32 = 0,
     current_image_index: u32 = 0,
     image_count: u32 = 2,
+    current_sync_interval: u32 = 0,
+    current_allow_tearing: bool = false,
+    has_presented: bool = false,
+    default_refresh_hz: u32 = 60,
     vk_loader_ptr: ?*const vk_loader.Loader = null,
     vk_instance: vk.Instance = null,
     vk_phys_dev: vk.PhysicalDevice = null,
@@ -287,6 +291,7 @@ pub const SwapChain = extern struct {
         if (d1.BufferCount < 2) d1.BufferCount = 2;
         if (d1.Format == .UNKNOWN) d1.Format = .B8G8R8A8_UNORM;
 
+        const host = adapter_mod.queryHostDisplayInfo();
         ptr.* = .{
             .parent_factory = parent_factory,
             .parent_addref = parent_addref,
@@ -297,6 +302,7 @@ pub const SwapChain = extern struct {
             .desc1 = d1,
             .fullscreen_desc = fs_desc_in,
             .fullscreen = if (fs_desc_in.Windowed == 0) 1 else 0,
+            .default_refresh_hz = host.refresh_hz,
             .vk_loader_ptr = loader,
             .vk_instance = vk_instance,
             .vk_phys_dev = vk_phys_dev,
@@ -323,7 +329,7 @@ pub const SwapChain = extern struct {
                 .RefreshRate = if (self.fullscreen_desc.RefreshRate.Numerator != 0)
                     self.fullscreen_desc.RefreshRate
                 else
-                    .{ .Numerator = 60, .Denominator = 1 },
+                    .{ .Numerator = self.default_refresh_hz, .Denominator = 1 },
                 .Format = self.desc1.Format,
                 .ScanlineOrdering = self.fullscreen_desc.ScanlineOrdering,
                 .Scaling = self.fullscreen_desc.Scaling,
@@ -441,10 +447,10 @@ pub const SwapChain = extern struct {
             }
         }
 
-        self.recreateVkSwapchain(0);
+        self.recreateVkSwapchain(0, (self.desc1.Flags & dxgi.DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING) != 0);
     }
 
-    fn recreateVkSwapchain(self: *SwapChain, sync_interval: u32) void {
+    fn recreateVkSwapchain(self: *SwapChain, sync_interval: u32, allow_tearing_flag: bool) void {
         const loader = self.vk_loader_ptr orelse return;
         const dev = self.vk_device orelse return;
         const create_sc = loader.vkCreateSwapchainKHR orelse return;
@@ -462,8 +468,10 @@ pub const SwapChain = extern struct {
             }
         }
 
-        const allow_tearing = (self.desc1.Flags & dxgi.DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING) != 0;
+        const allow_tearing = allow_tearing_flag or ((self.desc1.Flags & dxgi.DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING) != 0);
         const present_mode = vk_loader.choosePresentMode(available_modes[0..mode_count], sync_interval, allow_tearing);
+        self.current_sync_interval = sync_interval;
+        self.current_allow_tearing = allow_tearing;
 
         const vk_fmt = dxgi.toVkFormat(self.desc1.Format);
         var chosen_fmt: vk.Format = if (vk_fmt == .undefined) .b8g8r8a8_unorm else vk_fmt;
@@ -500,9 +508,15 @@ pub const SwapChain = extern struct {
             }
         }
         self.vk_swapchain_fmt = chosen_fmt;
+        // Triple-buffer when running unlocked (MAILBOX / IMMEDIATE) so high-FPS rendering
+        // (90/120/144/240fps) never stalls waiting for compositor scanout release.
+        const desired_imgs: u32 = if (present_mode == .mailbox_khr or present_mode == .immediate_khr)
+            @max(self.desc1.BufferCount, 3)
+        else
+            @max(self.desc1.BufferCount, 2);
         const sci = vk.SwapchainCreateInfoKHR{
             .surface = self.vk_surface,
-            .minImageCount = @max(self.desc1.BufferCount, 2),
+            .minImageCount = desired_imgs,
             .imageFormat = chosen_fmt,
             .imageColorSpace = chosen_cs,
             .imageExtent = .{ .width = self.desc1.Width, .height = self.desc1.Height },
@@ -748,16 +762,23 @@ pub const SwapChain = extern struct {
 
     fn present(self_raw: *anyopaque, sync_interval: u32, flags: u32) callconv(win_cc) i32 {
         const self = fromOpaque(self_raw);
-        _ = flags;
+        const want_tearing = ((flags & dxgi.DXGI_PRESENT_ALLOW_TEARING) != 0) or ((self.desc1.Flags & dxgi.DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING) != 0);
 
         if (self.vk_loader_ptr) |loader| {
             if (self.vk_device != null and self.vk_queue != null and self.vk_swapchain != vk.NULL_HANDLE) {
+                const sync_changed = (sync_interval == 0) != (self.current_sync_interval == 0);
+                const tearing_changed = (sync_interval == 0) and (want_tearing != self.current_allow_tearing);
+                if ((!self.has_presented and sync_changed) or (self.has_presented and (sync_changed or tearing_changed))) {
+                    self.recreateVkSwapchain(sync_interval, want_tearing);
+                }
+                self.has_presented = true;
+
                 const acq_sem = self.vk_acquire_sems[self.present_count % self.vk_acquire_sems.len];
                 var img_idx: u32 = self.current_image_index;
                 if (loader.vkAcquireNextImageKHR) |acq| {
                     const acq_res = acq(self.vk_device, self.vk_swapchain, std.math.maxInt(u64), acq_sem, vk.NULL_HANDLE, &img_idx);
                     if (acq_res == .error_out_of_date_khr) {
-                        self.recreateVkSwapchain(0);
+                        self.recreateVkSwapchain(sync_interval, want_tearing);
                         self.present_count +%= 1;
                         return HResult.S_OK;
                     }
@@ -804,7 +825,7 @@ pub const SwapChain = extern struct {
                     };
                     const res = qp(self.vk_queue, &pi);
                     if (res == .error_out_of_date_khr) {
-                        self.recreateVkSwapchain(sync_interval);
+                        self.recreateVkSwapchain(sync_interval, want_tearing);
                     }
                 }
                 self.current_image_index = (img_idx + 1) % @max(self.image_count, 1);
@@ -866,7 +887,7 @@ pub const SwapChain = extern struct {
         } else if (self.device_unk) |du| {
             if (self.backbuffer_unk != null) self.allocateBackbufferViaComDevice(du);
         }
-        self.recreateVkSwapchain(0);
+        self.recreateVkSwapchain(self.current_sync_interval, self.current_allow_tearing);
         return HResult.S_OK;
     }
 

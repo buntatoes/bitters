@@ -77,6 +77,8 @@ pub const PfnCmdBindPipeline = *const fn (vk.CommandBuffer, u32, vk.Pipeline) ca
 pub const PfnCmdBindDescriptorSets = *const fn (vk.CommandBuffer, u32, vk.PipelineLayout, u32, u32, [*]const vk.DescriptorSet, u32, ?[*]const u32) callconv(vk_cc) void;
 pub const PfnCmdSetViewport = *const fn (vk.CommandBuffer, u32, u32, [*]const vk.Viewport) callconv(vk_cc) void;
 pub const PfnCmdSetScissor = *const fn (vk.CommandBuffer, u32, u32, [*]const vk.Rect2D) callconv(vk_cc) void;
+pub const PfnCmdSetBlendConstants = *const fn (vk.CommandBuffer, *const [4]f32) callconv(vk_cc) void;
+pub const PfnCmdSetStencilReference = *const fn (vk.CommandBuffer, u32, u32) callconv(vk_cc) void;
 pub const PfnCmdBindVertexBuffers = *const fn (vk.CommandBuffer, u32, u32, [*]const vk.Buffer, [*]const u64) callconv(vk_cc) void;
 pub const PfnCmdBindIndexBuffer = *const fn (vk.CommandBuffer, vk.Buffer, u64, vk.IndexType) callconv(vk_cc) void;
 pub const PfnCmdDraw = *const fn (vk.CommandBuffer, u32, u32, u32, u32) callconv(vk_cc) void;
@@ -192,6 +194,8 @@ pub const Loader = struct {
     vkCmdBindDescriptorSets: ?PfnCmdBindDescriptorSets = null,
     vkCmdSetViewport: ?PfnCmdSetViewport = null,
     vkCmdSetScissor: ?PfnCmdSetScissor = null,
+    vkCmdSetBlendConstants: ?PfnCmdSetBlendConstants = null,
+    vkCmdSetStencilReference: ?PfnCmdSetStencilReference = null,
     vkCmdBindVertexBuffers: ?PfnCmdBindVertexBuffers = null,
     vkCmdBindIndexBuffer: ?PfnCmdBindIndexBuffer = null,
     vkCmdDraw: ?PfnCmdDraw = null,
@@ -291,6 +295,8 @@ pub const Loader = struct {
         self.vkCmdBindDescriptorSets = resolveMod(PfnCmdBindDescriptorSets, k32.GetProcAddress, mod, "vkCmdBindDescriptorSets");
         self.vkCmdSetViewport = resolveMod(PfnCmdSetViewport, k32.GetProcAddress, mod, "vkCmdSetViewport");
         self.vkCmdSetScissor = resolveMod(PfnCmdSetScissor, k32.GetProcAddress, mod, "vkCmdSetScissor");
+        self.vkCmdSetBlendConstants = resolveMod(PfnCmdSetBlendConstants, k32.GetProcAddress, mod, "vkCmdSetBlendConstants");
+        self.vkCmdSetStencilReference = resolveMod(PfnCmdSetStencilReference, k32.GetProcAddress, mod, "vkCmdSetStencilReference");
         self.vkCmdBindVertexBuffers = resolveMod(PfnCmdBindVertexBuffers, k32.GetProcAddress, mod, "vkCmdBindVertexBuffers");
         self.vkCmdBindIndexBuffer = resolveMod(PfnCmdBindIndexBuffer, k32.GetProcAddress, mod, "vkCmdBindIndexBuffer");
         self.vkCmdDraw = resolveMod(PfnCmdDraw, k32.GetProcAddress, mod, "vkCmdDraw");
@@ -354,6 +360,12 @@ pub const Loader = struct {
         }
         if (self.vkCmdBlitImage == null) {
             self.vkCmdBlitImage = castProc(PfnCmdBlitImage, gipa(instance, "vkCmdBlitImage"));
+        }
+        if (self.vkCmdSetBlendConstants == null) {
+            self.vkCmdSetBlendConstants = castProc(PfnCmdSetBlendConstants, gipa(instance, "vkCmdSetBlendConstants"));
+        }
+        if (self.vkCmdSetStencilReference == null) {
+            self.vkCmdSetStencilReference = castProc(PfnCmdSetStencilReference, gipa(instance, "vkCmdSetStencilReference"));
         }
     }
 

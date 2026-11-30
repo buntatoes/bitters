@@ -11,6 +11,7 @@ const abi = @import("../com/abi.zig");
 const simd_hash = @import("../simd/hash.zig");
 const dxso = @import("../shader/dxso.zig");
 const dxgi = @import("../dxgi/types.zig");
+const dxgi_adapter = @import("../dxgi/adapter.zig");
 const dxgi_factory = @import("../dxgi/factory.zig");
 const dxgi_swapchain = @import("../dxgi/swapchain.zig");
 const d3d11_types = @import("../d3d11/types.zig");
@@ -1374,10 +1375,11 @@ pub const SwapChain9 = extern struct {
     }
     fn getDisplayMode(self_raw: *anyopaque, out: *d3d9.D3DDISPLAYMODE) callconv(win_cc) i32 {
         const self = fromOpaque(self_raw);
+        const host = dxgi_adapter.queryHostDisplayInfo();
         out.* = .{
             .Width = self.pp.BackBufferWidth,
             .Height = self.pp.BackBufferHeight,
-            .RefreshRate = 60,
+            .RefreshRate = if (self.pp.FullScreen_RefreshRateInHz != 0) self.pp.FullScreen_RefreshRateInHz else host.refresh_hz,
             .Format = self.pp.BackBufferFormat,
         };
         return d3d9.D3D_OK;
@@ -2563,6 +2565,8 @@ pub const Device9 = extern struct {
             self.ps_cb0.gpu_dirty = true;
         }
 
+        var rtv_texs: [executor.MAX_BOUND_RTVS]?*res.Texture2D = @splat(null);
+        rtv_texs[0] = rt.tex;
         var state = executor.DrawState{
             .indexed = indexed,
             .count = count,
@@ -2573,7 +2577,8 @@ pub const Device9 = extern struct {
             .vs = vs_sh,
             .ps = ps_sh,
             .il = self.resolveInputLayout(),
-            .rtv_tex = rt.tex,
+            .rtv_count = 1,
+            .rtv_texs = rtv_texs,
             .dsv_tex = if (self.depth_stencil) |ds| ds.tex else null,
             .rasterizer = self.rs_state,
             .depth_stencil = self.ds_state,
@@ -3134,13 +3139,14 @@ const device9_vtbl = IDirect3DDevice9Vtbl{
 // Direct3D9 / Direct3D9Ex Factory COM Object
 // ============================================================================
 
-const standard_d3d9_modes = [_]d3d9.D3DDISPLAYMODE{
-    .{ .Width = 640, .Height = 480, .RefreshRate = 60, .Format = .X8R8G8B8 },
-    .{ .Width = 800, .Height = 600, .RefreshRate = 60, .Format = .X8R8G8B8 },
-    .{ .Width = 1024, .Height = 768, .RefreshRate = 60, .Format = .X8R8G8B8 },
-    .{ .Width = 1280, .Height = 720, .RefreshRate = 60, .Format = .X8R8G8B8 },
-    .{ .Width = 1920, .Height = 1080, .RefreshRate = 60, .Format = .X8R8G8B8 },
-    .{ .Width = 2560, .Height = 1440, .RefreshRate = 60, .Format = .X8R8G8B8 },
+const standard_d3d9_resolutions = [_][2]u32{
+    .{ 640, 480 },
+    .{ 800, 600 },
+    .{ 1024, 768 },
+    .{ 1280, 720 },
+    .{ 1920, 1080 },
+    .{ 2560, 1440 },
+    .{ 3840, 2160 },
 };
 
 fn copyAsciiZ(comptime N: usize, dst: *[N]u8, src: []const u8) void {
@@ -3229,19 +3235,28 @@ pub const Direct3D9 = extern struct {
     fn getAdapterModeCount(_: *anyopaque, adapter: u32, fmt: d3d9.D3DFORMAT) callconv(win_cc) u32 {
         if (adapter != 0) return 0;
         if (d3d9.toDxgiFormat(fmt) == .UNKNOWN) return 0;
-        return standard_d3d9_modes.len;
+        return standard_d3d9_resolutions.len * dxgi_adapter.standard_refresh_rates.len;
     }
     fn enumAdapterModes(_: *anyopaque, adapter: u32, fmt: d3d9.D3DFORMAT, mode_idx: u32, out: *d3d9.D3DDISPLAYMODE) callconv(win_cc) i32 {
-        if (adapter != 0 or mode_idx >= standard_d3d9_modes.len or d3d9.toDxgiFormat(fmt) == .UNKNOWN) {
+        const total = standard_d3d9_resolutions.len * dxgi_adapter.standard_refresh_rates.len;
+        if (adapter != 0 or mode_idx >= total or d3d9.toDxgiFormat(fmt) == .UNKNOWN) {
             return d3d9.D3DERR_INVALIDCALL;
         }
-        out.* = standard_d3d9_modes[mode_idx];
-        out.Format = fmt;
+        const rate_idx = mode_idx / standard_d3d9_resolutions.len;
+        const res_idx = mode_idx % standard_d3d9_resolutions.len;
+        const r = standard_d3d9_resolutions[res_idx];
+        out.* = .{
+            .Width = r[0],
+            .Height = r[1],
+            .RefreshRate = dxgi_adapter.standard_refresh_rates[rate_idx],
+            .Format = fmt,
+        };
         return d3d9.D3D_OK;
     }
     fn getAdapterDisplayMode(_: *anyopaque, adapter: u32, out: *d3d9.D3DDISPLAYMODE) callconv(win_cc) i32 {
         if (adapter != 0) return d3d9.D3DERR_INVALIDCALL;
-        out.* = .{ .Width = 1920, .Height = 1080, .RefreshRate = 60, .Format = .X8R8G8B8 };
+        const host = dxgi_adapter.queryHostDisplayInfo();
+        out.* = .{ .Width = host.width, .Height = host.height, .RefreshRate = host.refresh_hz, .Format = .X8R8G8B8 };
         return d3d9.D3D_OK;
     }
     fn checkDeviceType(_: *anyopaque, adapter: u32, _: d3d9.D3DDEVTYPE, display_fmt: d3d9.D3DFORMAT, bb_fmt: d3d9.D3DFORMAT, _: i32) callconv(win_cc) i32 {
@@ -3319,11 +3334,12 @@ pub const Direct3D9 = extern struct {
     }
     fn getAdapterDisplayModeEx(_: *anyopaque, adapter: u32, out: *d3d9.D3DDISPLAYMODEEX, rot: ?*u32) callconv(win_cc) i32 {
         if (adapter != 0) return d3d9.D3DERR_INVALIDCALL;
+        const host = dxgi_adapter.queryHostDisplayInfo();
         out.* = .{
             .Size = @sizeOf(d3d9.D3DDISPLAYMODEEX),
-            .Width = 1920,
-            .Height = 1080,
-            .RefreshRate = 60,
+            .Width = host.width,
+            .Height = host.height,
+            .RefreshRate = host.refresh_hz,
             .Format = .X8R8G8B8,
             .ScanLineOrdering = 1,
         };

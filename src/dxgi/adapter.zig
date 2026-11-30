@@ -4,6 +4,7 @@
 // IDXGIAdapter / IDXGIAdapter1 and IDXGIOutput COM implementations backed by Vulkan physical devices.
 
 const std = @import("std");
+const builtin = @import("builtin");
 const abi = @import("../com/abi.zig");
 const vk = @import("../vk/types.zig");
 const vk_loader = @import("../vk/loader.zig");
@@ -70,13 +71,64 @@ comptime {
     abi.assertVtableSlot(IDXGIAdapter1Vtbl, "GetDesc1", 10);
 }
 
-const standard_modes = [_]dxgi.DXGI_MODE_DESC{
-    .{ .Width = 1280, .Height = 720, .RefreshRate = .{ .Numerator = 60, .Denominator = 1 }, .Format = .B8G8R8A8_UNORM, .ScanlineOrdering = .PROGRESSIVE, .Scaling = .UNSPECIFIED },
-    .{ .Width = 1600, .Height = 900, .RefreshRate = .{ .Numerator = 60, .Denominator = 1 }, .Format = .B8G8R8A8_UNORM, .ScanlineOrdering = .PROGRESSIVE, .Scaling = .UNSPECIFIED },
-    .{ .Width = 1920, .Height = 1080, .RefreshRate = .{ .Numerator = 60, .Denominator = 1 }, .Format = .B8G8R8A8_UNORM, .ScanlineOrdering = .PROGRESSIVE, .Scaling = .UNSPECIFIED },
-    .{ .Width = 2560, .Height = 1440, .RefreshRate = .{ .Numerator = 60, .Denominator = 1 }, .Format = .B8G8R8A8_UNORM, .ScanlineOrdering = .PROGRESSIVE, .Scaling = .UNSPECIFIED },
-    .{ .Width = 3840, .Height = 2160, .RefreshRate = .{ .Numerator = 60, .Denominator = 1 }, .Format = .B8G8R8A8_UNORM, .ScanlineOrdering = .PROGRESSIVE, .Scaling = .UNSPECIFIED },
+pub const HostDisplayInfo = struct {
+    width: u32 = 1920,
+    height: u32 = 1080,
+    refresh_hz: u32 = 60,
 };
+
+pub fn queryHostDisplayInfo() HostDisplayInfo {
+    if (builtin.os.tag != .windows) return .{};
+    const k32 = struct {
+        extern "kernel32" fn LoadLibraryA(name: [*:0]const u8) callconv(win_cc) ?*anyopaque;
+        extern "kernel32" fn GetProcAddress(mod: *anyopaque, name: [*:0]const u8) callconv(win_cc) ?*anyopaque;
+    };
+    const PfnGetDC = *const fn (?*anyopaque) callconv(win_cc) ?*anyopaque;
+    const PfnReleaseDC = *const fn (?*anyopaque, ?*anyopaque) callconv(win_cc) i32;
+    const PfnGetSystemMetrics = *const fn (i32) callconv(win_cc) i32;
+    const PfnGetDeviceCaps = *const fn (?*anyopaque, i32) callconv(win_cc) i32;
+
+    var info = HostDisplayInfo{};
+    if (k32.LoadLibraryA("user32.dll")) |u32_mod| {
+        if (k32.GetProcAddress(u32_mod, "GetSystemMetrics")) |p| {
+            const get_sm: PfnGetSystemMetrics = @ptrCast(@alignCast(p));
+            const w = get_sm(0);
+            const h = get_sm(1);
+            if (w >= 640 and h >= 480) {
+                info.width = @intCast(w);
+                info.height = @intCast(h);
+            }
+        }
+        if (k32.LoadLibraryA("gdi32.dll")) |g32_mod| {
+            if (k32.GetProcAddress(u32_mod, "GetDC")) |p_getdc| {
+                if (k32.GetProcAddress(g32_mod, "GetDeviceCaps")) |p_caps| {
+                    const get_dc: PfnGetDC = @ptrCast(@alignCast(p_getdc));
+                    const get_caps: PfnGetDeviceCaps = @ptrCast(@alignCast(p_caps));
+                    const hdc = get_dc(null);
+                    const hz = get_caps(hdc, 116); // VREFRESH
+                    if (hz >= 60 and hz <= 1000) {
+                        info.refresh_hz = @intCast(hz);
+                    }
+                    if (k32.GetProcAddress(u32_mod, "ReleaseDC")) |p_rel| {
+                        const rel_dc: PfnReleaseDC = @ptrCast(@alignCast(p_rel));
+                        _ = rel_dc(null, hdc);
+                    }
+                }
+            }
+        }
+    }
+    return info;
+}
+
+const standard_resolutions = [_][2]u32{
+    .{ 1280, 720 },
+    .{ 1600, 900 },
+    .{ 1920, 1080 },
+    .{ 2560, 1440 },
+    .{ 3840, 2160 },
+};
+
+pub const standard_refresh_rates = [_]u32{ 60, 90, 120, 144, 165, 240 };
 
 pub const Output = extern struct {
     lpVtbl: *const IDXGIOutputVtbl = &output_vtbl,
@@ -85,10 +137,17 @@ pub const Output = extern struct {
     allocator_tag: u8 = 0,
     width: u32 = 1920,
     height: u32 = 1080,
+    refresh_hz: u32 = 60,
 
     pub fn create(parent: ?*Adapter) ?*Output {
         const ptr = std.heap.page_allocator.create(Output) catch return null;
-        ptr.* = .{ .parent_adapter = parent };
+        const host = queryHostDisplayInfo();
+        ptr.* = .{
+            .parent_adapter = parent,
+            .width = host.width,
+            .height = host.height,
+            .refresh_hz = host.refresh_hz,
+        };
         if (parent) |p| _ = p.refs.addRef();
         return ptr;
     }
@@ -155,34 +214,109 @@ pub const Output = extern struct {
 
     fn getDisplayModeList(self_raw: *anyopaque, fmt: dxgi.DXGI_FORMAT, _: u32, num_modes: *u32, desc: ?[*]dxgi.DXGI_MODE_DESC) callconv(win_cc) i32 {
         const self = fromOpaque(self_raw);
-        var avail: u32 = 0;
-        for (standard_modes) |m| {
-            if (m.Width <= self.width and m.Height <= self.height) avail += 1;
-        }
-        if (desc == null) {
-            num_modes.* = avail;
-            return HResult.S_OK;
-        }
-        const cap = num_modes.*;
-        var written: u32 = 0;
-        for (standard_modes) |m| {
-            if (m.Width <= self.width and m.Height <= self.height) {
-                if (written >= cap) break;
-                desc.?[written] = m;
-                if (fmt != .UNKNOWN) desc.?[written].Format = fmt;
-                written += 1;
+        const eff_fmt = if (fmt != .UNKNOWN) fmt else dxgi.DXGI_FORMAT.B8G8R8A8_UNORM;
+        var has_custom_hz = true;
+        for (standard_refresh_rates) |hz| {
+            if (hz == self.refresh_hz) {
+                has_custom_hz = false;
+                break;
             }
         }
-        num_modes.* = written;
+        var has_custom_res = true;
+        for (standard_resolutions) |r| {
+            if (r[0] == self.width and r[1] == self.height) {
+                has_custom_res = false;
+                break;
+            }
+        }
+        const max_w = @max(self.width, 1920);
+        const max_h = @max(self.height, 1080);
+
+        var avail: u32 = 0;
+        const cap: u32 = if (desc != null) num_modes.* else 0;
+        var written: u32 = 0;
+
+        for (standard_resolutions) |r| {
+            if (r[0] > max_w or r[1] > max_h) continue;
+            for (standard_refresh_rates) |hz| {
+                if (desc) |arr| {
+                    if (written < cap) {
+                        arr[written] = .{
+                            .Width = r[0],
+                            .Height = r[1],
+                            .RefreshRate = .{ .Numerator = hz, .Denominator = 1 },
+                            .Format = eff_fmt,
+                            .ScanlineOrdering = .PROGRESSIVE,
+                            .Scaling = .UNSPECIFIED,
+                        };
+                        written += 1;
+                    }
+                }
+                avail += 1;
+            }
+            if (has_custom_hz) {
+                if (desc) |arr| {
+                    if (written < cap) {
+                        arr[written] = .{
+                            .Width = r[0],
+                            .Height = r[1],
+                            .RefreshRate = .{ .Numerator = self.refresh_hz, .Denominator = 1 },
+                            .Format = eff_fmt,
+                            .ScanlineOrdering = .PROGRESSIVE,
+                            .Scaling = .UNSPECIFIED,
+                        };
+                        written += 1;
+                    }
+                }
+                avail += 1;
+            }
+        }
+        if (has_custom_res) {
+            for (standard_refresh_rates) |hz| {
+                if (desc) |arr| {
+                    if (written < cap) {
+                        arr[written] = .{
+                            .Width = self.width,
+                            .Height = self.height,
+                            .RefreshRate = .{ .Numerator = hz, .Denominator = 1 },
+                            .Format = eff_fmt,
+                            .ScanlineOrdering = .PROGRESSIVE,
+                            .Scaling = .UNSPECIFIED,
+                        };
+                        written += 1;
+                    }
+                }
+                avail += 1;
+            }
+            if (has_custom_hz) {
+                if (desc) |arr| {
+                    if (written < cap) {
+                        arr[written] = .{
+                            .Width = self.width,
+                            .Height = self.height,
+                            .RefreshRate = .{ .Numerator = self.refresh_hz, .Denominator = 1 },
+                            .Format = eff_fmt,
+                            .ScanlineOrdering = .PROGRESSIVE,
+                            .Scaling = .UNSPECIFIED,
+                        };
+                        written += 1;
+                    }
+                }
+                avail += 1;
+            }
+        }
+
+        num_modes.* = if (desc != null) written else avail;
         return HResult.S_OK;
     }
 
-    fn findClosestMatchingMode(_: *anyopaque, to_match: *const dxgi.DXGI_MODE_DESC, closest: *dxgi.DXGI_MODE_DESC, _: ?*anyopaque) callconv(win_cc) i32 {
+    fn findClosestMatchingMode(self_raw: *anyopaque, to_match: *const dxgi.DXGI_MODE_DESC, closest: *dxgi.DXGI_MODE_DESC, _: ?*anyopaque) callconv(win_cc) i32 {
+        const self = fromOpaque(self_raw);
         closest.* = to_match.*;
-        if (closest.Width == 0) closest.Width = 1920;
-        if (closest.Height == 0) closest.Height = 1080;
+        if (closest.Width == 0) closest.Width = self.width;
+        if (closest.Height == 0) closest.Height = self.height;
         if (closest.RefreshRate.Numerator == 0) {
-            closest.RefreshRate = .{ .Numerator = 60, .Denominator = 1 };
+            closest.RefreshRate = .{ .Numerator = self.refresh_hz, .Denominator = 1 };
         }
         if (closest.Format == .UNKNOWN) closest.Format = .B8G8R8A8_UNORM;
         return HResult.S_OK;

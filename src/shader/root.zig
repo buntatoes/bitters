@@ -451,3 +451,78 @@ test "End-to-end compileDxbcToSpirv bitcasts integer vertex shader outputs clean
     defer allocator.free(spv);
     try spirv.validateWithSpirvVal(allocator, spv, "e2e_vs_int_outputs");
 }
+
+test "End-to-end compileDxbcToSpirv preserves partial output writes across if/else control flow" {
+    const allocator = std.testing.allocator;
+    var words: std.ArrayList(u32) = .empty;
+    defer words.deinit(allocator);
+
+    // mov o0, v0
+    {
+        const s = words.items.len;
+        try words.append(allocator, 0);
+        try dxbc.appendDstReg(&words, allocator, .output, 0, 0xF);
+        try dxbc.appendSrcReg(&words, allocator, .input, 0, dxbc.SWIZZLE_XYZW, false, false);
+        words.items[s] = dxbc.encodeOpcodeToken(.mov, @intCast(words.items.len - s), 0);
+    }
+    // mov o1.xy, l(1.0, 2.0, 0.0, 0.0)
+    {
+        const s = words.items.len;
+        try words.append(allocator, 0);
+        try dxbc.appendDstReg(&words, allocator, .output, 1, 0x3);
+        try dxbc.appendImm4f(&words, allocator, .{ 1.0, 2.0, 0.0, 0.0 });
+        words.items[s] = dxbc.encodeOpcodeToken(.mov, @intCast(words.items.len - s), 0);
+    }
+    // if_nz v0.x
+    {
+        const s = words.items.len;
+        try words.append(allocator, 0);
+        try dxbc.appendSrcReg(&words, allocator, .input, 0, dxbc.packSwizzle(0, 0, 0, 0), false, false);
+        words.items[s] = dxbc.encodeOpcodeToken(.if_op, @intCast(words.items.len - s), 1 << 7);
+    }
+    // mov o1.z, l(3.0, 3.0, 3.0, 3.0)
+    {
+        const s = words.items.len;
+        try words.append(allocator, 0);
+        try dxbc.appendDstReg(&words, allocator, .output, 1, 0x4);
+        try dxbc.appendImm4f(&words, allocator, .{ 3.0, 3.0, 3.0, 3.0 });
+        words.items[s] = dxbc.encodeOpcodeToken(.mov, @intCast(words.items.len - s), 0);
+    }
+    try words.append(allocator, dxbc.encodeOpcodeToken(.else_op, 1, 0));
+    // mov o1.z, l(4.0, 4.0, 4.0, 4.0)
+    {
+        const s = words.items.len;
+        try words.append(allocator, 0);
+        try dxbc.appendDstReg(&words, allocator, .output, 1, 0x4);
+        try dxbc.appendImm4f(&words, allocator, .{ 4.0, 4.0, 4.0, 4.0 });
+        words.items[s] = dxbc.encodeOpcodeToken(.mov, @intCast(words.items.len - s), 0);
+    }
+    try words.append(allocator, dxbc.encodeOpcodeToken(.endif, 1, 0));
+    // mov o1.w, l(5.0, 5.0, 5.0, 5.0)
+    {
+        const s = words.items.len;
+        try words.append(allocator, 0);
+        try dxbc.appendDstReg(&words, allocator, .output, 1, 0x8);
+        try dxbc.appendImm4f(&words, allocator, .{ 5.0, 5.0, 5.0, 5.0 });
+        words.items[s] = dxbc.encodeOpcodeToken(.mov, @intCast(words.items.len - s), 0);
+    }
+    try words.append(allocator, dxbc.encodeOpcodeToken(.ret, 1, 0));
+
+    const bin = try dxbc.buildTestDxbc(
+        allocator,
+        .vertex,
+        5,
+        0,
+        &.{.{ .semantic_name = "POSITION", .register = 0 }},
+        &.{
+            .{ .semantic_name = "SV_Position", .system_value_type = .position, .register = 0 },
+            .{ .semantic_name = "TEXCOORD", .semantic_index = 0, .register = 1 },
+        },
+        words.items,
+    );
+    defer allocator.free(bin);
+
+    const spv = try compileDxbcToSpirv(allocator, bin);
+    defer allocator.free(spv);
+    try spirv.validateWithSpirvVal(allocator, spv, "e2e_partial_output_cf");
+}
