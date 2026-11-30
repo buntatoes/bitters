@@ -4,9 +4,9 @@ To keep graphics specifications, shader compilation, and Direct3D-to-Vulkan tran
 
 ---
 
-## 1. Soju (`src/vk/` + `src/shader/` + exported C headers)
+## 1. Soju (`src/soju/root.zig` + `include/vulkan/` + `src/vk/` + `src/shader/`)
 - **Replaces:** `Vulkan-Headers` and `SPIRV-Headers` submodules in Pisco
-- **What It Is:** Bitters' inlined **Vulkan 1.4 and SPIR-V 1.6 specification definitions, Zig ABI bindings, and exportable C headers**. Because Bitters already owns Vulkan type/loader definitions (`src/vk/types.zig`, `src/vk/loader.zig`) and SPIR-V 1.6 bytecode emission (`src/shader/spirv.zig`), keeping Soju inside Bitters eliminates external header submodules while giving Pisco, Vodka, and VR bridges (`Campari` / `Potato`) a single authoritative source of Vulkan and SPIR-V constants and struct layouts.
+- **What It Is:** Bitters' inlined **Vulkan 1.4 and SPIR-V 1.6 specification definitions, Zig ABI bindings, and exported C interoperability headers**. `src/soju/root.zig` unifies Bitters' Vulkan type/loader definitions (`src/vk/types.zig`, `src/vk/loader.zig`) and SPIR-V 1.6 definitions (`src/shader/spirv.zig`), while `include/vulkan/` (`vulkan.h`, `vulkan_core.h`, `vulkan_win32.h`, `vk_platform.h`) is installed into `zig-out/include/vulkan/` by `zig build`. Keeping Soju inside Bitters eliminates external header submodules while giving Pisco, Vodka, and VR bridges (`Campari` / `Potato`) a single authoritative source of Vulkan and SPIR-V constants and struct layouts.
 - **Trademark Note:** Compatible with the Khronos Vulkan and SPIR-V specifications (Apache-2.0 spec/registry). Vulkan and SPIR-V are registered trademarks of The Khronos Group Inc.
 
 ## 2. Schnapps (`src/shader/` — Optional Future GLSL Frontend)

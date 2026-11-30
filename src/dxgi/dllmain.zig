@@ -5,15 +5,17 @@
 
 const std = @import("std");
 const builtin = @import("builtin");
-const abi = @import("bitters_core").com;
-const factory = @import("bitters_core").dxgi.factory;
+const core = @import("bitters_core");
+const abi = core.com;
+const factory = core.dxgi.factory;
 
 pub const panic = if (builtin.is_test) std.debug.FullPanic(std.debug.defaultPanic) else std.debug.no_panic;
 
 const win_cc = abi.win_cc;
 const HResult = abi.HResult;
 
-pub export fn DllMain(_: ?*anyopaque, _: u32, _: ?*anyopaque) callconv(win_cc) abi.DllBool {
+pub export fn DllMain(_: ?*anyopaque, reason: u32, _: ?*anyopaque) callconv(win_cc) abi.DllBool {
+    if (reason == 1) core.game_fixes.initFromProcess(); // DLL_PROCESS_ATTACH
     return abi.DLL_TRUE;
 }
 

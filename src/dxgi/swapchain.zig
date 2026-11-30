@@ -12,6 +12,7 @@ const barriers = @import("../vk/barriers.zig");
 const simd_pixel = @import("../simd/pixel.zig");
 const dxgi = @import("types.zig");
 const adapter_mod = @import("adapter.zig");
+const game_fixes = @import("../game_fixes.zig");
 
 const win_cc = abi.win_cc;
 const HResult = abi.HResult;
@@ -165,6 +166,8 @@ pub const SwapChain = extern struct {
     vk_surface: vk.SurfaceKHR = vk.NULL_HANDLE,
     vk_swapchain: vk.SwapchainKHR = vk.NULL_HANDLE,
     vk_swapchain_fmt: vk.Format = .b8g8r8a8_unorm,
+    vk_extent_w: u32 = 0,
+    vk_extent_h: u32 = 0,
     vk_images: [8]vk.Image = @splat(vk.NULL_HANDLE),
     vk_cmd_pool: vk.CommandPool = vk.NULL_HANDLE,
     vk_fence: vk.Fence = vk.NULL_HANDLE,
@@ -508,18 +511,42 @@ pub const SwapChain = extern struct {
             }
         }
         self.vk_swapchain_fmt = chosen_fmt;
+        var extent_w: u32 = self.desc1.Width;
+        var extent_h: u32 = self.desc1.Height;
         // Triple-buffer when running unlocked (MAILBOX / IMMEDIATE) so high-FPS rendering
         // (90/120/144/240fps) never stalls waiting for compositor scanout release.
-        const desired_imgs: u32 = if (present_mode == .mailbox_khr or present_mode == .immediate_khr)
+        var desired_imgs: u32 = if (present_mode == .mailbox_khr or present_mode == .immediate_khr)
             @max(self.desc1.BufferCount, 3)
         else
             @max(self.desc1.BufferCount, 2);
+        if (self.vk_phys_dev) |pd| {
+            if (loader.vkGetPhysicalDeviceSurfaceCapabilitiesKHR) |get_caps| {
+                var caps = vk.SurfaceCapabilitiesKHR{};
+                if (get_caps(pd, self.vk_surface, &caps) == .success) {
+                    if (game_fixes.activeFlags().scale_to_surface_extent and caps.currentExtent.width != 0xFFFF_FFFF and caps.currentExtent.width > 0 and caps.currentExtent.height > 0) {
+                        extent_w = caps.currentExtent.width;
+                        extent_h = caps.currentExtent.height;
+                    } else {
+                        if (caps.minImageExtent.width > 0 and caps.maxImageExtent.width >= caps.minImageExtent.width) {
+                            extent_w = std.math.clamp(extent_w, caps.minImageExtent.width, caps.maxImageExtent.width);
+                        }
+                        if (caps.minImageExtent.height > 0 and caps.maxImageExtent.height >= caps.minImageExtent.height) {
+                            extent_h = std.math.clamp(extent_h, caps.minImageExtent.height, caps.maxImageExtent.height);
+                        }
+                    }
+                    if (caps.minImageCount > 0) desired_imgs = @max(desired_imgs, caps.minImageCount);
+                    if (caps.maxImageCount > 0) desired_imgs = @min(desired_imgs, caps.maxImageCount);
+                }
+            }
+        }
+        self.vk_extent_w = extent_w;
+        self.vk_extent_h = extent_h;
         const sci = vk.SwapchainCreateInfoKHR{
             .surface = self.vk_surface,
             .minImageCount = desired_imgs,
             .imageFormat = chosen_fmt,
             .imageColorSpace = chosen_cs,
-            .imageExtent = .{ .width = self.desc1.Width, .height = self.desc1.Height },
+            .imageExtent = .{ .width = extent_w, .height = extent_h },
             .imageArrayLayers = 1,
             .imageUsage = vk.ImageUsageFlags.COLOR_ATTACHMENT | vk.ImageUsageFlags.TRANSFER_DST | vk.ImageUsageFlags.TRANSFER_SRC,
             .presentMode = present_mode,
@@ -768,13 +795,29 @@ pub const SwapChain = extern struct {
             if (self.vk_device != null and self.vk_queue != null and self.vk_swapchain != vk.NULL_HANDLE) {
                 const sync_changed = (sync_interval == 0) != (self.current_sync_interval == 0);
                 const tearing_changed = (sync_interval == 0) and (want_tearing != self.current_allow_tearing);
-                if ((!self.has_presented and sync_changed) or (self.has_presented and (sync_changed or tearing_changed))) {
+                var extent_changed = false;
+                if (self.present_count <= 10 or (self.present_count % 30) == 0) {
+                    if (self.vk_phys_dev) |pd| {
+                        if (loader.vkGetPhysicalDeviceSurfaceCapabilitiesKHR) |get_caps| {
+                            var caps = vk.SurfaceCapabilitiesKHR{};
+                            if (get_caps(pd, self.vk_surface, &caps) == .success) {
+                                if (caps.currentExtent.width != 0xFFFF_FFFF and caps.currentExtent.width > 0 and caps.currentExtent.height > 0) {
+                                    if (caps.currentExtent.width != self.vk_extent_w or caps.currentExtent.height != self.vk_extent_h) {
+                                        extent_changed = true;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                if ((!self.has_presented and sync_changed) or (self.has_presented and (sync_changed or tearing_changed)) or extent_changed) {
                     self.recreateVkSwapchain(sync_interval, want_tearing);
                 }
                 self.has_presented = true;
 
                 const acq_sem = self.vk_acquire_sems[self.present_count % self.vk_acquire_sems.len];
                 var img_idx: u32 = self.current_image_index;
+                var acq_suboptimal = false;
                 if (loader.vkAcquireNextImageKHR) |acq| {
                     const acq_res = acq(self.vk_device, self.vk_swapchain, std.math.maxInt(u64), acq_sem, vk.NULL_HANDLE, &img_idx);
                     if (acq_res == .error_out_of_date_khr) {
@@ -782,11 +825,14 @@ pub const SwapChain = extern struct {
                         self.present_count +%= 1;
                         return HResult.S_OK;
                     }
+                    if (acq_res == .suboptimal_khr) acq_suboptimal = true;
                 }
                 const pres_sem = self.vk_present_sems[img_idx % self.vk_present_sems.len];
                 var uploaded = false;
                 if (img_idx < self.vk_images.len and self.vk_images[img_idx] != vk.NULL_HANDLE) {
                     const dst_img = self.vk_images[img_idx];
+                    const dst_w: u32 = if (self.vk_extent_w > 0) self.vk_extent_w else self.desc1.Width;
+                    const dst_h: u32 = if (self.vk_extent_h > 0) self.vk_extent_h else self.desc1.Height;
                     // Fast path: direct GPU-to-GPU blit on shared VkDevice (zero CPU readback / re-upload).
                     if (self.shared_vk_device and self.bridge != null and self.backbuffer_unk != null) {
                         const br = self.bridge.?;
@@ -794,8 +840,8 @@ pub const SwapChain = extern struct {
                             br,
                             self.backbuffer_unk,
                             dst_img,
-                            self.desc1.Width,
-                            self.desc1.Height,
+                            dst_w,
+                            dst_h,
                             acq_sem,
                             pres_sem,
                         );
@@ -824,7 +870,7 @@ pub const SwapChain = extern struct {
                         .pImageIndices = &idxs,
                     };
                     const res = qp(self.vk_queue, &pi);
-                    if (res == .error_out_of_date_khr) {
+                    if (res == .error_out_of_date_khr or res == .suboptimal_khr or acq_suboptimal) {
                         self.recreateVkSwapchain(sync_interval, want_tearing);
                     }
                 }

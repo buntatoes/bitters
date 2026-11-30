@@ -15,9 +15,11 @@ const d3d = @import("types.zig");
 const res = @import("resources.zig");
 const executor = @import("executor.zig");
 const trace = @import("trace.zig");
+const game_fixes = @import("../game_fixes.zig");
 
 const win_cc = abi.win_cc;
 const HResult = abi.HResult;
+var g_query_ts_counter = std.atomic.Value(u32).init(1000);
 
 /// Exact Windows ID3D11Device / ID3D11Device1 COM vtable (50 slots: 0..49).
 pub const ID3D11Device1Vtbl = extern struct {
@@ -825,7 +827,29 @@ pub const Context = extern struct {
     fn noopArgs4(_: *anyopaque, _: usize, _: usize, _: usize, _: usize) callconv(win_cc) void {}
     fn noopArgs5(_: *anyopaque, _: usize, _: usize, _: usize, _: usize, _: usize) callconv(win_cc) void {}
     fn noopArgs8(_: *anyopaque, _: usize, _: usize, _: usize, _: usize, _: usize, _: usize, _: usize, _: usize) callconv(win_cc) void {}
-    fn noopGetData(_: *anyopaque, _: ?*anyopaque, _: ?*anyopaque, _: u32, _: u32) callconv(win_cc) i32 {
+    fn getData(_: *anyopaque, async_raw: ?*anyopaque, data_raw: ?*anyopaque, data_size: u32, _: u32) callconv(win_cc) i32 {
+        const dst_ptr = data_raw orelse return HResult.S_OK;
+        if (data_size == 0) return HResult.S_OK;
+        const dst: [*]u8 = @ptrCast(dst_ptr);
+        @memset(dst[0..data_size], 0);
+        const query_type: u32 = if (async_raw) |a| res.QueryObject.fromOpaque(a).desc.Query else 0;
+        switch (query_type) {
+            0, 5 => { // D3D11_QUERY_EVENT / D3D11_QUERY_OCCLUSION_PREDICATE -> TRUE
+                if (data_size >= 4) std.mem.writeInt(u32, dst[0..4], 1, .little);
+            },
+            1 => { // D3D11_QUERY_OCCLUSION -> non-zero visible pixels
+                if (data_size >= 8) std.mem.writeInt(u64, dst[0..8], 1, .little);
+            },
+            2 => { // D3D11_QUERY_TIMESTAMP -> monotonic tick counter
+                const ts: u64 = @as(u64, g_query_ts_counter.fetchAdd(1, .monotonic)) * 1000;
+                if (data_size >= 8) std.mem.writeInt(u64, dst[0..8], ts, .little);
+            },
+            3 => { // D3D11_QUERY_TIMESTAMP_DISJOINT -> 1 GHz frequency, Disjoint = FALSE
+                if (data_size >= 8) std.mem.writeInt(u64, dst[0..8], 1_000_000_000, .little);
+                if (data_size >= 12) std.mem.writeInt(u32, dst[8..12], 0, .little);
+            },
+            else => {},
+        }
         return HResult.S_OK;
     }
     fn noopFinishCmdList(_: *anyopaque, _: i32, out: ?*?*anyopaque) callconv(win_cc) i32 {
@@ -1126,7 +1150,7 @@ const context_vtbl = ContextVtbl{
     .VSSetSamplers = Context.vsSetSamplers,
     .Begin = Context.noopArgs1,
     .End = Context.noopArgs1,
-    .GetData = Context.noopGetData,
+    .GetData = Context.getData,
     .SetPredication = Context.noopArgs2,
     .GSSetShaderResources = Context.noopArgs3,
     .GSSetSamplers = Context.noopArgs3,
@@ -1701,6 +1725,18 @@ pub const Device = extern struct {
         out.?.* = s;
         return HResult.S_OK;
     }
+    fn createQuery(self_raw: *anyopaque, desc_raw: ?*const anyopaque, out: ?*?*anyopaque) callconv(win_cc) i32 {
+        if (!game_fixes.activeFlags().enable_d3d11_queries) {
+            if (out) |o| o.* = null;
+            return HResult.E_NOTIMPL;
+        }
+        const desc_ptr = desc_raw orelse return HResult.E_INVALIDARG;
+        const desc: *const res.D3D11_QUERY_DESC = @ptrCast(@alignCast(desc_ptr));
+        if (out == null) return HResult.S_FALSE;
+        const q = res.QueryObject.create(desc.*, self_raw) orelse return HResult.E_OUTOFMEMORY;
+        out.?.* = q;
+        return HResult.S_OK;
+    }
     fn createQueryNotImpl(_: *anyopaque, _: ?*const anyopaque, out: ?*?*anyopaque) callconv(win_cc) i32 {
         if (out) |o| o.* = null;
         return HResult.E_NOTIMPL;
@@ -1854,8 +1890,8 @@ const device_vtbl = ID3D11Device1Vtbl{
     .CreateDepthStencilState = Device.createDepthStencilState,
     .CreateRasterizerState = Device.createRasterizerState,
     .CreateSamplerState = Device.createSamplerState,
-    .CreateQuery = Device.createQueryNotImpl,
-    .CreatePredicate = Device.createQueryNotImpl,
+    .CreateQuery = Device.createQuery,
+    .CreatePredicate = Device.createQuery,
     .CreateCounter = Device.createQueryNotImpl,
     .CreateDeferredContext = Device.createDeferredContext,
     .OpenSharedResource = Device.openShared,

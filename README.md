@@ -28,7 +28,7 @@ Designed as the graphics translation layer for the **[Pisco](https://github.com/
 
 > [!NOTE]
 > **Hardware Support Matrix:**
-> - **AMD (Verified):** Live-verified on an **AMD Ryzen CPU** and **AMD Radeon RX 7900 XT (Mesa RADV NAVI31)** on Linux (Wayland).
+> - **AMD (Verified):** Live-verified on an **AMD Ryzen CPU** and **AMD Radeon RX 7900 XT (Mesa RADV NAVI31)** on Linux (X11/XWayland and Wayland).
 > - **NVIDIA RTX 2000+ & Intel Arc / Xe (Experimental):** Built-in vendor profiles (`src/vk/vendor.zig`) support **NVIDIA Turing / RTX 2000+** (explicit sync Wayland, ReBAR vs 256 MiB BAR staging guards, warp-32 metadata) and **Intel Arc / Gen12+ Xe** (unified memory DXGI VRAM/shared split, SIMD16 metadata) targeting Vulkan 1.3 baseline + 1.4 fast path. Hardware reports and patches are welcome — see [CONTRIBUTING.md](CONTRIBUTING.md).
 
 ---
@@ -36,11 +36,11 @@ Designed as the graphics translation layer for the **[Pisco](https://github.com/
 ## Key Design Goals
 
 - **100% From-Scratch Zig Implementation**: Cross-compiles directly to Windows PE DLLs (`dxgi.dll`, `d3d12.dll`, `d3d12core.dll`, `d3d11.dll`, `d3d10core.dll`, `d3d9.dll`, `d3d8.dll`) for `x86_64-windows`, `i386-windows`, and `aarch64-windows` using Zig's built-in cross-compiler — no MinGW/Meson container required.
-- **Vulkan 1.4-First Backend**: Targets modern Vulkan 1.4 features natively (`vkCmdBeginRendering`, `vkCmdPipelineBarrier2`, dynamic state 3, timeline semaphores, buffer device address, and descriptor updates) to minimize CPU overhead and pipeline hitching.
+- **Vulkan 1.4-First Backend**: Targets modern Vulkan 1.4 features natively (`vkCmdBeginRendering` with dynamic render pass coalescing, `vkCmdPipelineBarrier2`, extended dynamic state, timeline semaphores, `ID3D11Query`, async `Flush`, and GPU-to-GPU blit `Present`) to minimize CPU overhead and pipeline hitching.
 - **Built-In Shader Compiler**: Translates Direct3D bytecode (**DXIL** Shader Model 6.x, **DXBC** Shader Model 4.0–5.1, and **DXSO** Shader Model 1.1–3.0) directly into validated **SPIR-V 1.6** with zero external LLVM or third-party shader compiler runtime dependencies.
-- **Inlined Graphics Spec & Frontend Modules**: Houses **Soju** (Vulkan 1.4 & SPIR-V 1.6 bindings/headers) and **Schnapps** (reserved future GLSL frontend) — see [docs/INLINED_SUBSYSTEMS.md](docs/INLINED_SUBSYSTEMS.md).
-- **Compartmentalized Per-Game Fixes (`src/game_fixes.zig`)**: Universal DXGI, Direct3D, SPIR-V, and Vulkan ABI fixes belong in core subsystems so every game benefits, while title-specific workarounds are isolated strictly by executable basename in `src/game_fixes.zig`.
-- **First-Class Vodka & Pisco Integration**: Built to pair seamlessly with Vodka's native Wayland WSI (`VK_KHR_win32_surface` → `VK_KHR_wayland_surface`) and dynamic Vulkan 1.4 dispatch bridge.
+- **Inlined Graphics Spec & Frontend Modules**: Houses **Soju** (`src/soju/root.zig` + `include/vulkan/` C headers for Vulkan 1.4 & SPIR-V 1.6) and **Schnapps** (reserved future GLSL frontend) — see [docs/INLINED_SUBSYSTEMS.md](docs/INLINED_SUBSYSTEMS.md).
+- **Compartmentalized Per-Game Profiles (`src/games/` + `src/game_fixes.zig`)**: Universal DXGI, Direct3D, SPIR-V, and Vulkan ABI fixes belong in core subsystems so every game benefits, while title-specific workarounds are isolated strictly in modular per-game files under `src/games/`.
+- **First-Class Vodka & Pisco Integration**: Pairs seamlessly with Vodka's dual **X11/XWayland** (`VK_KHR_xlib_surface`, default for Steam Overlay `LD_PRELOAD`) and opt-in native **Wayland** (`VK_KHR_wayland_surface`) WSI bridges, 90–240Hz triple-buffered swapchains, and fullscreen surface-extent scaling. Set `BITTERS_TRACE=1` for opt-in D3D11 diagnostic tracing.
 
 ---
 
@@ -55,22 +55,28 @@ Designed as the graphics translation layer for the **[Pisco](https://github.com/
 
 ## Building & Testing
 
-Requires **Zig 0.17+**:
+Requires **Zig 0.17.1+**:
 
 ```bash
 git clone https://github.com/buntatoes/bitters.git
 cd bitters
-zig build
+zig build -Doptimize=ReleaseSafe
 zig build test
 ```
+
+Useful `build.zig` options:
+- `-Doptimize=ReleaseSafe` — optimized build with safety checks (strips PE DLLs; omit or use `Debug` to preserve debug symbols).
+- `-Dpe-dlls=false` — build only the host static library (`libbitters.a`) and Soju C headers (`zig-out/include/vulkan/`) without cross-compiling Windows PE DLLs.
+- `-Dpe-archs=x86_64` — comma-separated subset of PE target architectures (`x86_64`, `i386`, `aarch64`; default: `all`).
 
 ---
 
 ## Documentation
 
-- [Architecture Overview](docs/ARCHITECTURE.md) — Layer stack, COM ABI layout, Vulkan 1.4 backend, memory allocator, and Vodka WSI integration.
-- [Shader Compiler Design](docs/SHADERS.md) — From-scratch DXBC (SM4/5) and DXSO (SM1–3) to SPIR-V 1.6 compiler pipeline.
-- [Engineering Roadmap](docs/ROADMAP.md) — Development milestones from DXGI swapchains to full D3D11/D3D9 game rendering.
+- [Architecture Overview](docs/ARCHITECTURE.md) — Layer stack, COM ABI layout, Vulkan 1.4 backend, memory allocator, and Vodka X11/XWayland + Wayland WSI integration.
+- [Shader Compiler Design](docs/SHADERS.md) — From-scratch DXIL (SM 6.x), DXBC (SM 4/5), and DXSO (SM 1–3) to SPIR-V 1.6 compiler pipeline.
+- [Engineering Roadmap](docs/ROADMAP.md) — Completed milestones and planned work across DXGI and Direct3D 8–12.
+- [Inlined Subsystems](docs/INLINED_SUBSYSTEMS.md) — Soju (`src/soju/root.zig` + `include/vulkan/`) and Schnapps.
 - [Contributing Guidelines](CONTRIBUTING.md) — Engineering guidelines, coding conventions, and PR process.
 - [Security Policy](SECURITY.md) — Responsible vulnerability reporting.
 

@@ -915,3 +915,104 @@ const state_vtbl = ID3D11StateObjectVtbl{
     .SetPrivateDataInterface = StateObject.setPrivIface,
     .GetDesc = StateObject.getDesc,
 };
+
+pub const D3D11_QUERY_DESC = extern struct {
+    Query: u32 = 0, // 0=EVENT, 1=OCCLUSION, 2=TIMESTAMP, 3=TIMESTAMP_DISJOINT, 4=PIPELINE_STATISTICS, 5=OCCLUSION_PREDICATE
+    MiscFlags: u32 = 0,
+};
+
+pub const ID3D11QueryVtbl = extern struct {
+    // IUnknown (0..2)
+    QueryInterface: *const fn (*anyopaque, *const abi.Guid, *?*anyopaque) callconv(win_cc) i32,
+    AddRef: *const fn (*anyopaque) callconv(win_cc) u32,
+    Release: *const fn (*anyopaque) callconv(win_cc) u32,
+    // ID3D11DeviceChild (3..6)
+    GetDevice: *const fn (*anyopaque, *?*anyopaque) callconv(win_cc) void,
+    GetPrivateData: *const fn (*anyopaque, *const abi.Guid, *u32, ?*anyopaque) callconv(win_cc) i32,
+    SetPrivateData: *const fn (*anyopaque, *const abi.Guid, u32, ?*const anyopaque) callconv(win_cc) i32,
+    SetPrivateDataInterface: *const fn (*anyopaque, *const abi.Guid, ?*const anyopaque) callconv(win_cc) i32,
+    // ID3D11Asynchronous (7)
+    GetDataSize: *const fn (*anyopaque) callconv(win_cc) u32,
+    // ID3D11Query / ID3D11Predicate (8)
+    GetDesc: *const fn (*anyopaque, ?*D3D11_QUERY_DESC) callconv(win_cc) void,
+};
+
+pub const QueryObject = extern struct {
+    vtbl: *const ID3D11QueryVtbl = &query_vtbl,
+    refs: abi.ComRefCount = .{},
+    desc: D3D11_QUERY_DESC = .{},
+    device_raw: ?*anyopaque = null,
+
+    pub fn create(desc: D3D11_QUERY_DESC, device_raw: ?*anyopaque) ?*QueryObject {
+        const self = std.heap.page_allocator.create(QueryObject) catch return null;
+        self.* = .{
+            .desc = desc,
+            .device_raw = device_raw,
+        };
+        return self;
+    }
+
+    pub fn fromOpaque(p: *anyopaque) *QueryObject {
+        return @ptrCast(@alignCast(p));
+    }
+
+    pub fn dataSizeForQuery(query_type: u32) u32 {
+        return switch (query_type) {
+            0 => 4, // D3D11_QUERY_EVENT (BOOL)
+            1 => 8, // D3D11_QUERY_OCCLUSION (UINT64)
+            2 => 8, // D3D11_QUERY_TIMESTAMP (UINT64)
+            3 => 16, // D3D11_QUERY_TIMESTAMP_DISJOINT (UINT64 Frequency + BOOL Disjoint + pad)
+            4 => 88, // D3D11_QUERY_PIPELINE_STATISTICS (11 * UINT64)
+            5 => 4, // D3D11_QUERY_OCCLUSION_PREDICATE (BOOL)
+            6, 7, 8, 9, 10 => 16, // D3D11_QUERY_SO_STATISTICS* (2 * UINT64)
+            11, 12, 13, 14, 15 => 4, // D3D11_QUERY_SO_OVERFLOW_PREDICATE* (BOOL)
+            else => 8,
+        };
+    }
+
+    fn qi(self_raw: *anyopaque, _: *const abi.Guid, ppv: *?*anyopaque) callconv(win_cc) i32 {
+        const self = fromOpaque(self_raw);
+        _ = self.refs.addRef();
+        ppv.* = self;
+        return HResult.S_OK;
+    }
+    fn addRef(self_raw: *anyopaque) callconv(win_cc) u32 {
+        return fromOpaque(self_raw).refs.addRef();
+    }
+    pub fn release(self_raw: *anyopaque) callconv(win_cc) u32 {
+        const self = fromOpaque(self_raw);
+        const rem = self.refs.release();
+        if (rem == 0) std.heap.page_allocator.destroy(self);
+        return rem;
+    }
+    fn getDevice(self_raw: *anyopaque, out: *?*anyopaque) callconv(win_cc) void {
+        out.* = fromOpaque(self_raw).device_raw;
+    }
+    fn getPriv(_: *anyopaque, _: *const abi.Guid, _: *u32, _: ?*anyopaque) callconv(win_cc) i32 {
+        return HResult.DXGI_ERROR_NOT_FOUND;
+    }
+    fn setPriv(_: *anyopaque, _: *const abi.Guid, _: u32, _: ?*const anyopaque) callconv(win_cc) i32 {
+        return HResult.S_OK;
+    }
+    fn setPrivIface(_: *anyopaque, _: *const abi.Guid, _: ?*const anyopaque) callconv(win_cc) i32 {
+        return HResult.S_OK;
+    }
+    fn getDataSize(self_raw: *anyopaque) callconv(win_cc) u32 {
+        return dataSizeForQuery(fromOpaque(self_raw).desc.Query);
+    }
+    fn getDesc(self_raw: *anyopaque, out: ?*D3D11_QUERY_DESC) callconv(win_cc) void {
+        if (out) |o| o.* = fromOpaque(self_raw).desc;
+    }
+};
+
+const query_vtbl = ID3D11QueryVtbl{
+    .QueryInterface = QueryObject.qi,
+    .AddRef = QueryObject.addRef,
+    .Release = QueryObject.release,
+    .GetDevice = QueryObject.getDevice,
+    .GetPrivateData = QueryObject.getPriv,
+    .SetPrivateData = QueryObject.setPriv,
+    .SetPrivateDataInterface = QueryObject.setPrivIface,
+    .GetDataSize = QueryObject.getDataSize,
+    .GetDesc = QueryObject.getDesc,
+};

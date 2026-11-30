@@ -15,7 +15,8 @@ pub const panic = if (builtin.is_test) std.debug.FullPanic(std.debug.defaultPani
 
 const win_cc = abi.win_cc;
 
-pub export fn DllMain(_: ?*anyopaque, _: u32, _: ?*anyopaque) callconv(win_cc) abi.DllBool {
+pub export fn DllMain(_: ?*anyopaque, reason: u32, _: ?*anyopaque) callconv(win_cc) abi.DllBool {
+    if (reason == 1) core.game_fixes.initFromProcess(); // DLL_PROCESS_ATTACH
     return abi.DLL_TRUE;
 }
 
