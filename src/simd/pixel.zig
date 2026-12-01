@@ -4,6 +4,8 @@
 // Portable @Vector SIMD pixel format conversion and 2x2 mipmap downsampling kernels.
 
 const std = @import("std");
+const builtin = @import("builtin");
+const simd_root = @import("root.zig");
 
 const Vec16u8 = @Vector(16, u8);
 const Vec16u16 = @Vector(16, u16);
@@ -23,9 +25,73 @@ const alpha_ff_mask = Vec16u8{
     0, 0, 0, 0xFF,
 };
 
-/// Swizzles BGRA8 <-> RGBA8 pixels (4 bytes per pixel) using 128-bit @Vector shuffles.
-/// Supports both in-place (dst.ptr == src.ptr) and out-of-place buffers.
-pub fn swizzleBgraRgba(dst: []u8, src: []const u8) void {
+const avx2_bgra_shuffle_mask align(32) = [32]u8{
+    2, 1, 0, 3, 6, 5, 4, 7, 10, 9, 8, 11, 14, 13, 12, 15,
+    2, 1, 0, 3, 6, 5, 4, 7, 10, 9, 8, 11, 14, 13, 12, 15,
+};
+
+const avx2_alpha_ff_mask align(32) = [32]u8{
+    0, 0, 0, 0xFF, 0, 0, 0, 0xFF, 0, 0, 0, 0xFF, 0, 0, 0, 0xFF,
+    0, 0, 0, 0xFF, 0, 0, 0, 0xFF, 0, 0, 0, 0xFF, 0, 0, 0, 0xFF,
+};
+
+const use_llvm_avx2_asm = (builtin.cpu.arch == .x86_64 and builtin.zig_backend == .stage2_llvm);
+
+fn swizzleBgraRgbaAvx2Chunks(dst: [*]u8, src: [*]const u8, chunk_count: usize, force_alpha: bool) void {
+    if (comptime !use_llvm_avx2_asm) return;
+    if (chunk_count == 0) return;
+    const shuf_ptr: [*]const u8 = &avx2_bgra_shuffle_mask;
+    const alpha_ptr: [*]const u8 = &avx2_alpha_ff_mask;
+    if (force_alpha) {
+        var d = dst;
+        var s = src;
+        var n = chunk_count;
+        asm volatile (
+            \\vmovdqa (%%r8), %%ymm1
+            \\vmovdqa (%%r9), %%ymm2
+            \\1:
+            \\vmovdqu (%%rsi), %%ymm0
+            \\vpshufb %%ymm1, %%ymm0, %%ymm0
+            \\vpor %%ymm2, %%ymm0, %%ymm0
+            \\vmovdqu %%ymm0, (%%rdi)
+            \\addq $32, %%rsi
+            \\addq $32, %%rdi
+            \\decq %%rcx
+            \\jnz 1b
+            \\vzeroupper
+            : [d] "+{rdi}" (d),
+              [s] "+{rsi}" (s),
+              [n] "+{rcx}" (n),
+            : [shuf] "{r8}" (shuf_ptr),
+              [alpha] "{r9}" (alpha_ptr),
+            : .{ .ymm0 = true, .ymm1 = true, .ymm2 = true, .cc = true, .memory = true }
+        );
+    } else {
+        var d = dst;
+        var s = src;
+        var n = chunk_count;
+        asm volatile (
+            \\vmovdqa (%%r8), %%ymm1
+            \\1:
+            \\vmovdqu (%%rsi), %%ymm0
+            \\vpshufb %%ymm1, %%ymm0, %%ymm0
+            \\vmovdqu %%ymm0, (%%rdi)
+            \\addq $32, %%rsi
+            \\addq $32, %%rdi
+            \\decq %%rcx
+            \\jnz 1b
+            \\vzeroupper
+            : [d] "+{rdi}" (d),
+              [s] "+{rsi}" (s),
+              [n] "+{rcx}" (n),
+            : [shuf] "{r8}" (shuf_ptr),
+            : .{ .ymm0 = true, .ymm1 = true, .cc = true, .memory = true }
+        );
+    }
+}
+
+/// Portable 128-bit @Vector (x86_64_v2 / NEON) BGRA8 <-> RGBA8 swizzle.
+pub fn swizzleBgraRgbaPortable(dst: []u8, src: []const u8) void {
     std.debug.assert(dst.len >= src.len);
     const pixel_bytes = src.len & ~@as(usize, 3);
     var i: usize = 0;
@@ -48,8 +114,30 @@ pub fn swizzleBgraRgba(dst: []u8, src: []const u8) void {
     }
 }
 
-/// Converts BGRX8 -> RGBA8 while forcing the alpha channel to 0xFF.
-pub fn swizzleBgrxToRgbaOpaque(dst: []u8, src: []const u8) void {
+/// Swizzles BGRA8 <-> RGBA8 pixels (4 bytes per pixel), dispatching to a runtime-verified
+/// 256-bit AVX2 kernel when CPUID + XGETBV(0) confirm OS AVX2 support and falling back
+/// safely to 128-bit x86_64_v2 @Vector shuffles otherwise.
+/// Supports both in-place (dst.ptr == src.ptr) and out-of-place buffers.
+pub fn swizzleBgraRgba(dst: []u8, src: []const u8) void {
+    std.debug.assert(dst.len >= src.len);
+    const pixel_bytes = src.len & ~@as(usize, 3);
+    var i: usize = 0;
+
+    if (comptime use_llvm_avx2_asm) {
+        if (pixel_bytes >= 32 and simd_root.hasAvx2()) {
+            const chunks = pixel_bytes / 32;
+            swizzleBgraRgbaAvx2Chunks(dst.ptr, src.ptr, chunks, false);
+            i = chunks * 32;
+        }
+    }
+
+    if (i < pixel_bytes) {
+        swizzleBgraRgbaPortable(dst[i..pixel_bytes], src[i..pixel_bytes]);
+    }
+}
+
+/// Portable 128-bit @Vector BGRX8 -> RGBA8 opaque swizzle.
+pub fn swizzleBgrxToRgbaOpaquePortable(dst: []u8, src: []const u8) void {
     std.debug.assert(dst.len >= src.len);
     const pixel_bytes = src.len & ~@as(usize, 3);
     var i: usize = 0;
@@ -68,6 +156,25 @@ pub fn swizzleBgrxToRgbaOpaque(dst: []u8, src: []const u8) void {
         dst[i + 1] = g;
         dst[i + 2] = b;
         dst[i + 3] = 0xFF;
+    }
+}
+
+/// Converts BGRX8 -> RGBA8 while forcing the alpha channel to 0xFF, with runtime AVX2 dispatch.
+pub fn swizzleBgrxToRgbaOpaque(dst: []u8, src: []const u8) void {
+    std.debug.assert(dst.len >= src.len);
+    const pixel_bytes = src.len & ~@as(usize, 3);
+    var i: usize = 0;
+
+    if (comptime use_llvm_avx2_asm) {
+        if (pixel_bytes >= 32 and simd_root.hasAvx2()) {
+            const chunks = pixel_bytes / 32;
+            swizzleBgraRgbaAvx2Chunks(dst.ptr, src.ptr, chunks, true);
+            i = chunks * 32;
+        }
+    }
+
+    if (i < pixel_bytes) {
+        swizzleBgrxToRgbaOpaquePortable(dst[i..pixel_bytes], src[i..pixel_bytes]);
     }
 }
 
@@ -265,6 +372,20 @@ test "SIMD pixel swizzle BGRA <-> RGBA matches scalar reference on odd counts" {
     for (0..7) |p| {
         try std.testing.expectEqual(@as(u8, 0xFF), dst[p * 4 + 3]);
     }
+
+    // Large buffer (19 pixels = 76 bytes) exercises runtime AVX2 32-byte chunks + 12-byte tail
+    // and must match portable x86_64_v2 output byte-for-byte.
+    var big_src: [76]u8 = undefined;
+    for (&big_src, 0..) |*b, idx| b.* = @truncate(idx * 29 + 7);
+    var big_dispatched: [76]u8 = undefined;
+    var big_portable: [76]u8 = undefined;
+    swizzleBgraRgba(&big_dispatched, &big_src);
+    swizzleBgraRgbaPortable(&big_portable, &big_src);
+    try std.testing.expectEqualSlices(u8, &big_portable, &big_dispatched);
+
+    swizzleBgrxToRgbaOpaque(&big_dispatched, &big_src);
+    swizzleBgrxToRgbaOpaquePortable(&big_portable, &big_src);
+    try std.testing.expectEqualSlices(u8, &big_portable, &big_dispatched);
 }
 
 test "SIMD RGB565 and ARGB1555 expansion matches scalar reference" {

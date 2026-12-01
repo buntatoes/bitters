@@ -599,8 +599,39 @@ const Emitter = struct {
     }
 };
 
-/// Emits a spec-compliant SPIR-V 1.6 binary word stream from `ir_mod`.
+pub const EmitOptions = struct {
+    /// When true, fragment `discard` emits `OpDemoteToHelperInvocation` (Vulkan 1.3
+    /// `shaderDemoteToHelperInvocation`). When false, falls back to core `OpKill`.
+    supports_demote_to_helper_invocation: bool = true,
+};
+
+/// Returns true if a SPIR-V word stream declares `Capability DemoteToHelperInvocation`.
+pub fn spirvUsesDemoteCapability(words: []const u32) bool {
+    if (words.len < 5 or words[0] != SPIRV_MAGIC) return false;
+    var i: usize = 5;
+    while (i < words.len) {
+        const w = words[i];
+        const wc: usize = w >> 16;
+        const op: u16 = @truncate(w);
+        if (wc == 0 or i + wc > words.len) break;
+        if (op == @intFromEnum(SpvOp.capability) and wc >= 2) {
+            if (words[i + 1] == Capability.demote_to_helper_invocation) return true;
+        } else if (op != @intFromEnum(SpvOp.capability)) {
+            // Capabilities always appear at the start of the SPIR-V module.
+            break;
+        }
+        i += wc;
+    }
+    return false;
+}
+
+/// Emits a spec-compliant SPIR-V 1.6 binary word stream from `ir_mod` using default options.
 pub fn emitSpirv(allocator: std.mem.Allocator, ir_mod: *const ir.IrModule) ![]u32 {
+    return emitSpirvWithOptions(allocator, ir_mod, .{});
+}
+
+/// Emits a spec-compliant SPIR-V 1.6 binary word stream from `ir_mod` honoring device capability options.
+pub fn emitSpirvWithOptions(allocator: std.mem.Allocator, ir_mod: *const ir.IrModule, options: EmitOptions) ![]u32 {
     var em = Emitter{ .allocator = allocator };
     defer em.deinit();
 
@@ -625,7 +656,7 @@ pub fn emitSpirv(allocator: std.mem.Allocator, ir_mod: *const ir.IrModule) ![]u3
     if (needs_deriv_control) {
         try em.emitInst(&em.sec_caps, .capability, &.{Capability.derivative_control});
     }
-    if (needs_demote) {
+    if (needs_demote and options.supports_demote_to_helper_invocation) {
         try em.emitInst(&em.sec_caps, .capability, &.{Capability.demote_to_helper_invocation});
     }
 
@@ -899,6 +930,7 @@ pub fn emitSpirv(allocator: std.mem.Allocator, ir_mod: *const ir.IrModule) ![]u3
 
     for (rpo_order.items) |b_idx| {
         const blk = ir_mod.blocks.items[b_idx];
+        var terminated_by_kill = false;
         try em.emitInst(&em.sec_func, .label, &.{block_labels[b_idx]});
 
         // SPIR-V rule: all Function storage class OpVariables MUST appear first in entry block.
@@ -1335,7 +1367,14 @@ pub fn emitSpirv(allocator: std.mem.Allocator, ir_mod: *const ir.IrModule) ![]u3
                     }
                 },
                 .demote => {
-                    try em.emitInst(&em.sec_func, .demote_to_helper_invocation, &.{});
+                    if (options.supports_demote_to_helper_invocation) {
+                        try em.emitInst(&em.sec_func, .demote_to_helper_invocation, &.{});
+                    } else {
+                        // If the GPU doesn't advertise shaderDemoteToHelperInvocation, fall back to OpKill instead of emitting illegal SPIR-V and praying a rogue raccoon inside the shader compiler forgives our sins.
+                        try em.emitInst(&em.sec_func, .kill, &.{});
+                        terminated_by_kill = true;
+                        break;
+                    }
                 },
                 .ddx => |v| {
                     const res = em.allocId();
@@ -1827,31 +1866,33 @@ pub fn emitSpirv(allocator: std.mem.Allocator, ir_mod: *const ir.IrModule) ![]u3
             }
         }
 
-        // Structured merge instruction immediately precedes branch terminator.
-        switch (blk.merge) {
-            .none => {},
-            .selection => |s| {
-                if (blk.terminator == .cond_branch) {
-                    try em.emitInst(&em.sec_func, .selection_merge, &.{ block_labels[s.merge_block], 0 });
-                }
-            },
-            .loop => |l| {
-                if (blk.terminator == .branch or blk.terminator == .cond_branch) {
-                    try em.emitInst(&em.sec_func, .loop_merge, &.{ block_labels[l.merge_block], block_labels[l.continue_block], 0 });
-                }
-            },
-        }
+        if (!terminated_by_kill) {
+            // Structured merge instruction immediately precedes branch terminator.
+            switch (blk.merge) {
+                .none => {},
+                .selection => |s| {
+                    if (blk.terminator == .cond_branch) {
+                        try em.emitInst(&em.sec_func, .selection_merge, &.{ block_labels[s.merge_block], 0 });
+                    }
+                },
+                .loop => |l| {
+                    if (blk.terminator == .branch or blk.terminator == .cond_branch) {
+                        try em.emitInst(&em.sec_func, .loop_merge, &.{ block_labels[l.merge_block], block_labels[l.continue_block], 0 });
+                    }
+                },
+            }
 
-        // Block terminator
-        switch (blk.terminator) {
-            .ret, .none => try em.emitInst(&em.sec_func, .ret, &.{}),
-            .branch => |target| try em.emitInst(&em.sec_func, .branch, &.{block_labels[target]}),
-            .cond_branch => |cb| {
-                if (val_ids[cb.cond] == 0) return error.InvalidSpirv;
-                try em.emitInst(&em.sec_func, .branch_conditional, &.{
-                    val_ids[cb.cond], block_labels[cb.true_block], block_labels[cb.false_block],
-                });
-            },
+            // Block terminator
+            switch (blk.terminator) {
+                .ret, .none => try em.emitInst(&em.sec_func, .ret, &.{}),
+                .branch => |target| try em.emitInst(&em.sec_func, .branch, &.{block_labels[target]}),
+                .cond_branch => |cb| {
+                    if (val_ids[cb.cond] == 0) return error.InvalidSpirv;
+                    try em.emitInst(&em.sec_func, .branch_conditional, &.{
+                        val_ids[cb.cond], block_labels[cb.true_block], block_labels[cb.false_block],
+                    });
+                },
+            }
         }
     }
 

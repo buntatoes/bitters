@@ -180,6 +180,20 @@ pub const DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT: u32 = 0x0000_0040;
 pub const DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING: u32 = 0x0000_0800;
 pub const DXGI_SWAP_CHAIN_COLOR_SPACE_SUPPORT_FLAG_PRESENT: u32 = 0x0000_0001;
 
+pub const DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709: u32 = 0;
+pub const DXGI_COLOR_SPACE_RGB_FULL_G10_NONE_P709: u32 = 1;
+pub const DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020: u32 = 12;
+
+/// Maps DXGI_COLOR_SPACE_TYPE to the corresponding Vulkan VkColorSpaceKHR.
+pub fn dxgiColorSpaceToVk(cs: u32) ?vk.ColorSpaceKHR {
+    return switch (cs) {
+        DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709 => .srgb_nonlinear_khr,
+        DXGI_COLOR_SPACE_RGB_FULL_G10_NONE_P709 => .extended_srgb_linear_ext,
+        DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020 => .hdr10_st2084_ext,
+        else => null,
+    };
+}
+
 pub const DXGI_MATRIX_3X2_F = extern struct {
     _11: f32 = 1.0,
     _12: f32 = 0.0,

@@ -381,8 +381,8 @@ const output_vtbl = IDXGIOutputVtbl{
 
 pub const AdapterInfo = struct {
     name: [128]u8 = @splat(0),
-    vendor_id: u32 = 0x1002,
-    device_id: u32 = 0x744C,
+    vendor_id: u32 = 0,
+    device_id: u32 = 0,
     dedicated_vram: u64 = 4 * 1024 * 1024 * 1024,
     shared_mem: u64 = 4 * 1024 * 1024 * 1024,
     luid_low: u32 = 1,
@@ -390,6 +390,7 @@ pub const AdapterInfo = struct {
     graphics_queue_family: u32 = 0,
     api_version: u32 = vk.API_VERSION_1_3,
     device_type: vk_vendor.PhysicalDeviceType = .discrete_gpu,
+    max_swapchain_images: u32 = 3,
 };
 
 pub const Adapter = extern struct {
@@ -401,8 +402,8 @@ pub const Adapter = extern struct {
     parent_qi: ?*const fn (*anyopaque, *const abi.Guid, *?*anyopaque) callconv(win_cc) i32 = null,
     phys_dev: vk.PhysicalDevice = null,
     graphics_queue_family: u32 = 0,
-    vendor_id: u32 = 0x1002,
-    device_id: u32 = 0x744C,
+    vendor_id: u32 = 0,
+    device_id: u32 = 0,
     dedicated_vram: u64 = 4 * 1024 * 1024 * 1024,
     shared_mem: u64 = 4 * 1024 * 1024 * 1024,
     luid_low: u32 = 1,
@@ -475,6 +476,7 @@ pub const Adapter = extern struct {
             if (vprof.dxgi_shared_system_memory > 0) {
                 info.shared_mem = vprof.dxgi_shared_system_memory;
             }
+            info.max_swapchain_images = vprof.max_swapchain_images;
         }
 
         if (loader.vkGetPhysicalDeviceQueueFamilyProperties) |get_q| {

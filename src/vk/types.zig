@@ -20,6 +20,8 @@ pub const API_VERSION_1_4: u32 = makeApiVersion(0, 1, 4, 0);
 pub const TRUE: u32 = 1;
 pub const FALSE: u32 = 0;
 pub const MAX_PHYSICAL_DEVICE_NAME_SIZE: usize = 256;
+pub const MAX_DRIVER_NAME_SIZE: usize = 256;
+pub const MAX_DRIVER_INFO_SIZE: usize = 256;
 pub const UUID_SIZE: usize = 16;
 pub const LUID_SIZE: usize = 8;
 pub const MAX_MEMORY_TYPES: usize = 32;
@@ -98,6 +100,7 @@ pub const StructureType = enum(u32) {
     command_buffer_allocate_info = 40,
     command_buffer_begin_info = 42,
     shader_module_create_info = 16,
+    pipeline_cache_create_info = 17,
     pipeline_shader_stage_create_info = 18,
     pipeline_vertex_input_state_create_info = 19,
     pipeline_input_assembly_state_create_info = 20,
@@ -117,12 +120,20 @@ pub const StructureType = enum(u32) {
     pipeline_rendering_create_info = 1000044002,
     physical_device_features_2 = 1000059000,
     physical_device_properties_2 = 1000059001,
+    physical_device_memory_properties_2 = 1000059006,
     physical_device_id_properties = 1000071004,
+    physical_device_depth_clip_enable_features_ext = 1000102000,
+    hdr_metadata_ext = 1000105000,
+    physical_device_driver_properties = 1000196000,
     physical_device_timeline_semaphore_features = 1000207000,
     semaphore_type_create_info = 1000207002,
     timeline_semaphore_submit_info = 1000207003,
     semaphore_wait_info = 1000207004,
     semaphore_signal_info = 1000207005,
+    physical_device_memory_budget_properties_ext = 1000237000,
+    physical_device_robustness_2_features_ext = 1000286000,
+    physical_device_custom_border_color_features_ext = 1000287002,
+    physical_device_graphics_pipeline_library_features_ext = 1000320000,
     physical_device_vulkan_1_2_features = 51,
     physical_device_vulkan_1_3_features = 53,
     physical_device_vulkan_1_4_features = 55,
@@ -233,14 +244,46 @@ pub const PresentModeKHR = enum(u32) {
     mailbox_khr = 1,
     fifo_khr = 2,
     fifo_relaxed_khr = 3,
+    fifo_latest_ready_ext = 1000361000,
     _,
 };
 
 pub const ColorSpaceKHR = enum(u32) {
     srgb_nonlinear_khr = 0,
     extended_srgb_linear_ext = 1000104002,
+    bt2020_linear_ext = 1000104007,
     hdr10_st2084_ext = 1000104008,
+    hdr10_hlg_ext = 1000104010,
     _,
+};
+
+pub const DriverId = struct {
+    pub const AMD_PROPRIETARY: u32 = 1;
+    pub const AMD_OPEN_SOURCE: u32 = 2;
+    pub const MESA_RADV: u32 = 3;
+    pub const NVIDIA_PROPRIETARY: u32 = 4;
+    pub const INTEL_PROPRIETARY_WINDOWS: u32 = 5;
+    pub const INTEL_OPEN_SOURCE_MESA: u32 = 6;
+    pub const MESA_LLVMPIPE: u32 = 13;
+    pub const MESA_VENUS: u32 = 22;
+    pub const MESA_NVK: u32 = 24;
+};
+
+pub const FormatFeatureFlags = struct {
+    pub const SAMPLED_IMAGE: u32 = 0x0000_0001;
+    pub const STORAGE_IMAGE: u32 = 0x0000_0002;
+    pub const STORAGE_IMAGE_ATOMIC: u32 = 0x0000_0004;
+    pub const UNIFORM_TEXEL_BUFFER: u32 = 0x0000_0008;
+    pub const STORAGE_TEXEL_BUFFER: u32 = 0x0000_0010;
+    pub const VERTEX_BUFFER: u32 = 0x0000_0040;
+    pub const COLOR_ATTACHMENT: u32 = 0x0000_0080;
+    pub const COLOR_ATTACHMENT_BLEND: u32 = 0x0000_0100;
+    pub const DEPTH_STENCIL_ATTACHMENT: u32 = 0x0000_0200;
+    pub const BLIT_SRC: u32 = 0x0000_0400;
+    pub const BLIT_DST: u32 = 0x0000_0800;
+    pub const SAMPLED_IMAGE_FILTER_LINEAR: u32 = 0x0000_1000;
+    pub const TRANSFER_SRC: u32 = 0x0000_4000;
+    pub const TRANSFER_DST: u32 = 0x0000_8000;
 };
 
 pub const SharingMode = enum(u32) {
@@ -287,6 +330,9 @@ pub const ImageAspectFlags = struct {
 
 pub const CompositeAlphaFlagsKHR = struct {
     pub const OPAQUE: u32 = 0x0000_0001;
+    pub const PRE_MULTIPLIED: u32 = 0x0000_0002;
+    pub const POST_MULTIPLIED: u32 = 0x0000_0004;
+    pub const INHERIT: u32 = 0x0000_0008;
 };
 
 pub const SurfaceTransformFlagsKHR = struct {
@@ -376,13 +422,270 @@ pub const ExtensionProperties = extern struct {
 };
 
 pub const PhysicalDeviceLimits = extern struct {
-    // 504 bytes of standard Vulkan 1.0 VkPhysicalDeviceLimits (8-byte aligned due to VkDeviceSize fields).
     maxImageDimension1D: u32 = 0,
     maxImageDimension2D: u32 = 0,
     maxImageDimension3D: u32 = 0,
     maxImageDimensionCube: u32 = 0,
-    _rest_head: [480]u8 = @splat(0),
-    _align_tail: u64 = 0,
+    maxImageArrayLayers: u32 = 0,
+    maxTexelBufferElements: u32 = 0,
+    maxUniformBufferRange: u32 = 0,
+    maxStorageBufferRange: u32 = 0,
+    maxPushConstantsSize: u32 = 0,
+    maxMemoryAllocationCount: u32 = 0,
+    maxSamplerAllocationCount: u32 = 0,
+    bufferImageGranularity: u64 = 0,
+    sparseAddressSpaceSize: u64 = 0,
+    maxBoundDescriptorSets: u32 = 0,
+    maxPerStageDescriptorSamplers: u32 = 0,
+    maxPerStageDescriptorUniformBuffers: u32 = 0,
+    maxPerStageDescriptorStorageBuffers: u32 = 0,
+    maxPerStageDescriptorSampledImages: u32 = 0,
+    maxPerStageDescriptorStorageImages: u32 = 0,
+    maxPerStageDescriptorInputAttachments: u32 = 0,
+    maxPerStageResources: u32 = 0,
+    maxDescriptorSetSamplers: u32 = 0,
+    maxDescriptorSetUniformBuffers: u32 = 0,
+    maxDescriptorSetUniformBuffersDynamic: u32 = 0,
+    maxDescriptorSetStorageBuffers: u32 = 0,
+    maxDescriptorSetStorageBuffersDynamic: u32 = 0,
+    maxDescriptorSetSampledImages: u32 = 0,
+    maxDescriptorSetStorageImages: u32 = 0,
+    maxDescriptorSetInputAttachments: u32 = 0,
+    maxVertexInputAttributes: u32 = 0,
+    maxVertexInputBindings: u32 = 0,
+    maxVertexInputAttributeOffset: u32 = 0,
+    maxVertexInputBindingStride: u32 = 0,
+    maxVertexOutputComponents: u32 = 0,
+    maxTessellationGenerationLevel: u32 = 0,
+    maxTessellationPatchSize: u32 = 0,
+    maxTessellationControlPerVertexInputComponents: u32 = 0,
+    maxTessellationControlPerVertexOutputComponents: u32 = 0,
+    maxTessellationControlPerPatchOutputComponents: u32 = 0,
+    maxTessellationControlTotalOutputComponents: u32 = 0,
+    maxTessellationEvaluationInputComponents: u32 = 0,
+    maxTessellationEvaluationOutputComponents: u32 = 0,
+    maxGeometryShaderInvocations: u32 = 0,
+    maxGeometryInputComponents: u32 = 0,
+    maxGeometryOutputComponents: u32 = 0,
+    maxGeometryOutputVertices: u32 = 0,
+    maxGeometryTotalOutputComponents: u32 = 0,
+    maxFragmentInputComponents: u32 = 0,
+    maxFragmentOutputAttachments: u32 = 0,
+    maxFragmentDualSrcAttachments: u32 = 0,
+    maxFragmentCombinedOutputResources: u32 = 0,
+    maxComputeSharedMemorySize: u32 = 0,
+    maxComputeWorkGroupCount: [3]u32 = .{ 0, 0, 0 },
+    maxComputeWorkGroupInvocations: u32 = 0,
+    maxComputeWorkGroupSize: [3]u32 = .{ 0, 0, 0 },
+    subPixelPrecisionBits: u32 = 0,
+    subTexelPrecisionBits: u32 = 0,
+    mipmapPrecisionBits: u32 = 0,
+    maxDrawIndexedIndexValue: u32 = 0,
+    maxDrawIndirectCount: u32 = 0,
+    maxSamplerLodBias: f32 = 0,
+    maxSamplerAnisotropy: f32 = 1.0,
+    maxViewports: u32 = 0,
+    maxViewportDimensions: [2]u32 = .{ 0, 0 },
+    viewportBoundsRange: [2]f32 = .{ 0, 0 },
+    viewportSubPixelBits: u32 = 0,
+    minMemoryMapAlignment: usize = 0,
+    minTexelBufferOffsetAlignment: u64 = 0,
+    minUniformBufferOffsetAlignment: u64 = 0,
+    minStorageBufferOffsetAlignment: u64 = 0,
+    minTexelOffset: i32 = 0,
+    maxTexelOffset: u32 = 0,
+    minTexelGatherOffset: i32 = 0,
+    maxTexelGatherOffset: u32 = 0,
+    minInterpolationOffset: f32 = 0,
+    maxInterpolationOffset: f32 = 0,
+    subPixelInterpolationOffsetBits: u32 = 0,
+    maxFramebufferWidth: u32 = 0,
+    maxFramebufferHeight: u32 = 0,
+    maxFramebufferLayers: u32 = 0,
+    framebufferColorSampleCounts: u32 = 0,
+    framebufferDepthSampleCounts: u32 = 0,
+    framebufferStencilSampleCounts: u32 = 0,
+    framebufferNoAttachmentsSampleCounts: u32 = 0,
+    maxColorAttachments: u32 = 0,
+    sampledImageColorSampleCounts: u32 = 0,
+    sampledImageIntegerSampleCounts: u32 = 0,
+    sampledImageDepthSampleCounts: u32 = 0,
+    sampledImageStencilSampleCounts: u32 = 0,
+    storageImageSampleCounts: u32 = 0,
+    maxSampleMaskWords: u32 = 0,
+    timestampComputeAndGraphics: u32 = 0,
+    timestampPeriod: f32 = 0,
+    maxClipDistances: u32 = 0,
+    maxCullDistances: u32 = 0,
+    maxCombinedClipAndCullDistances: u32 = 0,
+    discreteQueuePriorities: u32 = 0,
+    pointSizeRange: [2]f32 = .{ 0, 0 },
+    lineWidthRange: [2]f32 = .{ 0, 0 },
+    pointSizeGranularity: f32 = 0,
+    lineWidthGranularity: f32 = 0,
+    strictLines: u32 = 0,
+    standardSampleLocations: u32 = 0,
+    optimalBufferCopyOffsetAlignment: u64 = 0,
+    optimalBufferCopyRowPitchAlignment: u64 = 0,
+    nonCoherentAtomSize: u64 = 0,
+};
+
+pub const PhysicalDeviceProperties2 = extern struct {
+    sType: StructureType = .physical_device_properties_2,
+    pNext: ?*anyopaque = null,
+    properties: PhysicalDeviceProperties = .{},
+};
+
+pub const ConformanceVersion = extern struct {
+    major: u8 = 0,
+    minor: u8 = 0,
+    subminor: u8 = 0,
+    patch: u8 = 0,
+};
+
+pub const PhysicalDeviceDriverProperties = extern struct {
+    sType: StructureType = .physical_device_driver_properties,
+    pNext: ?*anyopaque = null,
+    driverID: u32 = 0,
+    driverName: [MAX_DRIVER_NAME_SIZE]u8 = @splat(0),
+    driverInfo: [MAX_DRIVER_INFO_SIZE]u8 = @splat(0),
+    conformanceVersion: ConformanceVersion = .{},
+};
+
+pub const PhysicalDeviceFeatures = extern struct {
+    robustBufferAccess: u32 = 0,
+    fullDrawIndexUint32: u32 = 0,
+    imageCubeArray: u32 = 0,
+    independentBlend: u32 = 0,
+    geometryShader: u32 = 0,
+    tessellationShader: u32 = 0,
+    sampleRateShading: u32 = 0,
+    dualSrcBlend: u32 = 0,
+    logicOp: u32 = 0,
+    multiDrawIndirect: u32 = 0,
+    drawIndirectFirstInstance: u32 = 0,
+    depthClamp: u32 = 0,
+    depthBiasClamp: u32 = 0,
+    fillModeNonSolid: u32 = 0,
+    depthBounds: u32 = 0,
+    wideLines: u32 = 0,
+    largePoints: u32 = 0,
+    alphaToOne: u32 = 0,
+    multiViewport: u32 = 0,
+    samplerAnisotropy: u32 = 0,
+    textureCompressionETC2: u32 = 0,
+    textureCompressionASTC_LDR: u32 = 0,
+    textureCompressionBC: u32 = 0,
+    occlusionQueryPrecise: u32 = 0,
+    pipelineStatisticsQuery: u32 = 0,
+    vertexPipelineStoresAndAtomics: u32 = 0,
+    fragmentStoresAndAtomics: u32 = 0,
+    shaderTessellationAndGeometryPointSize: u32 = 0,
+    shaderImageGatherExtended: u32 = 0,
+    shaderStorageImageExtendedFormats: u32 = 0,
+    shaderStorageImageMultisample: u32 = 0,
+    shaderStorageImageReadWithoutFormat: u32 = 0,
+    shaderStorageImageWriteWithoutFormat: u32 = 0,
+    shaderUniformBufferArrayDynamicIndexing: u32 = 0,
+    shaderSampledImageArrayDynamicIndexing: u32 = 0,
+    shaderStorageBufferArrayDynamicIndexing: u32 = 0,
+    shaderStorageImageArrayDynamicIndexing: u32 = 0,
+    shaderClipDistance: u32 = 0,
+    shaderCullDistance: u32 = 0,
+    shaderFloat64: u32 = 0,
+    shaderInt64: u32 = 0,
+    shaderInt16: u32 = 0,
+    shaderResourceResidency: u32 = 0,
+    shaderResourceMinLod: u32 = 0,
+    sparseBinding: u32 = 0,
+    sparseResidencyBuffer: u32 = 0,
+    sparseResidencyImage2D: u32 = 0,
+    sparseResidencyImage3D: u32 = 0,
+    sparseResidency2Samples: u32 = 0,
+    sparseResidency4Samples: u32 = 0,
+    sparseResidency8Samples: u32 = 0,
+    sparseResidency16Samples: u32 = 0,
+    sparseResidencyAliased: u32 = 0,
+    variableMultisampleRate: u32 = 0,
+    inheritedQueries: u32 = 0,
+};
+
+pub const PhysicalDeviceFeatures2 = extern struct {
+    sType: StructureType = .physical_device_features_2,
+    pNext: ?*anyopaque = null,
+    features: PhysicalDeviceFeatures = .{},
+};
+
+pub const PhysicalDeviceMemoryProperties2 = extern struct {
+    sType: StructureType = .physical_device_memory_properties_2,
+    pNext: ?*anyopaque = null,
+    memoryProperties: PhysicalDeviceMemoryProperties = .{},
+};
+
+pub const PhysicalDeviceMemoryBudgetPropertiesEXT = extern struct {
+    sType: StructureType = .physical_device_memory_budget_properties_ext,
+    pNext: ?*anyopaque = null,
+    heapBudget: [MAX_MEMORY_HEAPS]u64 = @splat(0),
+    heapUsage: [MAX_MEMORY_HEAPS]u64 = @splat(0),
+};
+
+pub const FormatProperties = extern struct {
+    linearTilingFeatures: u32 = 0,
+    optimalTilingFeatures: u32 = 0,
+    bufferFeatures: u32 = 0,
+};
+
+pub const PipelineCacheCreateInfo = extern struct {
+    sType: StructureType = .pipeline_cache_create_info,
+    pNext: ?*const anyopaque = null,
+    flags: u32 = 0,
+    initialDataSize: usize = 0,
+    pInitialData: ?*const anyopaque = null,
+};
+
+pub const XYColorEXT = extern struct {
+    x: f32 = 0,
+    y: f32 = 0,
+};
+
+pub const HdrMetadataEXT = extern struct {
+    sType: StructureType = .hdr_metadata_ext,
+    pNext: ?*const anyopaque = null,
+    displayPrimaryRed: XYColorEXT = .{},
+    displayPrimaryGreen: XYColorEXT = .{},
+    displayPrimaryBlue: XYColorEXT = .{},
+    whitePoint: XYColorEXT = .{},
+    maxLuminance: f32 = 1000.0,
+    minLuminance: f32 = 0.001,
+    maxContentLightLevel: f32 = 1000.0,
+    maxFrameAverageLightLevel: f32 = 400.0,
+};
+
+pub const PhysicalDeviceGraphicsPipelineLibraryFeaturesEXT = extern struct {
+    sType: StructureType = .physical_device_graphics_pipeline_library_features_ext,
+    pNext: ?*anyopaque = null,
+    graphicsPipelineLibrary: u32 = 0,
+};
+
+pub const PhysicalDeviceRobustness2FeaturesEXT = extern struct {
+    sType: StructureType = .physical_device_robustness_2_features_ext,
+    pNext: ?*anyopaque = null,
+    robustBufferAccess2: u32 = 0,
+    robustImageAccess2: u32 = 0,
+    nullDescriptor: u32 = 0,
+};
+
+pub const PhysicalDeviceCustomBorderColorFeaturesEXT = extern struct {
+    sType: StructureType = .physical_device_custom_border_color_features_ext,
+    pNext: ?*anyopaque = null,
+    customBorderColors: u32 = 0,
+    customBorderColorWithoutFormat: u32 = 0,
+};
+
+pub const PhysicalDeviceDepthClipEnableFeaturesEXT = extern struct {
+    sType: StructureType = .physical_device_depth_clip_enable_features_ext,
+    pNext: ?*anyopaque = null,
+    depthClipEnable: u32 = 0,
 };
 
 pub const PhysicalDeviceSparseProperties = extern struct {
@@ -618,6 +921,58 @@ pub const Viewport = extern struct {
     maxDepth: f32 = 1,
 };
 
+pub const PhysicalDeviceVulkan12Features = extern struct {
+    sType: StructureType = .physical_device_vulkan_1_2_features,
+    pNext: ?*anyopaque = null,
+    samplerMirrorClampToEdge: u32 = 0,
+    drawIndirectCount: u32 = 0,
+    storageBuffer8BitAccess: u32 = 0,
+    uniformAndStorageBuffer8BitAccess: u32 = 0,
+    storagePushConstant8: u32 = 0,
+    shaderBufferInt64Atomics: u32 = 0,
+    shaderSharedInt64Atomics: u32 = 0,
+    shaderFloat16: u32 = 0,
+    shaderInt8: u32 = 0,
+    descriptorIndexing: u32 = 0,
+    shaderInputAttachmentArrayDynamicIndexing: u32 = 0,
+    shaderUniformTexelBufferArrayDynamicIndexing: u32 = 0,
+    shaderStorageTexelBufferArrayDynamicIndexing: u32 = 0,
+    shaderUniformBufferArrayNonUniformIndexing: u32 = 0,
+    shaderSampledImageArrayNonUniformIndexing: u32 = 0,
+    shaderStorageBufferArrayNonUniformIndexing: u32 = 0,
+    shaderStorageImageArrayNonUniformIndexing: u32 = 0,
+    shaderInputAttachmentArrayNonUniformIndexing: u32 = 0,
+    shaderUniformTexelBufferArrayNonUniformIndexing: u32 = 0,
+    shaderStorageTexelBufferArrayNonUniformIndexing: u32 = 0,
+    descriptorBindingUniformBufferUpdateAfterBind: u32 = 0,
+    descriptorBindingSampledImageUpdateAfterBind: u32 = 0,
+    descriptorBindingStorageImageUpdateAfterBind: u32 = 0,
+    descriptorBindingStorageBufferUpdateAfterBind: u32 = 0,
+    descriptorBindingUniformTexelBufferUpdateAfterBind: u32 = 0,
+    descriptorBindingStorageTexelBufferUpdateAfterBind: u32 = 0,
+    descriptorBindingUpdateUnusedWhilePending: u32 = 0,
+    descriptorBindingPartiallyBound: u32 = 0,
+    descriptorBindingVariableDescriptorCount: u32 = 0,
+    runtimeDescriptorArray: u32 = 0,
+    samplerFilterMinmax: u32 = 0,
+    scalarBlockLayout: u32 = 0,
+    imagelessFramebuffer: u32 = 0,
+    uniformBufferStandardLayout: u32 = 0,
+    shaderSubgroupExtendedTypes: u32 = 0,
+    separateDepthStencilLayouts: u32 = 0,
+    hostQueryReset: u32 = 0,
+    timelineSemaphore: u32 = 0,
+    bufferDeviceAddress: u32 = 0,
+    bufferDeviceAddressCaptureReplay: u32 = 0,
+    bufferDeviceAddressMultiDevice: u32 = 0,
+    vulkanMemoryModel: u32 = 0,
+    vulkanMemoryModelDeviceScope: u32 = 0,
+    vulkanMemoryModelAvailabilityVisibilityChains: u32 = 0,
+    shaderOutputViewportIndex: u32 = 0,
+    shaderOutputLayer: u32 = 0,
+    subgroupBroadcastDynamicId: u32 = 0,
+};
+
 pub const PhysicalDeviceVulkan13Features = extern struct {
     sType: StructureType = .physical_device_vulkan_1_3_features,
     pNext: ?*anyopaque = null,
@@ -636,6 +991,32 @@ pub const PhysicalDeviceVulkan13Features = extern struct {
     dynamicRendering: u32 = TRUE,
     shaderIntegerDotProduct: u32 = 0,
     maintenance4: u32 = 0,
+};
+
+pub const PhysicalDeviceVulkan14Features = extern struct {
+    sType: StructureType = .physical_device_vulkan_1_4_features,
+    pNext: ?*anyopaque = null,
+    globalPriorityQuery: u32 = 0,
+    shaderSubgroupRotate: u32 = 0,
+    shaderSubgroupRotateClustered: u32 = 0,
+    shaderFloatControls2: u32 = 0,
+    shaderExpectAssume: u32 = 0,
+    rectangularLines: u32 = 0,
+    bresenhamLines: u32 = 0,
+    smoothLines: u32 = 0,
+    stippledRectangularLines: u32 = 0,
+    stippledBresenhamLines: u32 = 0,
+    stippledSmoothLines: u32 = 0,
+    vertexAttributeInstanceRateDivisor: u32 = 0,
+    vertexAttributeInstanceRateZeroDivisor: u32 = 0,
+    indexTypeUint8: u32 = 0,
+    dynamicRenderingLocalRead: u32 = 0,
+    maintenance5: u32 = 0,
+    maintenance6: u32 = 0,
+    pipelineProtectedAccess: u32 = 0,
+    pipelineRobustness: u32 = 0,
+    hostImageCopy: u32 = 0,
+    pushDescriptor: u32 = 0,
 };
 
 pub const BufferCreateInfo = extern struct {
@@ -1076,4 +1457,12 @@ test "Vulkan ABI struct sizes and API version packing" {
     try std.testing.expectEqual(@as(usize, 296), @offsetOf(PhysicalDeviceProperties, "limits"));
     try std.testing.expectEqual(@as(usize, 800), @offsetOf(PhysicalDeviceProperties, "sparseProperties"));
     try std.testing.expectEqual(@as(usize, 824), @sizeOf(PhysicalDeviceProperties));
+    try std.testing.expectEqual(@as(usize, 220), @sizeOf(PhysicalDeviceFeatures));
+    try std.testing.expectEqual(@as(usize, 48), @offsetOf(PhysicalDeviceLimits, "bufferImageGranularity"));
+    try std.testing.expectEqual(@as(usize, 272), @offsetOf(PhysicalDeviceLimits, "maxSamplerAnisotropy"));
+    try std.testing.expectEqual(@as(usize, 320), @offsetOf(PhysicalDeviceLimits, "minUniformBufferOffsetAlignment"));
+    try std.testing.expectEqual(@as(usize, 328), @offsetOf(PhysicalDeviceLimits, "minStorageBufferOffsetAlignment"));
+    try std.testing.expectEqual(@as(usize, 480), @offsetOf(PhysicalDeviceLimits, "optimalBufferCopyOffsetAlignment"));
+    try std.testing.expectEqual(@as(usize, 496), @offsetOf(PhysicalDeviceLimits, "nonCoherentAtomSize"));
+    try std.testing.expectEqual(@as(usize, 16 + 37 * 4), @offsetOf(PhysicalDeviceVulkan12Features, "timelineSemaphore"));
 }

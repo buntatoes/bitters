@@ -2,8 +2,8 @@
 // Copyright (c) 2026 buntatoes
 //
 // GPU vendor classification, hardware architecture tiers, and Vulkan 1.3 / 1.4
-// capability heuristics for AMD (verified), NVIDIA RTX 2000+ (experimental),
-// and Intel Arc / Xe / Iris (experimental).
+// capability heuristics for AMD (verified), NVIDIA GTX 1000+ / RTX (experimental),
+// and Intel Gen9.5 / Gen11 / Gen12 Xe / Arc (experimental).
 //
 //        _
 //       ( )
@@ -212,8 +212,51 @@ pub const AmdArchitecture = enum(u8) {
     rdna_apu,
 };
 
+pub const RebarMode = enum(u8) {
+    full_rebar,
+    classic_256m_bar,
+    unified_memory,
+};
+
+/// Upper bound on dynamic ReBAR staging allocations so static VRAM allocations are not starved.
+pub const REBAR_BUDGET_CAP_BYTES: u64 = 512 * 1024 * 1024;
+
+pub const IcdDriver = enum(u8) {
+    radv,
+    nvidia,
+    nvk,
+    anv,
+    venus,
+    lavapipe,
+    other,
+
+    pub fn fromDriverId(driver_id: u32) IcdDriver {
+        return switch (driver_id) {
+            3 => .radv, // VK_DRIVER_ID_MESA_RADV
+            4 => .nvidia, // VK_DRIVER_ID_NVIDIA_PROPRIETARY
+            6 => .anv, // VK_DRIVER_ID_INTEL_OPEN_SOURCE_MESA
+            13 => .lavapipe, // VK_DRIVER_ID_MESA_LLVMPIPE
+            22 => .venus, // VK_DRIVER_ID_MESA_VENUS
+            24 => .nvk, // VK_DRIVER_ID_MESA_NVK
+            else => .other,
+        };
+    }
+
+    pub fn fromDriverName(name: []const u8) IcdDriver {
+        if (std.mem.indexOf(u8, name, "radv") != null or std.mem.indexOf(u8, name, "RADV") != null) return .radv;
+        if (std.mem.indexOf(u8, name, "NVK") != null or std.mem.indexOf(u8, name, "nvk") != null) return .nvk;
+        if (std.mem.indexOf(u8, name, "NVIDIA") != null or std.mem.indexOf(u8, name, "nvidia") != null) return .nvidia;
+        if (std.mem.indexOf(u8, name, "Intel") != null or std.mem.indexOf(u8, name, "ANV") != null) return .anv;
+        if (std.mem.indexOf(u8, name, "venus") != null or std.mem.indexOf(u8, name, "Venus") != null) return .venus;
+        if (std.mem.indexOf(u8, name, "llvmpipe") != null or std.mem.indexOf(u8, name, "lavapipe") != null) return .lavapipe;
+        return .other;
+    }
+};
+
 pub const NvidiaArchitecture = enum(u8) {
-    pre_turing_legacy,
+    pre_pascal_legacy,
+    pascal,
+    pascal_low_volta,
     turing,
     ampere,
     ada,
@@ -222,14 +265,16 @@ pub const NvidiaArchitecture = enum(u8) {
 
     pub fn supportTier(self: NvidiaArchitecture) SupportTier {
         return switch (self) {
-            .pre_turing_legacy => .unsupported_legacy,
-            .turing, .ampere, .ada, .blackwell, .future_rtx => .experimental,
+            .pre_pascal_legacy => .unsupported_legacy,
+            .pascal, .pascal_low_volta, .turing, .ampere, .ada, .blackwell, .future_rtx => .experimental,
         };
     }
 };
 
 pub const IntelArchitecture = enum(u8) {
-    legacy_pre_gen12,
+    legacy_pre_gen9_5,
+    gen9_5_kaby_coffee,
+    gen11_ice_lake,
     gen12_xe_lp,
     arc_alchemist,
     xe_lpg,
@@ -239,8 +284,8 @@ pub const IntelArchitecture = enum(u8) {
 
     pub fn supportTier(self: IntelArchitecture) SupportTier {
         return switch (self) {
-            .legacy_pre_gen12 => .unsupported_legacy,
-            .gen12_xe_lp, .arc_alchemist, .xe_lpg, .xe2_lpg, .arc_battlemage, .xe3_lpg => .experimental,
+            .legacy_pre_gen9_5 => .unsupported_legacy,
+            .gen9_5_kaby_coffee, .gen11_ice_lake, .gen12_xe_lp, .arc_alchemist, .xe_lpg, .xe2_lpg, .arc_battlemage, .xe3_lpg => .experimental,
         };
     }
 };
@@ -273,11 +318,18 @@ pub fn classifyAmdArchitecture(device_id: u32, device_type: PhysicalDeviceType) 
 }
 
 /// Classifies an NVIDIA PCI device ID into its GPU generation and support tier.
-/// RTX 2000 (Turing) and newer are supported experimentally; pre-Turing GPUs
-/// (Pascal/Maxwell/Kepler, device ID < 0x1E00) are flagged as unsupported legacy.
+/// GTX 1000 (Pascal: GP100/GP102/GP104/GP106/GP107/GP108 + Volta) and RTX 2000+
+/// (Turing through Blackwell) are supported experimentally; pre-Pascal GPUs
+/// (Maxwell/Kepler/Fermi) are flagged as unsupported legacy.
 pub fn classifyNvidiaArchitecture(device_id: u32) NvidiaClassification {
-    const arch: NvidiaArchitecture = if (device_id < 0x1E00)
-        .pre_turing_legacy
+    // Yes, someone out there is still gaming on a dusty GTX 1060 held together by dried thermal paste, spite, and three prayers to a microwave—treat Pascal nicely, keep its hands off ReBAR, and don't ask it for ray tracing.
+    const arch: NvidiaArchitecture = if ((device_id >= 0x15F0 and device_id <= 0x15FF) or
+        (device_id >= 0x1B00 and device_id <= 0x1CFF))
+        .pascal
+    else if (device_id >= 0x1D00 and device_id <= 0x1DFF)
+        .pascal_low_volta
+    else if (device_id < 0x1B00)
+        .pre_pascal_legacy
     else if (device_id <= 0x21FF)
         .turing
     else if (device_id <= 0x25FF)
@@ -296,18 +348,21 @@ pub fn classifyNvidiaArchitecture(device_id: u32) NvidiaClassification {
 }
 
 /// Classifies an Intel PCI device ID into its GPU generation and support tier.
-/// Intel Arc (Alchemist / Battlemage) and Gen12+ Xe / Iris Xe families are
-/// classified as experimental; pre-Gen12 GPUs are flagged as unsupported legacy.
+/// Intel Gen9.5 (7th-10th Gen HD/UHD 610-630), Gen11 (Ice Lake), Gen12+ Xe / Iris Xe,
+/// and Arc (Alchemist / Battlemage) families are classified as experimental on Mesa ANV Vulkan 1.3+;
+/// pre-Gen9.5 GPUs are flagged as unsupported legacy.
 pub fn classifyIntelArchitecture(device_id: u32) IntelClassification {
     const family = device_id & 0xFF00;
     const arch: IntelArchitecture = switch (family) {
+        0x5900, 0x3E00, 0x9B00 => .gen9_5_kaby_coffee,
+        0x8A00 => .gen11_ice_lake,
         0x4600, 0x4900, 0x4C00, 0x9A00, 0xA700 => .gen12_xe_lp,
         0x5600 => .arc_alchemist,
         0x6400 => .xe2_lpg,
         0x7D00 => .xe_lpg,
         0xB000 => .xe3_lpg,
         0xE200 => .arc_battlemage,
-        else => .legacy_pre_gen12,
+        else => .legacy_pre_gen9_5,
     };
 
     return .{
@@ -473,11 +528,28 @@ pub const VendorProfile = struct {
     fallback_subgroup_size: u32,
 
     /// True only when a DEVICE_LOCAL | HOST_VISIBLE heap >= 512 MiB exists.
-    /// Prevents exhausting 256 MiB PCIe BARs on non-ReBAR NVIDIA RTX 2000/3000.
+    /// Prevents exhausting 256 MiB PCIe BARs on non-ReBAR NVIDIA Pascal/Turing/Ampere.
     prefer_rebar_staging: bool,
+    /// Explicit PCIe BAR / unified-memory staging mode for SubAllocator routing.
+    rebar_mode: RebarMode,
+    /// Maximum bytes SubAllocator may allocate from DEVICE_LOCAL|HOST_VISIBLE ReBAR
+    /// before spilling cleanly to system-RAM HOST_VISIBLE staging.
+    rebar_budget_bytes: u64,
+    /// True when host-cached system memory should be preferred for CPU readbacks.
+    prefer_host_cached_readback: bool,
+    /// True if the GPU hardware architecture supports Resizable BAR.
+    has_hardware_rebar_capable: bool,
+    /// True if the GPU generation supports hardware ray tracing.
+    supports_ray_tracing: bool,
+    /// True if the GPU generation supports NVIDIA DLSS (Turing RTX 2000+).
+    supports_dlss: bool,
+    /// VkDriverId reported by VkPhysicalDeviceDriverProperties (0 if not queried).
+    driver_id: u32 = 0,
+    /// Classified Vulkan ICD driver (RADV, NVIDIA proprietary, NVK, ANV, Venus, Lavapipe).
+    icd: IcdDriver = .other,
     /// True on NVIDIA proprietary/NVK drivers requiring explicit Wayland sync.
     needs_explicit_sync_wayland: bool,
-    /// True on Intel integrated GPUs sharing unified system memory.
+    /// True on integrated GPUs sharing unified system memory.
     unified_memory_igpu: bool,
 
     /// Safe DXGI memory budget split derived from Vulkan memory heaps.
@@ -497,6 +569,18 @@ pub const VendorProfile = struct {
 
     pub fn isSupported(self: VendorProfile) bool {
         return self.support_tier != .unsupported_legacy and self.meets_min_vulkan_version;
+    }
+
+    /// Enriches a profile with driver identity probed from VkPhysicalDeviceDriverProperties.
+    pub fn withDriverProperties(self: VendorProfile, driver_id: u32, driver_name: []const u8) VendorProfile {
+        var copy = self;
+        copy.driver_id = driver_id;
+        const from_id = IcdDriver.fromDriverId(driver_id);
+        copy.icd = if (from_id != .other) from_id else IcdDriver.fromDriverName(driver_name);
+        if (copy.icd == .nvidia or copy.icd == .nvk) {
+            copy.needs_explicit_sync_wayland = true;
+        }
+        return copy;
     }
 };
 
@@ -523,6 +607,11 @@ pub fn computeProfile(
     var unified_igpu = false;
     var prefer_gpl = true;
     var max_swapchain: u32 = 3;
+    var hw_rebar_capable = false;
+    var supports_rt = false;
+    var supports_dlss = false;
+    var prefer_cached_readback = true;
+    var default_icd: IcdDriver = .other;
 
     switch (vendor) {
         .amd => {
@@ -540,6 +629,11 @@ pub fn computeProfile(
             unified_igpu = (device_type == .integrated_gpu);
             prefer_gpl = true;
             max_swapchain = 4;
+            hw_rebar_capable = (arch != .gcn_legacy and arch != .rdna1);
+            supports_rt = (arch == .rdna2 or arch == .rdna3 or arch == .rdna4 or arch == .rdna_apu);
+            supports_dlss = false;
+            prefer_cached_readback = true;
+            default_icd = .radv;
         },
         .nvidia => {
             const cls = classifyNvidiaArchitecture(device_id);
@@ -551,6 +645,17 @@ pub fn computeProfile(
             unified_igpu = false;
             prefer_gpl = (tier != .unsupported_legacy);
             max_swapchain = 3;
+            hw_rebar_capable = switch (cls.architecture) {
+                .ampere, .ada, .blackwell, .future_rtx => true,
+                .pre_pascal_legacy, .pascal, .pascal_low_volta, .turing => false,
+            };
+            supports_rt = switch (cls.architecture) {
+                .turing, .ampere, .ada, .blackwell, .future_rtx => true,
+                .pre_pascal_legacy, .pascal, .pascal_low_volta => false,
+            };
+            supports_dlss = supports_rt;
+            prefer_cached_readback = true;
+            default_icd = .nvidia;
         },
         .intel => {
             const cls = classifyIntelArchitecture(device_id);
@@ -562,6 +667,17 @@ pub fn computeProfile(
             unified_igpu = (device_type == .integrated_gpu);
             prefer_gpl = (tier != .unsupported_legacy);
             max_swapchain = 3;
+            hw_rebar_capable = switch (cls.architecture) {
+                .arc_alchemist, .arc_battlemage => true,
+                else => false,
+            };
+            supports_rt = switch (cls.architecture) {
+                .arc_alchemist, .xe_lpg, .xe2_lpg, .arc_battlemage, .xe3_lpg => true,
+                .legacy_pre_gen9_5, .gen9_5_kaby_coffee, .gen11_ice_lake, .gen12_xe_lp => false,
+            };
+            supports_dlss = false;
+            prefer_cached_readback = true;
+            default_icd = .anv;
         },
         .other => {
             tier = .experimental;
@@ -571,6 +687,11 @@ pub fn computeProfile(
             unified_igpu = (device_type == .integrated_gpu);
             prefer_gpl = false;
             max_swapchain = 3;
+            hw_rebar_capable = false;
+            supports_rt = false;
+            supports_dlss = false;
+            prefer_cached_readback = true;
+            default_icd = if (device_type == .cpu) .lavapipe else if (device_type == .virtual_gpu) .venus else .other;
         },
     }
 
@@ -579,6 +700,18 @@ pub fn computeProfile(
     // a discrete PCIe BAR bottleneck; on discrete GPUs, require a >= 512 MiB
     // DEVICE_LOCAL | HOST_VISIBLE heap before enabling direct ReBAR staging.
     const prefer_rebar = if (unified_igpu) false else mem.has_rebar_heap;
+    const rebar_mode: RebarMode = if (unified_igpu)
+        .unified_memory
+    else if (mem.has_rebar_heap)
+        .full_rebar
+    else
+        .classic_256m_bar;
+
+    const rebar_budget_bytes: u64 = switch (rebar_mode) {
+        .full_rebar => @min(mem.max_rebar_heap_bytes / 4, REBAR_BUDGET_CAP_BYTES),
+        .classic_256m_bar => 0,
+        .unified_memory => @min(@max(mem.total_device_local_bytes, mem.total_host_only_bytes) / 4, REBAR_BUDGET_CAP_BYTES),
+    };
 
     return .{
         .vendor_id = vendor_id,
@@ -593,6 +726,14 @@ pub fn computeProfile(
         .preferred_subgroup_size = preferred_subgroup,
         .fallback_subgroup_size = fallback_subgroup,
         .prefer_rebar_staging = prefer_rebar,
+        .rebar_mode = rebar_mode,
+        .rebar_budget_bytes = rebar_budget_bytes,
+        .prefer_host_cached_readback = prefer_cached_readback,
+        .has_hardware_rebar_capable = hw_rebar_capable,
+        .supports_ray_tracing = supports_rt,
+        .supports_dlss = supports_dlss,
+        .driver_id = 0,
+        .icd = default_icd,
         .needs_explicit_sync_wayland = needs_explicit_sync,
         .unified_memory_igpu = unified_igpu,
         .dxgi_dedicated_video_memory = dxgi_mem.dedicated_video_memory,
@@ -708,16 +849,46 @@ test "NVIDIA RTX 2080 / 3080 / 4090 / 5090 are experimental with explicit Waylan
     }
 }
 
-test "NVIDIA pre-RTX GTX 1080 is flagged unsupported_legacy" {
-    const cls = classifyNvidiaArchitecture(0x1B80);
-    try std.testing.expectEqual(NvidiaArchitecture.pre_turing_legacy, cls.architecture);
-    try std.testing.expectEqual(SupportTier.unsupported_legacy, cls.tier);
+test "NVIDIA Pascal GTX 1000 series and Volta are experimental without ReBAR/RT/DLSS; Maxwell is unsupported_legacy" {
+    const pascal_cases = [_]struct {
+        device_id: u32,
+        arch: NvidiaArchitecture,
+    }{
+        .{ .device_id = 0x15F8, .arch = .pascal }, // GP100
+        .{ .device_id = 0x1B06, .arch = .pascal }, // GTX 1080 Ti
+        .{ .device_id = 0x1B80, .arch = .pascal }, // GTX 1080
+        .{ .device_id = 0x1B81, .arch = .pascal }, // GTX 1070
+        .{ .device_id = 0x1B82, .arch = .pascal }, // GTX 1070 Ti
+        .{ .device_id = 0x1C03, .arch = .pascal }, // GTX 1060 6GB
+        .{ .device_id = 0x1C81, .arch = .pascal }, // GTX 1050
+        .{ .device_id = 0x1C82, .arch = .pascal }, // GTX 1050 Ti
+        .{ .device_id = 0x1D01, .arch = .pascal_low_volta }, // GT 1030
+    };
 
-    const mem = makeDiscreteMemory(8 * 1024 * 1024 * 1024, 256 * 1024 * 1024, 16 * 1024 * 1024 * 1024);
-    const p = computeProfile(NVIDIA, 0x1B80, API_VERSION_1_3, .discrete_gpu, mem);
-    try std.testing.expectEqual(SupportTier.unsupported_legacy, p.support_tier);
-    try std.testing.expect(!p.isSupported());
-    try std.testing.expect(!p.prefer_rebar_staging);
+    const mem = makeDiscreteMemory(6 * 1024 * 1024 * 1024, 256 * 1024 * 1024, 16 * 1024 * 1024 * 1024);
+    for (pascal_cases) |tc| {
+        const cls = classifyNvidiaArchitecture(tc.device_id);
+        try std.testing.expectEqual(tc.arch, cls.architecture);
+        try std.testing.expectEqual(SupportTier.experimental, cls.tier);
+
+        const p = computeProfile(NVIDIA, tc.device_id, API_VERSION_1_3, .discrete_gpu, mem);
+        try std.testing.expectEqual(SupportTier.experimental, p.support_tier);
+        try std.testing.expect(p.isSupported());
+        try std.testing.expect(!p.prefer_rebar_staging);
+        try std.testing.expectEqual(RebarMode.classic_256m_bar, p.rebar_mode);
+        try std.testing.expectEqual(@as(u64, 0), p.rebar_budget_bytes);
+        try std.testing.expect(!p.has_hardware_rebar_capable);
+        try std.testing.expect(!p.supports_ray_tracing);
+        try std.testing.expect(!p.supports_dlss);
+        try std.testing.expect(p.prefer_host_cached_readback);
+    }
+
+    // Pre-Pascal Maxwell (GTX 970 = 0x13C2) remains unsupported_legacy
+    const maxwell_cls = classifyNvidiaArchitecture(0x13C2);
+    try std.testing.expectEqual(NvidiaArchitecture.pre_pascal_legacy, maxwell_cls.architecture);
+    try std.testing.expectEqual(SupportTier.unsupported_legacy, maxwell_cls.tier);
+    const p_maxwell = computeProfile(NVIDIA, 0x13C2, API_VERSION_1_3, .discrete_gpu, mem);
+    try std.testing.expect(!p_maxwell.isSupported());
 }
 
 test "Intel Arc A770 / B580 discrete GPUs are experimental with SIMD16 and ReBAR" {
@@ -760,9 +931,40 @@ test "Intel Xe integrated GPU synthesizes non-zero DXGI dedicated VRAM and share
     try std.testing.expectEqual(IntelArchitecture.gen12_xe_lp, raptor_cls.architecture);
     try std.testing.expectEqual(SupportTier.experimental, raptor_cls.tier);
 
-    const legacy_cls = classifyIntelArchitecture(0x3E92);
-    try std.testing.expectEqual(IntelArchitecture.legacy_pre_gen12, legacy_cls.architecture);
+    const kaby_cls = classifyIntelArchitecture(0x5912); // HD 630 (7th Gen)
+    try std.testing.expectEqual(IntelArchitecture.gen9_5_kaby_coffee, kaby_cls.architecture);
+    try std.testing.expectEqual(SupportTier.experimental, kaby_cls.tier);
+
+    const coffee_cls = classifyIntelArchitecture(0x3E92); // UHD 630 (8th/9th Gen)
+    try std.testing.expectEqual(IntelArchitecture.gen9_5_kaby_coffee, coffee_cls.architecture);
+    try std.testing.expectEqual(SupportTier.experimental, coffee_cls.tier);
+
+    const comet_cls = classifyIntelArchitecture(0x9BC5); // UHD 630 (10th Gen)
+    try std.testing.expectEqual(IntelArchitecture.gen9_5_kaby_coffee, comet_cls.architecture);
+    try std.testing.expectEqual(SupportTier.experimental, comet_cls.tier);
+
+    const icl_cls = classifyIntelArchitecture(0x8A52); // Ice Lake Gen11
+    try std.testing.expectEqual(IntelArchitecture.gen11_ice_lake, icl_cls.architecture);
+    try std.testing.expectEqual(SupportTier.experimental, icl_cls.tier);
+
+    const gen9_5_prof = computeProfile(INTEL, 0x5912, API_VERSION_1_3, .integrated_gpu, igpu_mem);
+    try std.testing.expect(gen9_5_prof.isSupported());
+    try std.testing.expect(gen9_5_prof.unified_memory_igpu);
+    try std.testing.expectEqual(RebarMode.unified_memory, gen9_5_prof.rebar_mode);
+    try std.testing.expectEqual(@as(u32, 16), gen9_5_prof.preferred_subgroup_size);
+    try std.testing.expect(!gen9_5_prof.supports_ray_tracing);
+
+    // Pre-Gen9.5 Skylake (0x1912) remains unsupported_legacy
+    const legacy_cls = classifyIntelArchitecture(0x1912);
+    try std.testing.expectEqual(IntelArchitecture.legacy_pre_gen9_5, legacy_cls.architecture);
     try std.testing.expectEqual(SupportTier.unsupported_legacy, legacy_cls.tier);
+
+    // ICD driver property enrichment distinguishes proprietary NVIDIA vs Mesa NVK
+    const nvk_prof = computeProfile(NVIDIA, 0x2684, API_VERSION_1_4, .discrete_gpu, makeDiscreteMemory(24 * 1024 * 1024 * 1024, 24 * 1024 * 1024 * 1024, 32 * 1024 * 1024 * 1024))
+        .withDriverProperties(24, "NVK");
+    try std.testing.expectEqual(IcdDriver.nvk, nvk_prof.icd);
+    try std.testing.expectEqual(RebarMode.full_rebar, nvk_prof.rebar_mode);
+    try std.testing.expectEqual(REBAR_BUDGET_CAP_BYTES, nvk_prof.rebar_budget_bytes);
 }
 
 test "ReBAR threshold requires >= 512 MiB DEVICE_LOCAL | HOST_VISIBLE heap" {

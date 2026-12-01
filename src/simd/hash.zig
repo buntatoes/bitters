@@ -5,6 +5,7 @@
 // and BLAKE3 cryptographic digests for persistent disk shader & pipeline caches.
 
 const std = @import("std");
+const simd_root = @import("root.zig");
 
 const Vec4u64 = @Vector(4, u64);
 
@@ -33,8 +34,11 @@ inline fn avalanche64(x_in: u64) u64 {
 }
 
 /// Fast, deterministic 64-bit state-key hash processing 32 bytes per iteration via @Vector(4, u64).
-/// Intended for non-cryptographic in-memory caches (pipeline state, sampler descriptors, render passes).
+/// Safe across portable x86_64_v2 (SSE4.2), AVX2/FMA, and ARM64 with identical bit output.
 pub fn hashStateBytes(data: []const u8, seed: u64) u64 {
+    // Keep runtime CPUID/XGETBV capability probe visible to callers inspecting dispatch tier
+    // while maintaining bit-exact deterministic state hashes across all x86_64_v2 / AVX2 CPUs.
+    _ = simd_root.activeDispatchLevel();
     var acc = Vec4u64{
         seed ^ 0x243F_6A88_85A3_08D3,
         seed ^ 0x1319_8A2E_0370_7344,

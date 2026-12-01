@@ -4,6 +4,7 @@
 // IDXGIFactory through IDXGIFactory6 COM implementation backed by Vulkan 1.3/1.4.
 
 const std = @import("std");
+const builtin = @import("builtin");
 const abi = @import("../com/abi.zig");
 const vk = @import("../vk/types.zig");
 const vk_loader = @import("../vk/loader.zig");
@@ -77,6 +78,62 @@ comptime {
 
 pub const MAX_ADAPTERS: usize = 8;
 
+fn isEnvFlagEnabled(name: [*:0]const u8) bool {
+    var buf: [32]u8 = undefined;
+    var val_opt: ?[]const u8 = null;
+    if (builtin.os.tag == .windows) {
+        const K32 = struct {
+            extern "kernel32" fn GetEnvironmentVariableA([*:0]const u8, [*]u8, u32) callconv(.winapi) u32;
+        };
+        const n = K32.GetEnvironmentVariableA(name, &buf, buf.len);
+        if (n > 0 and n < buf.len) val_opt = buf[0..n];
+    } else if (builtin.os.tag == .linux) {
+        const fd_raw = std.os.linux.open("/proc/self/environ", .{ .ACCMODE = .RDONLY }, 0);
+        if (@as(isize, @bitCast(fd_raw)) >= 0) {
+            const fd: i32 = @intCast(fd_raw);
+            defer _ = std.os.linux.close(fd);
+            const key = std.mem.span(name);
+            var chunk: [4096]u8 = undefined;
+            var entry: [128]u8 = undefined;
+            var elen: usize = 0;
+            var overflow = false;
+            outer: while (true) {
+                const r_raw = std.os.linux.read(fd, &chunk, chunk.len);
+                const r: isize = @bitCast(r_raw);
+                if (r <= 0) break;
+                for (chunk[0..@intCast(r)]) |b| {
+                    if (b == 0) {
+                        if (!overflow and elen > key.len + 1 and std.mem.startsWith(u8, entry[0..elen], key) and entry[key.len] == '=') {
+                            const v = entry[key.len + 1 .. elen];
+                            const cn = @min(v.len, buf.len);
+                            @memcpy(buf[0..cn], v[0..cn]);
+                            val_opt = buf[0..cn];
+                            break :outer;
+                        }
+                        elen = 0;
+                        overflow = false;
+                    } else if (elen < entry.len) {
+                        entry[elen] = b;
+                        elen += 1;
+                    } else {
+                        overflow = true;
+                    }
+                }
+            }
+        }
+    }
+    const raw = val_opt orelse return false;
+    const trimmed = std.mem.trim(u8, raw, " \t\r\n");
+    return trimmed.len > 0 and !std.mem.eql(u8, trimmed, "0") and !std.ascii.eqlIgnoreCase(trimmed, "false");
+}
+
+/// Returns true if an adapter with `vendor_id` should be hidden by VODKA_HIDE_NVIDIA_GPU / VODKA_HIDE_AMD_GPU.
+pub fn shouldHideAdapterVendor(vendor_id: u32, hide_nvidia: bool, hide_amd: bool) bool {
+    if (hide_nvidia and vendor_id == vk_vendor.NVIDIA) return true;
+    if (hide_amd and vendor_id == vk_vendor.AMD) return true;
+    return false;
+}
+
 pub const FactoryState = struct {
     has_vk: bool = false,
     loader: vk_loader.Loader = .{},
@@ -132,6 +189,11 @@ pub const Factory = extern struct {
             .apiVersion = target_ver,
         };
 
+        const wsi_hdr_exts = [_][*:0]const u8{
+            "VK_KHR_surface",
+            "VK_KHR_win32_surface",
+            "VK_EXT_swapchain_colorspace",
+        };
         const wsi_exts = [_][*:0]const u8{
             "VK_KHR_surface",
             "VK_KHR_win32_surface",
@@ -139,12 +201,17 @@ pub const Factory = extern struct {
 
         var ici = vk.InstanceCreateInfo{
             .pApplicationInfo = &app_info,
-            .enabledExtensionCount = wsi_exts.len,
-            .ppEnabledExtensionNames = &wsi_exts,
+            .enabledExtensionCount = wsi_hdr_exts.len,
+            .ppEnabledExtensionNames = &wsi_hdr_exts,
         };
 
         var inst: vk.Instance = null;
         var res = create_inst(&ici, null, &inst);
+        if (res != .success or inst == null) {
+            ici.enabledExtensionCount = wsi_exts.len;
+            ici.ppEnabledExtensionNames = &wsi_exts;
+            res = create_inst(&ici, null, &inst);
+        }
         if (res != .success or inst == null) {
             // Fallback without WSI extensions (e.g. minimal headless Vulkan driver).
             ici.enabledExtensionCount = 0;
@@ -159,6 +226,9 @@ pub const Factory = extern struct {
         st.vk_instance = inst;
         st.loader.loadInstanceFns(inst);
 
+        const hide_nvidia = isEnvFlagEnabled("VODKA_HIDE_NVIDIA_GPU");
+        const hide_amd = isEnvFlagEnabled("VODKA_HIDE_AMD_GPU");
+
         if (st.loader.vkEnumeratePhysicalDevices) |enum_devs| {
             var count: u32 = 0;
             if (enum_devs(inst, &count, null) == .success and count > 0) {
@@ -166,21 +236,39 @@ pub const Factory = extern struct {
                 var cap: u32 = @min(count, MAX_ADAPTERS);
                 const enum_rc = enum_devs(inst, &cap, &devs);
                 if ((enum_rc == .success or enum_rc == .incomplete) and cap > 0) {
+                    var all_infos: [MAX_ADAPTERS]adapter_mod.AdapterInfo = @splat(.{});
                     var scores: [MAX_ADAPTERS]u32 = @splat(0);
+                    var kept: u32 = 0;
                     for (0..cap) |i| {
                         const info = adapter_mod.Adapter.queryPhysicalDeviceInfo(&st.loader, devs[i], @intCast(i));
-                        st.adapters[i] = info;
-                        scores[i] = vk_vendor.scorePhysicalDevice(
+                        all_infos[i] = info;
+                        if (shouldHideAdapterVendor(info.vendor_id, hide_nvidia, hide_amd)) continue;
+                        st.adapters[kept] = info;
+                        scores[kept] = vk_vendor.scorePhysicalDevice(
                             info.vendor_id,
                             info.device_id,
                             info.api_version,
                             info.device_type,
                         );
+                        kept += 1;
+                    }
+                    // If hide flags would filter out every GPU on a single-GPU box, keep the enumerated list.
+                    if (kept == 0) {
+                        for (0..cap) |i| {
+                            st.adapters[i] = all_infos[i];
+                            scores[i] = vk_vendor.scorePhysicalDevice(
+                                all_infos[i].vendor_id,
+                                all_infos[i].device_id,
+                                all_infos[i].api_version,
+                                all_infos[i].device_type,
+                            );
+                        }
+                        kept = cap;
                     }
                     // Sort adapters descending by hardware priority so Adapter 0 is always
                     // the highest-performance discrete GPU ahead of iGPUs and software renderers.
                     var i: usize = 1;
-                    while (i < cap) : (i += 1) {
+                    while (i < kept) : (i += 1) {
                         const key_info = st.adapters[i];
                         const key_score = scores[i];
                         var j: usize = i;
@@ -191,7 +279,7 @@ pub const Factory = extern struct {
                         st.adapters[j] = key_info;
                         scores[j] = key_score;
                     }
-                    st.adapter_count = cap;
+                    st.adapter_count = kept;
                 }
             }
         }

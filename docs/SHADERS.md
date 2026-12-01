@@ -66,6 +66,7 @@ Bitters maps Direct3D shader resource slots onto a predictable Vulkan descriptor
 2. **Depth Range**: Direct3D `[0, 1]` clip-space Z matches Vulkan's native `[0, 1]` depth range directly (zero Z-remap overhead).
 3. **Half-Pixel Offset (D3D9)**: Compensated cleanly in the vertex shader epilogue for D3D9/D3D8 titles.
 4. **Clip/Cull Distances & Point Size**: Lowered to `BuiltIn ClipDistance`, `BuiltIn CullDistance`, and `BuiltIn PointSize`.
+5. **Fragment Discard (`OpDemoteToHelperInvocation` vs `OpKill`)**: Uses `OpDemoteToHelperInvocation` when `shaderDemoteToHelperInvocation` is negotiated on the host Vulkan device, falling back cleanly to `OpKill` on ICDs/hardware that do not expose helper-invocation demotion.
 
 ---
 

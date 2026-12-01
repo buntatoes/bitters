@@ -3162,8 +3162,8 @@ pub const Direct3D9 = extern struct {
     lpVtbl: *const IDirect3D9ExVtbl = &d3d9ex_vtbl,
     refs: abi.ComRefCount = .{},
     is_ex: bool = false,
-    vendor_id: u32 = 0x1002,
-    device_id: u32 = 0x744C,
+    vendor_id: u32 = 0,
+    device_id: u32 = 0,
     luid: dxgi.LUID = .{ .LowPart = 1, .HighPart = 0 },
     adapter_name: [128]u8 = @splat(0),
 
@@ -3172,7 +3172,7 @@ pub const Direct3D9 = extern struct {
         self.* = .{ .is_ex = is_ex };
         copyAsciiZ(128, &self.adapter_name, "Bitters Vulkan 1.4 Adapter");
 
-        // Query live Bitters DXGI adapter metadata!
+        // Stop gaslighting Direct3D 9 games into thinking every RTX 4090 and Intel Arc on Earth is secretly a Radeon RX 7900 XT wearing a fake mustache—report the actual Vulkan vendor and device ID.
         var fac_raw: ?*anyopaque = null;
         if (HResult.succeeded(dxgi_factory.createFactoryCommon(&abi.IID.IDXGIFactory1, &fac_raw)) and fac_raw != null) {
             const fac: *dxgi_factory.Factory = @ptrCast(@alignCast(fac_raw.?));

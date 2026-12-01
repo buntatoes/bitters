@@ -56,13 +56,17 @@ Every Direct3D and DXGI interface is defined with explicit `extern struct` vtabl
 
 ## 2. Vulkan 1.3/1.4 Device, Soju & Memory Subsystem
 
-Bitters targets **Vulkan 1.4** (with graceful fallback to Vulkan 1.3 + KHR extensions where needed), backed by inlined **Soju** (`src/soju/root.zig` and `include/vulkan/` C headers):
+Bitters targets **Vulkan 1.4** (with strict Vulkan 1.3 spec-compliant negotiation and fallbacks across RADV, NVIDIA proprietary 555–580+, Mesa NVK, Intel ANV, VirtIO-GPU Venus, and `lavapipe`), backed by inlined **Soju** (`src/soju/root.zig` and `include/vulkan/` C headers):
 
+- **Strict Feature, Limit & Format Negotiation (`src/vk/types.zig`, `src/vk/loader.zig`, `src/d3d11/executor.zig`, `src/d3d12/device.zig`)**:
+  - Probes `vkGetPhysicalDeviceFeatures2` (chaining `VkPhysicalDeviceVulkan12Features` + `VkPhysicalDeviceVulkan13Features`), `vkGetPhysicalDeviceProperties2` (`VkPhysicalDeviceDriverProperties` for real `driverID`/`driverName` ICD detection), `vkEnumerateDeviceExtensionProperties`, and `vkGetPhysicalDeviceFormatProperties`.
+  - Enables only host-supported features (`shaderDemoteToHelperInvocation`, `depthBiasClamp`, `textureCompressionBC`, `samplerAnisotropy`, `independentBlend`, `depthClamp`, `fillModeNonSolid`, `dualSrcBlend`, `shaderClipDistance`, `imageCubeArray`, `fragmentStoresAndAtomics`, `vertexPipelineStoresAndAtomics`, `robustBufferAccess`, plus optional `VK_EXT_graphics_pipeline_library`, `VK_EXT_memory_budget`, `VK_EXT_robustness2`, `VK_EXT_custom_border_color`, `VK_EXT_depth_clip_enable`).
+  - Queries hardware limits (`minUniformBufferOffsetAlignment`, `minStorageBufferOffsetAlignment`, `optimalBufferCopyOffsetAlignment`, `nonCoherentAtomSize`, `maxMemoryAllocationCount`) instead of assuming RADV-only constants, and builds per-device format fallbacks (e.g., mapping `D24_UNORM_S8_UINT` → `D32_SFLOAT_S8_UINT` when unsupported).
 - **Queue Topology**: Dedicated graphics+compute queue, optional async compute queue, and dedicated transfer queue when exposed by the physical device.
-- **Memory Allocator**: Segregated free-list / buddy sub-allocator over large `VkDeviceMemory` chunks (`64 MiB`–`256 MiB`) separated by memory domain:
-  - `DEVICE_LOCAL` (textures, static vertex/index buffers, render targets)
-  - `HOST_VISIBLE | HOST_COHERENT | DEVICE_LOCAL` (ReBAR / resizable BAR fast dynamic buffers)
-  - `HOST_VISIBLE | HOST_CACHED` (GPU → CPU readback staging buffers)
+- **ReBAR-Aware Sub-Allocator (`src/vk/allocator.zig`, `src/vk/vendor.zig`)**: Live `vkAllocateMemory` / `vkFreeMemory` / persistent `vkMapMemory` chunk sub-allocator respecting `bufferImageGranularity`, `nonCoherentAtomSize`, and NVIDIA's 4096 `maxMemoryAllocationCount` ceiling across three hardware-aware domains:
+  - `.device_local` (`DEVICE_LOCAL`, preferring non-`HOST_VISIBLE` VRAM on discrete GPUs to preserve BAR aperture)
+  - `.host_visible_rebar`: When `rebar_mode == .full_rebar`, allocates dynamic/staging buffers in `DEVICE_LOCAL | HOST_VISIBLE | HOST_COHERENT` up to `rebar_budget_bytes` and spills cleanly to system RAM on budget limit or `VK_EXT_memory_budget` pressure; when `rebar_mode == .classic_256m_bar` (GTX 1000 Pascal, RTX 2000, or non-ReBAR GPUs), **strictly forbids `DEVICE_LOCAL`** staging to protect the 256 MiB PCIe BAR; when `rebar_mode == .unified_memory` (Intel iGPU / AMD APU), uses unified `DEVICE_LOCAL | HOST_VISIBLE | HOST_COHERENT`
+  - `.host_cached_readback` (`HOST_VISIBLE | HOST_CACHED | HOST_COHERENT` for fast GPU → CPU readbacks on Intel iGPUs/Arc and NVIDIA)
 - **Resource Lifetime Tracking**: Resources destroyed by the application are queued onto a timeline-semaphore retirement list and freed only once the GPU reaches the submission timeline value that last referenced them.
 
 ---
@@ -90,20 +94,19 @@ Bitters targets **Vulkan 1.4** (with graceful fallback to Vulkan 1.3 + KHR exten
 
 ### Current Implementation
 - **Extended Dynamic State**: Viewport, scissor, cull mode, front face, primitive topology, depth/stencil enables, and blend constants are set dynamically via Vulkan 1.3/1.4 commands to reduce pipeline permutations.
-- **In-Memory Pipeline & Shader Caching**: Compiled SPIR-V modules and graphics/compute pipelines are keyed with `@Vector` state hashes and BLAKE3 shader keys inside the device session.
-
-### Planned Enhancements
-- **Graphics Pipeline Library (`VK_EXT_graphics_pipeline_library`)**: Independent asynchronous compilation and linking of vertex input, pre-rasterization, fragment shader, and fragment output pipeline libraries.
-- **Persistent Disk Shader Cache**: Persist BLAKE3-keyed compiled SPIR-V modules and `VkPipelineCache` blobs on disk across game launches.
+- **In-Memory & Persistent Disk `VkPipelineCache`**: Compiled SPIR-V modules and graphics/compute pipelines are keyed with `@Vector` state hashes (with runtime CPUID/`XGETBV(0)` AVX2/FMA dispatch over a portable `x86_64_v2` baseline) and BLAKE3 shader keys, backed by per-GPU (`vendorID_deviceID_pipelineCacheUUID.bin`) persistent disk `VkPipelineCache` files via `BITTERS_SHADER_CACHE_PATH` to minimize shader stutter on NVIDIA proprietary and Intel ANV.
+- **Graphics Pipeline Library (`VK_EXT_graphics_pipeline_library`)**: Negotiates `VK_EXT_graphics_pipeline_library` when exposed by the host ICD and wires `vendor_profile.prefer_gpl_fast_link` for fast pipeline linking.
 
 ---
 
-## 5. WSI & Vodka Integration
+## 5. WSI, HDR10, VRR & Vodka Integration
 
 Bitters creates swapchains via `VK_KHR_win32_surface` + `VK_KHR_swapchain` on the application's `HWND`:
 
-- **Dual X11/XWayland + Wayland WSI**: Under **Vodka**, `VK_KHR_win32_surface` maps by default to **X11 / XWayland** (`VK_KHR_xlib_surface`) for Steam Overlay `LD_PRELOAD` compatibility, or to native **Wayland** (`VK_KHR_wayland_surface`, with `wp_fractional_scale_v1`) when opted in (`PISCO_ENABLE_WAYLAND=1` / `PROTON_ENABLE_WAYLAND=1` / `VODKA_FORCE_WAYLAND=1` / `GAMESCOPE_WAYLAND_DISPLAY`), as well as headless offscreen GPU swapchains during automated testing.
-- **High-FPS Triple-Buffered `SyncInterval` Swapchain Handling**: Supports high-refresh displays (**90–240Hz**) with triple-buffered swapchain image counts, fullscreen X11/XWayland surface-extent scaling, and `SyncInterval` mapping (`0` → `IMMEDIATE` / `MAILBOX` when available, `>= 1` → `FIFO`).
+- **Dual X11/XWayland + Wayland WSI**: Under **Vodka**, `VK_KHR_win32_surface` maps by default to **X11 / XWayland** (`VK_KHR_xlib_surface`) for Steam Overlay `LD_PRELOAD` compatibility, or to native **Wayland** (`VK_KHR_wayland_surface`, with `wp_fractional_scale_v1`, `wp_linux_drm_syncobj_manager_v1` explicit sync, and `wp_tearing_control_manager_v1`) when opted in (`PISCO_ENABLE_WAYLAND=1` / `PROTON_ENABLE_WAYLAND=1` / `VODKA_FORCE_WAYLAND=1` / `GAMESCOPE_WAYLAND_DISPLAY`), as well as headless offscreen GPU swapchains during automated testing.
+- **Strict Surface Capability Clamping**: Intersects optional `imageUsage` flags (such as `TRANSFER_SRC`) with `caps.supportedUsageFlags`, selects `compositeAlpha` from `caps.supportedCompositeAlpha`, and clamps `max_swapchain_images` strictly within `[caps.minImageCount, caps.maxImageCount]`.
+- **HDR10, High-Refresh VRR / Tearing & Sleep-Based Frame Pacing**: Supports **HDR10** (`DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020` <-> `VK_COLOR_SPACE_HDR10_ST2084_EXT` via `VK_EXT_swapchain_colorspace` and `vkSetHdrMetadataEXT`), high-refresh displays (**90–480Hz**, including 240Hz/360Hz/480Hz) with `VK_EXT_present_mode_fifo_latest_ready` and VRR/tearing present modes (`SyncInterval` `0` → `IMMEDIATE` / `MAILBOX`, `>= 1` → `FIFO` / `FIFO_LATEST_READY`), OS-sleep frame pacing driven by `BITTERS_MAX_FPS` (falling back to `PISCO_FPS_LIMIT`: **500 FPS default ceiling** when unset, `1`–`500` configurable, `0` or `unlimited` to disable, never CPU busy-wait spinning — guarding against runaway 3000+ FPS menu GPU thermal spikes while letting games hit up to 500 FPS), and fullscreen X11/XWayland surface-extent scaling.
+- **Real Adapter Identity & Visibility Filters (`src/dxgi/adapter.zig`, `src/dxgi/factory.zig`, `src/d3d9/device.zig`)**: Reports real queried Vulkan physical-device vendor/device IDs across DXGI and D3D9 and honors `VODKA_HIDE_NVIDIA_GPU` / `VODKA_HIDE_AMD_GPU`.
 
 ---
 

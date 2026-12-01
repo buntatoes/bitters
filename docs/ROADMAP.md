@@ -12,19 +12,20 @@ Bitters is developed from scratch with incremental, testable milestones. Each fe
 - [x] Modular per-game graphics profiles under `src/games/` (dispatched via `src/game_fixes.zig`) isolating game-specific overrides from universal subsystems.
 
 ## DXGI, WSI & Vulkan 1.4 Core Backend *(Live-Verified on Vodka)*
-- [x] Pure-Zig Vulkan 1.3/1.4 dynamic loader (`vulkan-1.dll`) with feature negotiation.
-- [x] `dxgi.dll`: `CreateDXGIFactory` / `CreateDXGIFactory1` / `CreateDXGIFactory2`, `IDXGIAdapter1`, `IDXGIOutput`, `IDXGISwapChain` / `IDXGISwapChain1`.
-- [x] Segregated GPU memory allocator, staging ring, Sync2 barrier tracker & timeline-semaphore resource retirement.
-- [x] Dual WSI presentation via `VK_KHR_win32_surface` → Vodka **X11/XWayland** (`VK_KHR_xlib_surface`, default for Steam Overlay) and native **Wayland** (`VK_KHR_wayland_surface`) with `FIFO` / `MAILBOX` / `IMMEDIATE` present modes.
+- [x] Pure-Zig Vulkan 1.3/1.4 dynamic loader (`vulkan-1.dll`) with strict `VkPhysicalDeviceFeatures2`, `VkPhysicalDeviceDriverProperties`, hardware limit, and format-property negotiation.
+- [x] `dxgi.dll`: `CreateDXGIFactory` / `CreateDXGIFactory1` / `CreateDXGIFactory2`, `IDXGIAdapter1`, `IDXGIOutput`, `IDXGISwapChain` / `IDXGISwapChain1`–`3` (HDR10 ST2084 color space, `VK_EXT_present_mode_fifo_latest_ready` / VRR tearing, surface-cap clamping, and `VODKA_HIDE_*_GPU` filtering).
+- [x] Live ReBAR-aware GPU sub-allocator (`src/vk/allocator.zig`) with `VK_EXT_memory_budget` pressure tracking, strict 256 MiB classic BAR protection, unified iGPU `HOST_CACHED` readbacks, Sync2 barrier tracker, & timeline-semaphore resource retirement.
+- [x] Dual WSI presentation via `VK_KHR_win32_surface` → Vodka **X11/XWayland** (`VK_KHR_xlib_surface`, default for Steam Overlay) and native **Wayland** (`VK_KHR_wayland_surface`) with `FIFO` / `FIFO_LATEST_READY` / `MAILBOX` / `IMMEDIATE` present modes.
 - [x] High-refresh **90–240Hz** triple-buffered `SyncInterval` swapchain support and X11/XWayland fullscreen surface-extent scaling.
 
 ## Direct3D 11 Core & DXBC → SPIR-V Compiler *(Active Bring-Up)*
 - [x] `d3d11.dll`: `D3D11CreateDevice`, `D3D11CreateDeviceAndSwapChain`, `ID3D11Device`, `ID3D11DeviceContext` (exact Windows COM vtable layouts, live-verified under Vodka).
-- [x] Core resources, queries & state objects: `Buffer`, `Texture2D`, `RenderTargetView`, `DepthStencilView`, `ShaderResourceView`, `UnorderedAccessView`, `SamplerState`, `InputLayout`, `BlendState`, `DepthStencilState`, `RasterizerState`, and `ID3D11Query` (event / occlusion / timestamp queries, `@Vector` state hashing & BLAKE3 shader keys).
+- [x] Core resources, queries & state objects: `Buffer`, `Texture2D`, `RenderTargetView`, `DepthStencilView`, `ShaderResourceView`, `UnorderedAccessView`, `SamplerState`, `InputLayout`, `BlendState`, `DepthStencilState`, `RasterizerState`, and `ID3D11Query` (event / occlusion / timestamp queries, portable `x86_64_v2` + runtime AVX2 `@Vector` state hashing & BLAKE3 shader keys).
 - [x] Dynamic render pass coalescing across consecutive draws sharing render targets, plus async `Flush` and GPU-to-GPU blit `Present` path.
 - [x] Opt-in D3D11 diagnostic tracing (`BITTERS_TRACE=1`).
-- [x] From-scratch **DXBC (SM 4.0 / 5.1) → SSA IR → SPIR-V 1.6** compiler covering VS, PS, and CS stages (`spirv-val` verified for SPIR-V 1.6 / Vulkan 1.3 / Vulkan 1.4).
-- [x] Experimental **NVIDIA (RTX 2000+)** and **Intel (Arc / Xe)** vendor profiles (`src/vk/vendor.zig`).
+- [x] From-scratch **DXBC (SM 4.0 / 5.1) → SSA IR → SPIR-V 1.6** compiler covering VS, PS, and CS stages (`spirv-val` verified for SPIR-V 1.6 / Vulkan 1.3 / Vulkan 1.4, with `OpDemoteToHelperInvocation` → `OpKill` fallback).
+- [x] Multi-vendor profiles (`src/vk/vendor.zig`) covering **AMD GCN / RDNA / APU (verified)**, **NVIDIA GTX 1000 (Pascal) – RTX 5000 (Blackwell)** (proprietary 555–580+ & Mesa NVK), **Intel Gen9.5 / Gen11 / Gen12 Xe / Arc / Xe2 / Xe3** (Mesa ANV), VirtIO-GPU Venus, and `lavapipe`.
+- [x] Persistent per-GPU disk `VkPipelineCache` (`BITTERS_SHADER_CACHE_PATH`) & `VK_EXT_graphics_pipeline_library` hook.
 - [x] **3D Rendering & Real-Game Verification**: Live-verified full Vulkan 1.3/1.4 dynamic rendering 3D draws and full commercial Unity D3D11 gameplay (**9 Kings**, Playable) on AMD Radeon RX 7900 XT (RADV NAVI31) under Vodka/Pisco.
 
 ## Direct3D 12 & DXIL Compiler *(Implemented / Active Bring-Up)*
@@ -39,6 +40,7 @@ Bitters is developed from scratch with incremental, testable milestones. Each fe
 
 ## Pisco Integration & Planned Performance Features
 - [x] Full submodule integration into **Pisco** (`bitters/`) replacing upstream Direct3D/DXGI translation layers.
+- [x] Persistent disk `VkPipelineCache` (`BITTERS_SHADER_CACHE_PATH`) & `VK_EXT_graphics_pipeline_library` device negotiation.
 - [ ] Dedicated Command Stream (CS) worker thread & lock-free staging ring.
-- [ ] `VK_EXT_graphics_pipeline_library` async pipeline linking + persistent BLAKE3 disk shader cache.
+- [ ] Full asynchronous multi-stage `VK_EXT_graphics_pipeline_library` background linking pool.
 - [ ] Configuration file (`bitters.conf`) & HUD overlay (FPS, frametime, GPU load, shader compilation count).

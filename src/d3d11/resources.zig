@@ -142,6 +142,9 @@ pub const BufferBacking = extern struct {
     vk_mem: vk.DeviceMemory = vk.NULL_HANDLE,
     vk_mapped: ?[*]u8 = null,
     vk_capacity: u64 = 0,
+    vk_chunk_id: u32 = 0,
+    vk_alloc_offset: u64 = 0,
+    vk_alloc_size: u64 = 0,
     last_use_epoch: u64 = 0,
 };
 
@@ -158,6 +161,9 @@ pub const Buffer = extern struct {
     vk_mem: vk.DeviceMemory = vk.NULL_HANDLE,
     vk_mapped: ?[*]u8 = null,
     vk_capacity: u64 = 0,
+    vk_chunk_id: u32 = 0,
+    vk_alloc_offset: u64 = 0,
+    vk_alloc_size: u64 = 0,
     last_use_epoch: u64 = 0,
     ring_epoch: u64 = 0,
     ring_offset: u64 = 0,
@@ -291,6 +297,9 @@ pub const Texture2D = extern struct {
     row_pitch: u32 = 0,
     vk_image: vk.Image = vk.NULL_HANDLE,
     vk_mem: vk.DeviceMemory = vk.NULL_HANDLE,
+    vk_chunk_id: u32 = 0,
+    vk_alloc_offset: u64 = 0,
+    vk_alloc_size: u64 = 0,
     vk_view: vk.ImageView = vk.NULL_HANDLE,
     vk_fmt: vk.Format = .undefined,
     vk_layout: vk.ImageLayout = .undefined,
@@ -727,6 +736,11 @@ pub const Shader = extern struct {
 
     pub fn spirvWords(self: *const Shader) []const u32 {
         if (self.spirv_ptr) |p| return p[0..self.spirv_word_count];
+        return &.{};
+    }
+
+    pub fn bytecodeSlice(self: *const Shader) []const u8 {
+        if (self.bytecode_ptr) |p| return p[0..self.bytecode_len];
         return &.{};
     }
 

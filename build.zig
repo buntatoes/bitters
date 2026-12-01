@@ -2,6 +2,7 @@
 // Copyright (c) 2026 buntatoes
 
 const std = @import("std");
+const builtin = @import("builtin");
 
 const PeDllSpec = struct {
     name: []const u8,
@@ -42,7 +43,14 @@ fn archRequested(filter: []const u8, key: []const u8) bool {
 }
 
 pub fn build(b: *std.Build) void {
-    const target = b.standardTargetOptions(.{});
+    // Default x86_64 host and release builds to portable x86_64_v2 (SSE4.2 + POPCNT + CMPXCHG16B)
+    // so release binaries never emit unguarded AVX2/AVX-512 instructions on Intel 7000+ Celeron/Pentium,
+    // older Intel/AMD CPUs, or AVX-masked VMs; callers may still pass -Dcpu=x86_64_v3 or -Dcpu=native.
+    const default_target: std.Target.Query = if (builtin.cpu.arch == .x86_64)
+        .{ .cpu_model = .{ .explicit = &std.Target.x86.cpu.x86_64_v2 } }
+    else
+        .{};
+    const target = b.standardTargetOptions(.{ .default_target = default_target });
     const optimize = b.standardOptimizeOption(.{});
     const with_pe_dlls = b.option(bool, "pe-dlls", "Build multi-arch Windows PE DLLs (default: true)") orelse true;
     const pe_archs = b.option([]const u8, "pe-archs", "Comma-separated Windows PE architectures: x86_64,i386,aarch64 (default: all)") orelse "all";
@@ -77,11 +85,22 @@ pub fn build(b: *std.Build) void {
         for (win_arches) |wa| {
             if (!archRequested(pe_archs, wa.key)) continue;
 
-            const win_target = b.resolveTargetQuery(.{
+            const win_query: std.Target.Query = if (wa.arch == .x86_64) .{
                 .cpu_arch = wa.arch,
                 .os_tag = .windows,
                 .abi = .gnu,
-            });
+                .cpu_model = if (target.result.cpu.arch == .x86_64)
+                    target.query.cpu_model
+                else
+                    .{ .explicit = &std.Target.x86.cpu.x86_64_v2 },
+                .cpu_features_add = if (target.result.cpu.arch == .x86_64) target.query.cpu_features_add else .empty,
+                .cpu_features_sub = if (target.result.cpu.arch == .x86_64) target.query.cpu_features_sub else .empty,
+            } else .{
+                .cpu_arch = wa.arch,
+                .os_tag = .windows,
+                .abi = .gnu,
+            };
+            const win_target = b.resolveTargetQuery(win_query);
 
             const core_mod = b.createModule(.{
                 .root_source_file = b.path("src/root.zig"),

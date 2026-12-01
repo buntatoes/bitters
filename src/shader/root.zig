@@ -21,6 +21,12 @@ pub fn compileDxilToSpirv(allocator: std.mem.Allocator, bytes: []const u8) ![]u3
 /// Compiles a DXBC SM 4.0/5.0 shader bytecode container into a validated-layout
 /// SPIR-V 1.6 binary word slice (`[]u32`). Caller owns the returned memory.
 pub fn compileDxbcToSpirv(allocator: std.mem.Allocator, bytes: []const u8) ![]u32 {
+    return compileDxbcToSpirvWithOptions(allocator, bytes, .{});
+}
+
+/// Compiles a DXBC SM 4.0/5.0 shader bytecode container with explicit SPIR-V emission options
+/// (such as gating `OpDemoteToHelperInvocation` -> `OpKill` fallback on devices lacking the feature).
+pub fn compileDxbcToSpirvWithOptions(allocator: std.mem.Allocator, bytes: []const u8, options: spirv.EmitOptions) ![]u32 {
     var decoded = try dxbc.decodeModule(allocator, bytes);
     defer decoded.deinit(allocator);
 
@@ -29,7 +35,7 @@ pub fn compileDxbcToSpirv(allocator: std.mem.Allocator, bytes: []const u8) ![]u3
 
     _ = try ir.optimize(allocator, &ir_mod);
 
-    return spirv.emitSpirv(allocator, &ir_mod);
+    return spirv.emitSpirvWithOptions(allocator, &ir_mod, options);
 }
 
 /// Compiles a DXSO SM 1.x–3.0 shader bytecode blob into a validated-layout

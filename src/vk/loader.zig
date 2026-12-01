@@ -20,7 +20,12 @@ pub const PfnCreateInstance = *const fn (*const vk.InstanceCreateInfo, ?*const a
 pub const PfnDestroyInstance = *const fn (vk.Instance, ?*const anyopaque) callconv(vk_cc) void;
 pub const PfnEnumeratePhysicalDevices = *const fn (vk.Instance, *u32, ?[*]vk.PhysicalDevice) callconv(vk_cc) vk.Result;
 pub const PfnGetPhysicalDeviceProperties = *const fn (vk.PhysicalDevice, *vk.PhysicalDeviceProperties) callconv(vk_cc) void;
+pub const PfnGetPhysicalDeviceProperties2 = *const fn (vk.PhysicalDevice, *vk.PhysicalDeviceProperties2) callconv(vk_cc) void;
+pub const PfnGetPhysicalDeviceFeatures = *const fn (vk.PhysicalDevice, *vk.PhysicalDeviceFeatures) callconv(vk_cc) void;
+pub const PfnGetPhysicalDeviceFeatures2 = *const fn (vk.PhysicalDevice, *vk.PhysicalDeviceFeatures2) callconv(vk_cc) void;
+pub const PfnGetPhysicalDeviceFormatProperties = *const fn (vk.PhysicalDevice, vk.Format, *vk.FormatProperties) callconv(vk_cc) void;
 pub const PfnGetPhysicalDeviceMemoryProperties = *const fn (vk.PhysicalDevice, *vk.PhysicalDeviceMemoryProperties) callconv(vk_cc) void;
+pub const PfnGetPhysicalDeviceMemoryProperties2 = *const fn (vk.PhysicalDevice, *vk.PhysicalDeviceMemoryProperties2) callconv(vk_cc) void;
 pub const PfnGetPhysicalDeviceQueueFamilyProperties = *const fn (vk.PhysicalDevice, *u32, ?[*]vk.QueueFamilyProperties) callconv(vk_cc) void;
 pub const PfnEnumerateDeviceExtensionProperties = *const fn (vk.PhysicalDevice, ?[*:0]const u8, *u32, ?[*]vk.ExtensionProperties) callconv(vk_cc) vk.Result;
 pub const PfnCreateDevice = *const fn (vk.PhysicalDevice, *const vk.DeviceCreateInfo, ?*const anyopaque, *vk.Device) callconv(vk_cc) vk.Result;
@@ -66,6 +71,10 @@ pub const PfnCreatePipelineLayout = *const fn (vk.Device, *const vk.PipelineLayo
 pub const PfnDestroyPipelineLayout = *const fn (vk.Device, vk.PipelineLayout, ?*const anyopaque) callconv(vk_cc) void;
 pub const PfnCreateGraphicsPipelines = *const fn (vk.Device, vk.PipelineCache, u32, [*]const vk.GraphicsPipelineCreateInfo, ?*const anyopaque, [*]vk.Pipeline) callconv(vk_cc) vk.Result;
 pub const PfnDestroyPipeline = *const fn (vk.Device, vk.Pipeline, ?*const anyopaque) callconv(vk_cc) void;
+pub const PfnCreatePipelineCache = *const fn (vk.Device, *const vk.PipelineCacheCreateInfo, ?*const anyopaque, *vk.PipelineCache) callconv(vk_cc) vk.Result;
+pub const PfnGetPipelineCacheData = *const fn (vk.Device, vk.PipelineCache, *usize, ?*anyopaque) callconv(vk_cc) vk.Result;
+pub const PfnDestroyPipelineCache = *const fn (vk.Device, vk.PipelineCache, ?*const anyopaque) callconv(vk_cc) void;
+pub const PfnSetHdrMetadataEXT = *const fn (vk.Device, u32, [*]const vk.SwapchainKHR, [*]const vk.HdrMetadataEXT) callconv(vk_cc) void;
 pub const PfnCreateCommandPool = *const fn (vk.Device, *const vk.CommandPoolCreateInfo, ?*const anyopaque, *vk.CommandPool) callconv(vk_cc) vk.Result;
 pub const PfnDestroyCommandPool = *const fn (vk.Device, vk.CommandPool, ?*const anyopaque) callconv(vk_cc) void;
 pub const PfnAllocateCommandBuffers = *const fn (vk.Device, *const vk.CommandBufferAllocateInfo, [*]vk.CommandBuffer) callconv(vk_cc) vk.Result;
@@ -137,7 +146,12 @@ pub const Loader = struct {
     vkDestroyInstance: ?PfnDestroyInstance = null,
     vkEnumeratePhysicalDevices: ?PfnEnumeratePhysicalDevices = null,
     vkGetPhysicalDeviceProperties: ?PfnGetPhysicalDeviceProperties = null,
+    vkGetPhysicalDeviceProperties2: ?PfnGetPhysicalDeviceProperties2 = null,
+    vkGetPhysicalDeviceFeatures: ?PfnGetPhysicalDeviceFeatures = null,
+    vkGetPhysicalDeviceFeatures2: ?PfnGetPhysicalDeviceFeatures2 = null,
+    vkGetPhysicalDeviceFormatProperties: ?PfnGetPhysicalDeviceFormatProperties = null,
     vkGetPhysicalDeviceMemoryProperties: ?PfnGetPhysicalDeviceMemoryProperties = null,
+    vkGetPhysicalDeviceMemoryProperties2: ?PfnGetPhysicalDeviceMemoryProperties2 = null,
     vkGetPhysicalDeviceQueueFamilyProperties: ?PfnGetPhysicalDeviceQueueFamilyProperties = null,
     vkEnumerateDeviceExtensionProperties: ?PfnEnumerateDeviceExtensionProperties = null,
     vkCreateDevice: ?PfnCreateDevice = null,
@@ -183,6 +197,10 @@ pub const Loader = struct {
     vkDestroyPipelineLayout: ?PfnDestroyPipelineLayout = null,
     vkCreateGraphicsPipelines: ?PfnCreateGraphicsPipelines = null,
     vkDestroyPipeline: ?PfnDestroyPipeline = null,
+    vkCreatePipelineCache: ?PfnCreatePipelineCache = null,
+    vkGetPipelineCacheData: ?PfnGetPipelineCacheData = null,
+    vkDestroyPipelineCache: ?PfnDestroyPipelineCache = null,
+    vkSetHdrMetadataEXT: ?PfnSetHdrMetadataEXT = null,
     vkCreateCommandPool: ?PfnCreateCommandPool = null,
     vkDestroyCommandPool: ?PfnDestroyCommandPool = null,
     vkAllocateCommandBuffers: ?PfnAllocateCommandBuffers = null,
@@ -238,7 +256,12 @@ pub const Loader = struct {
         self.vkDestroyInstance = resolveMod(PfnDestroyInstance, k32.GetProcAddress, mod, "vkDestroyInstance");
         self.vkEnumeratePhysicalDevices = resolveMod(PfnEnumeratePhysicalDevices, k32.GetProcAddress, mod, "vkEnumeratePhysicalDevices");
         self.vkGetPhysicalDeviceProperties = resolveMod(PfnGetPhysicalDeviceProperties, k32.GetProcAddress, mod, "vkGetPhysicalDeviceProperties");
+        self.vkGetPhysicalDeviceProperties2 = resolveMod(PfnGetPhysicalDeviceProperties2, k32.GetProcAddress, mod, "vkGetPhysicalDeviceProperties2");
+        self.vkGetPhysicalDeviceFeatures = resolveMod(PfnGetPhysicalDeviceFeatures, k32.GetProcAddress, mod, "vkGetPhysicalDeviceFeatures");
+        self.vkGetPhysicalDeviceFeatures2 = resolveMod(PfnGetPhysicalDeviceFeatures2, k32.GetProcAddress, mod, "vkGetPhysicalDeviceFeatures2");
+        self.vkGetPhysicalDeviceFormatProperties = resolveMod(PfnGetPhysicalDeviceFormatProperties, k32.GetProcAddress, mod, "vkGetPhysicalDeviceFormatProperties");
         self.vkGetPhysicalDeviceMemoryProperties = resolveMod(PfnGetPhysicalDeviceMemoryProperties, k32.GetProcAddress, mod, "vkGetPhysicalDeviceMemoryProperties");
+        self.vkGetPhysicalDeviceMemoryProperties2 = resolveMod(PfnGetPhysicalDeviceMemoryProperties2, k32.GetProcAddress, mod, "vkGetPhysicalDeviceMemoryProperties2");
         self.vkGetPhysicalDeviceQueueFamilyProperties = resolveMod(PfnGetPhysicalDeviceQueueFamilyProperties, k32.GetProcAddress, mod, "vkGetPhysicalDeviceQueueFamilyProperties");
         self.vkEnumerateDeviceExtensionProperties = resolveMod(PfnEnumerateDeviceExtensionProperties, k32.GetProcAddress, mod, "vkEnumerateDeviceExtensionProperties");
         self.vkCreateDevice = resolveMod(PfnCreateDevice, k32.GetProcAddress, mod, "vkCreateDevice");
@@ -284,6 +307,10 @@ pub const Loader = struct {
         self.vkDestroyPipelineLayout = resolveMod(PfnDestroyPipelineLayout, k32.GetProcAddress, mod, "vkDestroyPipelineLayout");
         self.vkCreateGraphicsPipelines = resolveMod(PfnCreateGraphicsPipelines, k32.GetProcAddress, mod, "vkCreateGraphicsPipelines");
         self.vkDestroyPipeline = resolveMod(PfnDestroyPipeline, k32.GetProcAddress, mod, "vkDestroyPipeline");
+        self.vkCreatePipelineCache = resolveMod(PfnCreatePipelineCache, k32.GetProcAddress, mod, "vkCreatePipelineCache");
+        self.vkGetPipelineCacheData = resolveMod(PfnGetPipelineCacheData, k32.GetProcAddress, mod, "vkGetPipelineCacheData");
+        self.vkDestroyPipelineCache = resolveMod(PfnDestroyPipelineCache, k32.GetProcAddress, mod, "vkDestroyPipelineCache");
+        self.vkSetHdrMetadataEXT = resolveMod(PfnSetHdrMetadataEXT, k32.GetProcAddress, mod, "vkSetHdrMetadataEXT");
         self.vkCreateCommandPool = resolveMod(PfnCreateCommandPool, k32.GetProcAddress, mod, "vkCreateCommandPool");
         self.vkDestroyCommandPool = resolveMod(PfnDestroyCommandPool, k32.GetProcAddress, mod, "vkDestroyCommandPool");
         self.vkAllocateCommandBuffers = resolveMod(PfnAllocateCommandBuffers, k32.GetProcAddress, mod, "vkAllocateCommandBuffers");
@@ -367,6 +394,33 @@ pub const Loader = struct {
         if (self.vkCmdSetStencilReference == null) {
             self.vkCmdSetStencilReference = castProc(PfnCmdSetStencilReference, gipa(instance, "vkCmdSetStencilReference"));
         }
+        if (self.vkGetPhysicalDeviceFeatures == null) {
+            self.vkGetPhysicalDeviceFeatures = castProc(PfnGetPhysicalDeviceFeatures, gipa(instance, "vkGetPhysicalDeviceFeatures"));
+        }
+        if (self.vkGetPhysicalDeviceFeatures2 == null) {
+            self.vkGetPhysicalDeviceFeatures2 = castProc(PfnGetPhysicalDeviceFeatures2, gipa(instance, "vkGetPhysicalDeviceFeatures2"));
+        }
+        if (self.vkGetPhysicalDeviceProperties2 == null) {
+            self.vkGetPhysicalDeviceProperties2 = castProc(PfnGetPhysicalDeviceProperties2, gipa(instance, "vkGetPhysicalDeviceProperties2"));
+        }
+        if (self.vkGetPhysicalDeviceFormatProperties == null) {
+            self.vkGetPhysicalDeviceFormatProperties = castProc(PfnGetPhysicalDeviceFormatProperties, gipa(instance, "vkGetPhysicalDeviceFormatProperties"));
+        }
+        if (self.vkGetPhysicalDeviceMemoryProperties2 == null) {
+            self.vkGetPhysicalDeviceMemoryProperties2 = castProc(PfnGetPhysicalDeviceMemoryProperties2, gipa(instance, "vkGetPhysicalDeviceMemoryProperties2"));
+        }
+        if (self.vkCreatePipelineCache == null) {
+            self.vkCreatePipelineCache = castProc(PfnCreatePipelineCache, gipa(instance, "vkCreatePipelineCache"));
+        }
+        if (self.vkGetPipelineCacheData == null) {
+            self.vkGetPipelineCacheData = castProc(PfnGetPipelineCacheData, gipa(instance, "vkGetPipelineCacheData"));
+        }
+        if (self.vkDestroyPipelineCache == null) {
+            self.vkDestroyPipelineCache = castProc(PfnDestroyPipelineCache, gipa(instance, "vkDestroyPipelineCache"));
+        }
+        if (self.vkSetHdrMetadataEXT == null) {
+            self.vkSetHdrMetadataEXT = castProc(PfnSetHdrMetadataEXT, gipa(instance, "vkSetHdrMetadataEXT"));
+        }
     }
 
     pub fn queryInstanceVersion(self: *const Loader) u32 {
@@ -396,10 +450,17 @@ pub const Loader = struct {
 };
 
 /// Selects the optimal present mode for a given DXGI SyncInterval.
-/// SyncInterval == 0 prefers MAILBOX, then IMMEDIATE, then FIFO.
-/// SyncInterval >= 1 always selects FIFO (vsync).
+/// SyncInterval == 0 prefers IMMEDIATE (when tearing allowed), then MAILBOX,
+/// then FIFO_LATEST_READY_EXT, then IMMEDIATE, then FIFO.
+/// SyncInterval >= 1 selects FIFO_LATEST_READY_EXT (if advertised for low-latency VRR/vsync)
+/// or FIFO (standard vsync).
 pub fn choosePresentMode(available: []const vk.PresentModeKHR, sync_interval: u32, allow_tearing: bool) vk.PresentModeKHR {
-    if (sync_interval >= 1) return .fifo_khr;
+    if (sync_interval >= 1) {
+        for (available) |m| {
+            if (m == .fifo_latest_ready_ext) return .fifo_latest_ready_ext;
+        }
+        return .fifo_khr;
+    }
 
     if (allow_tearing) {
         for (available) |m| {
@@ -408,6 +469,9 @@ pub fn choosePresentMode(available: []const vk.PresentModeKHR, sync_interval: u3
     }
     for (available) |m| {
         if (m == .mailbox_khr) return .mailbox_khr;
+    }
+    for (available) |m| {
+        if (m == .fifo_latest_ready_ext) return .fifo_latest_ready_ext;
     }
     for (available) |m| {
         if (m == .immediate_khr) return .immediate_khr;

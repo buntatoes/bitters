@@ -28,8 +28,10 @@ Designed as the graphics translation layer for the **[Pisco](https://github.com/
 
 > [!NOTE]
 > **Hardware Support Matrix:**
-> - **AMD (Verified):** Live-verified on an **AMD Ryzen CPU** and **AMD Radeon RX 7900 XT (Mesa RADV NAVI31)** on Linux (X11/XWayland and Wayland).
-> - **NVIDIA RTX 2000+ & Intel Arc / Xe (Experimental):** Built-in vendor profiles (`src/vk/vendor.zig`) support **NVIDIA Turing / RTX 2000+** (explicit sync Wayland, ReBAR vs 256 MiB BAR staging guards, warp-32 metadata) and **Intel Arc / Gen12+ Xe** (unified memory DXGI VRAM/shared split, SIMD16 metadata) targeting Vulkan 1.3 baseline + 1.4 fast path. Hardware reports and patches are welcome — see [CONTRIBUTING.md](CONTRIBUTING.md).
+> - **Distro-Agnostic Linux `x86_64` & CPUs:** Portable **`glibc 2.31`** + **`x86_64_v2`** default release builds (SSE4.2 + POPCNT + CMPXCHG16B, overridable via `-Dcpu=x86_64_v3` or `-Dcpu=native`) with runtime CPUID/`XGETBV(0)` AVX2/FMA SIMD dispatch (`src/simd/`) supporting **Intel 7000-series (7th Gen Kaby Lake) and up**, **AMD Ryzen / FX**, and VMs across **Arch / Manjaro**, **Pop!_OS / Ubuntu**, **Debian**, **Fedora**, **openSUSE**, and **standalone Solus Linux** with zero `SIGILL`.
+> - **AMD (Verified):** Live-verified on an **AMD Ryzen CPU** and **AMD Radeon RX 7900 XT (Mesa RADV NAVI31)** on Linux (X11/XWayland and Wayland), with full **ReBAR** sub-allocation and GCN/RDNA/APU profiles.
+> - **NVIDIA GTX 1000 – RTX 5000 (Experimental):** Built-in vendor profiles (`src/vk/vendor.zig`) support **NVIDIA Pascal (GTX 1050/1060/1070/1070 Ti/1080/1080 Ti+, GT 1030, MX150–350, Volta)** through **Blackwell (RTX 5000)** on proprietary 555–580+ and **Mesa NVK**, with strict Vulkan 1.3/1.4 feature negotiation, `OpKill` fallback, strict **256 MiB classic BAR protection** vs full **ReBAR** budget/spill (`VK_EXT_memory_budget`), persistent disk `VkPipelineCache` (`BITTERS_SHADER_CACHE_PATH`), `VK_EXT_graphics_pipeline_library`, HDR10 (ST2084), and VRR/tearing.
+> - **Intel Gen9.5 – Arc / Xe3 (Experimental):** Built-in vendor profiles support **Intel Gen9.5 (HD/UHD 610–630)**, **Gen11 (Ice Lake)**, **Gen12 Xe**, **Arc Alchemist / Battlemage**, and **Xe2 / Xe3** on Mesa ANV Vulkan 1.3+, with unified-memory `HOST_CACHED` readbacks, hardware-queried alignments/format fallbacks, and full ReBAR / classic BAR handling. Hardware reports and patches are welcome — see [CONTRIBUTING.md](CONTRIBUTING.md).
 
 ---
 
@@ -40,7 +42,7 @@ Designed as the graphics translation layer for the **[Pisco](https://github.com/
 - **Built-In Shader Compiler**: Translates Direct3D bytecode (**DXIL** Shader Model 6.x, **DXBC** Shader Model 4.0–5.1, and **DXSO** Shader Model 1.1–3.0) directly into validated **SPIR-V 1.6** with zero external LLVM or third-party shader compiler runtime dependencies.
 - **Inlined Graphics Spec & Frontend Modules**: Houses **Soju** (`src/soju/root.zig` + `include/vulkan/` C headers for Vulkan 1.4 & SPIR-V 1.6) and **Schnapps** (reserved future GLSL frontend) — see [docs/INLINED_SUBSYSTEMS.md](docs/INLINED_SUBSYSTEMS.md).
 - **3-Tier Core + Engine + Direct-Hook (`GameHooks`) Architecture (`src/game_fixes.zig`, `src/engines/`, `src/games/`)**: Universal DXGI, Direct3D, SPIR-V, and Vulkan fixes stay in Tier 1 core subsystems, reusable engine hook bundles (`unity.zig`, `ue4.zig`, `ue5.zig`) live in Tier 2 `src/engines/`, and title-specific flags and zero-overhead optional `GameHooks` (`on_init`, `on_swapchain_create`, `on_present`, `on_create_shader`) are isolated in Tier 3 `src/games/g<appid>_<slug>.zig` modules with zero cross-game bleed — see [docs/GAME_HOOKS.md](docs/GAME_HOOKS.md).
-- **First-Class Vodka & Pisco Integration**: Pairs seamlessly with Vodka's dual **X11/XWayland** (`VK_KHR_xlib_surface`, default for Steam Overlay `LD_PRELOAD`) and opt-in native **Wayland** (`VK_KHR_wayland_surface`) WSI bridges, 90–240Hz triple-buffered swapchains, and fullscreen surface-extent scaling. Set `BITTERS_TRACE=1` for opt-in D3D11 diagnostic tracing.
+- **First-Class Vodka & Pisco Integration**: Pairs seamlessly with Vodka's dual **X11/XWayland** (`VK_KHR_xlib_surface`, default for Steam Overlay `LD_PRELOAD`) and opt-in native **Wayland** (`VK_KHR_wayland_surface`) WSI bridges, high-refresh **240Hz / 360Hz / 480Hz** triple-buffered swapchains, HDR10 (ST2084) & VRR/tearing, sleep-based frame pacing via `BITTERS_MAX_FPS` / `PISCO_FPS_LIMIT` (**500 FPS default ceiling**, `1`–`500` configurable, `0` or `unlimited` to disable — preventing runaway 3000+ FPS menu thermal spikes while letting games hit up to 500 FPS), persistent per-GPU `VkPipelineCache` (`BITTERS_SHADER_CACHE_PATH`), and fullscreen surface-extent scaling. Set `BITTERS_TRACE=1` for opt-in D3D11 diagnostic tracing.
 
 ---
 
@@ -65,7 +67,7 @@ zig build test
 ```
 
 Useful `build.zig` options:
-- `-Doptimize=ReleaseSafe` — optimized build with safety checks (strips PE DLLs; omit or use `Debug` to preserve debug symbols).
+- `-Doptimize=ReleaseSafe` — optimized build with safety checks (strips PE DLLs; omit or use `Debug` to preserve debug symbols). Default `x86_64` release targets use portable `x86_64_v2` (SSE4.2 + POPCNT + CMPXCHG16B) with runtime CPUID/`XGETBV(0)` AVX2/FMA dispatch (override locally with `-Dcpu=x86_64_v3` or `-Dcpu=native`).
 - `-Dpe-dlls=false` — build only the host static library (`libbitters.a`) and Soju C headers (`zig-out/include/vulkan/`) without cross-compiling Windows PE DLLs.
 - `-Dpe-archs=x86_64` — comma-separated subset of PE target architectures (`x86_64`, `i386`; default: `all`).
 

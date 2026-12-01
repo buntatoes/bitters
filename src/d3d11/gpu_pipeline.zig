@@ -9,6 +9,8 @@
 const std = @import("std");
 const vk = @import("../vk/types.zig");
 const vk_loader = @import("../vk/loader.zig");
+const vk_vendor = @import("../vk/vendor.zig");
+const vk_alloc = @import("../vk/allocator.zig");
 const barriers = @import("../vk/barriers.zig");
 const shader = @import("../shader/root.zig");
 const dxbc = @import("../shader/dxbc.zig");
@@ -224,14 +226,51 @@ pub fn renderLive3DCube(allocator: std.mem.Allocator, width: u32, height: u32) !
     var mem_props = vk.PhysicalDeviceMemoryProperties{};
     get_mem_props(phys, &mem_props);
 
+    var phys_props = vk.PhysicalDeviceProperties{};
+    if (ldr.vkGetPhysicalDeviceProperties) |get_props| {
+        get_props(phys, &phys_props);
+    }
+    const vendor_prof = vk_vendor.computeProfile(
+        phys_props.vendorID,
+        phys_props.deviceID,
+        if (phys_props.apiVersion != 0) phys_props.apiVersion else vk.API_VERSION_1_3,
+        @enumFromInt(@intFromEnum(phys_props.deviceType)),
+        mem_props,
+    );
+
+    var gfx_qfam: u32 = 0;
+    if (ldr.vkGetPhysicalDeviceQueueFamilyProperties) |get_qfp| {
+        var qf_count: u32 = 0;
+        get_qfp(phys, &qf_count, null);
+        if (qf_count > 0) {
+            var qfs: [16]vk.QueueFamilyProperties = @splat(.{});
+            var qcap: u32 = @min(qf_count, 16);
+            get_qfp(phys, &qcap, &qfs);
+            for (0..qcap) |qi| {
+                if ((qfs[qi].queueFlags & vk.QueueFlags.GRAPHICS) != 0) {
+                    gfx_qfam = @intCast(qi);
+                    break;
+                }
+            }
+        }
+    }
+
     const prio = [_]f32{1.0};
-    const qci = [_]vk.DeviceQueueCreateInfo{.{ .queueFamilyIndex = 0, .queueCount = 1, .pQueuePriorities = &prio }};
+    const qci = [_]vk.DeviceQueueCreateInfo{.{ .queueFamilyIndex = gfx_qfam, .queueCount = 1, .pQueuePriorities = &prio }};
     var vk13_feats = vk.PhysicalDeviceVulkan13Features{
         .synchronization2 = vk.TRUE,
         .dynamicRendering = vk.TRUE,
     };
+    var feats2 = vk.PhysicalDeviceFeatures2{ .pNext = &vk13_feats };
+    if (ldr.vkGetPhysicalDeviceFeatures2) |get_f2| {
+        var sup13 = vk.PhysicalDeviceVulkan13Features{ .synchronization2 = vk.FALSE, .dynamicRendering = vk.FALSE };
+        var sup2 = vk.PhysicalDeviceFeatures2{ .pNext = &sup13 };
+        get_f2(phys, &sup2);
+        vk13_feats.shaderDemoteToHelperInvocation = sup13.shaderDemoteToHelperInvocation;
+        feats2.features.robustBufferAccess = sup2.features.robustBufferAccess;
+    }
     const dci = vk.DeviceCreateInfo{
-        .pNext = &vk13_feats,
+        .pNext = &feats2,
         .queueCreateInfoCount = 1,
         .pQueueCreateInfos = &qci,
     };
@@ -240,7 +279,7 @@ pub fn renderLive3DCube(allocator: std.mem.Allocator, width: u32, height: u32) !
     defer destroy_dev(dev, null);
 
     var queue: vk.Queue = null;
-    get_q(dev, 0, 0, &queue);
+    get_q(dev, gfx_qfam, 0, &queue);
 
     // 2. Indexed 3D Cube Geometry (front + top lit faces in clip-friendly perspective projection) + MVP Constant Buffer.
     const vertices = [_]VertexPosColor{
@@ -348,9 +387,10 @@ pub fn renderLive3DCube(allocator: std.mem.Allocator, width: u32, height: u32) !
     var rb_req = vk.MemoryRequirements{};
     get_buf_req(dev, readback_buf, &rb_req);
     var rb_mem: vk.DeviceMemory = vk.NULL_HANDLE;
+    const rb_sel = vk_alloc.selectMemoryType(&mem_props, &vendor_prof, .host_cached_readback, rb_req.memoryTypeBits, 0, false);
     const rb_mai = vk.MemoryAllocateInfo{
         .allocationSize = rb_req.size,
-        .memoryTypeIndex = findMemoryType(&mem_props, rb_req.memoryTypeBits, host_vis) orelse return error.VkNoMemoryType,
+        .memoryTypeIndex = if (rb_sel) |s| s.memory_type_index else findMemoryType(&mem_props, rb_req.memoryTypeBits, host_vis) orelse return error.VkNoMemoryType,
     };
     if (alloc_mem(dev, &rb_mai, null, &rb_mem) != .success) return error.VkAllocFailed;
     defer free_mem(dev, rb_mem, null);
@@ -481,7 +521,7 @@ pub fn renderLive3DCube(allocator: std.mem.Allocator, width: u32, height: u32) !
 
     // 6. Command Pool, Command Buffer, Sync2 Barriers, Dynamic Rendering DrawIndexed, Copy-to-Readback!
     var cmd_pool: vk.CommandPool = vk.NULL_HANDLE;
-    const cp_ci = vk.CommandPoolCreateInfo{ .queueFamilyIndex = 0 };
+    const cp_ci = vk.CommandPoolCreateInfo{ .queueFamilyIndex = gfx_qfam };
     if (create_cp(dev, &cp_ci, null, &cmd_pool) != .success) return error.VkCmdPoolFailed;
     defer destroy_cp(dev, cmd_pool, null);
 

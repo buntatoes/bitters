@@ -9,6 +9,7 @@ const builtin = @import("builtin");
 const abi = @import("../com/abi.zig");
 const vk = @import("../vk/types.zig");
 const vk_loader = @import("../vk/loader.zig");
+const vk_vendor = @import("../vk/vendor.zig");
 const barriers = @import("../vk/barriers.zig");
 const simd_pixel = @import("../simd/pixel.zig");
 const dxgi = @import("types.zig");
@@ -17,6 +18,281 @@ const game_fixes = @import("../game_fixes.zig");
 
 const win_cc = abi.win_cc;
 const HResult = abi.HResult;
+
+pub const MAX_FPS_CEILING: u32 = 500;
+pub const DEFAULT_MAX_FPS: u32 = 500;
+
+/// Parses `BITTERS_MAX_FPS` (falling back to `PISCO_FPS_LIMIT`) for the sleep-based frame pacer.
+/// - Unset / empty: `DEFAULT_MAX_FPS` (500 FPS safety ceiling for unlocked SyncInterval==0 swapchains).
+/// - `"0"` or `"unlimited"` (case-insensitive): `0` (completely uncapped, pacer disabled).
+/// - `"1"`..`"500"`: exact FPS target (values > 500 clamp to `MAX_FPS_CEILING` = 500).
+pub fn parseFpsLimit(bitters_max_fps: ?[]const u8, pisco_fps_limit: ?[]const u8) u32 {
+    const raw_opt = blk: {
+        if (bitters_max_fps) |b| {
+            const bt = std.mem.trim(u8, b, " \t\r\n");
+            if (bt.len > 0) break :blk bt;
+        }
+        if (pisco_fps_limit) |p| {
+            const pt = std.mem.trim(u8, p, " \t\r\n");
+            if (pt.len > 0) break :blk pt;
+        }
+        break :blk null;
+    };
+    const trimmed = raw_opt orelse return DEFAULT_MAX_FPS;
+    if (std.mem.eql(u8, trimmed, "0") or std.ascii.eqlIgnoreCase(trimmed, "unlimited")) return 0;
+    const parsed = std.fmt.parseInt(u32, trimmed, 10) catch return DEFAULT_MAX_FPS;
+    if (parsed == 0) return 0;
+    return @min(parsed, MAX_FPS_CEILING);
+}
+
+/// Returns the target frame interval in nanoseconds for `fps_limit` (0 when disabled).
+pub fn frameIntervalNs(fps_limit: u32) u64 {
+    if (fps_limit == 0) return 0;
+    const eff: u64 = @min(fps_limit, MAX_FPS_CEILING);
+    return 1_000_000_000 / eff;
+}
+
+/// Computes how many nanoseconds the pacer should sleep via OS sleep (`Sleep` / `nanosleep`)
+/// before presenting the next frame. Returns 0 when disabled or when the interval has elapsed.
+pub fn computeSleepDurationNs(last_present_ns: u64, now_ns: u64, fps_limit: u32) u64 {
+    if (fps_limit == 0 or last_present_ns == 0 or now_ns < last_present_ns) return 0;
+    const interval = frameIntervalNs(fps_limit);
+    const elapsed = now_ns - last_present_ns;
+    if (elapsed >= interval) return 0;
+    return interval - elapsed;
+}
+
+fn readSwapchainEnvVar(name: [*:0]const u8, buf: []u8) ?[]const u8 {
+    if (builtin.os.tag == .windows) {
+        const K32 = struct {
+            extern "kernel32" fn GetEnvironmentVariableA([*:0]const u8, [*]u8, u32) callconv(.winapi) u32;
+        };
+        const n = K32.GetEnvironmentVariableA(name, buf.ptr, @intCast(buf.len));
+        if (n == 0 or n >= buf.len) return null;
+        return buf[0..n];
+    } else if (builtin.os.tag == .linux) {
+        const fd_raw = std.os.linux.open("/proc/self/environ", .{ .ACCMODE = .RDONLY }, 0);
+        if (@as(isize, @bitCast(fd_raw)) < 0) return null;
+        const fd: i32 = @intCast(fd_raw);
+        defer _ = std.os.linux.close(fd);
+        const key = std.mem.span(name);
+        var chunk: [4096]u8 = undefined;
+        var entry: [128]u8 = undefined;
+        var elen: usize = 0;
+        var overflow = false;
+        while (true) {
+            const r_raw = std.os.linux.read(fd, &chunk, chunk.len);
+            const r: isize = @bitCast(r_raw);
+            if (r <= 0) break;
+            for (chunk[0..@intCast(r)]) |b| {
+                if (b == 0) {
+                    if (!overflow and elen > key.len + 1 and std.mem.startsWith(u8, entry[0..elen], key) and entry[key.len] == '=') {
+                        const v = entry[key.len + 1 .. elen];
+                        const cn = @min(v.len, buf.len);
+                        @memcpy(buf[0..cn], v[0..cn]);
+                        return buf[0..cn];
+                    }
+                    elen = 0;
+                    overflow = false;
+                } else if (elen < entry.len) {
+                    entry[elen] = b;
+                    elen += 1;
+                } else {
+                    overflow = true;
+                }
+            }
+        }
+        return null;
+    }
+    return null;
+}
+
+fn queryConfiguredFpsLimit() u32 {
+    var b1: [32]u8 = undefined;
+    var b2: [32]u8 = undefined;
+    const bitters_env = readSwapchainEnvVar("BITTERS_MAX_FPS", &b1);
+    const pisco_env = readSwapchainEnvVar("PISCO_FPS_LIMIT", &b2);
+    return parseFpsLimit(bitters_env, pisco_env);
+}
+
+fn monotonicTimeNs() u64 {
+    if (builtin.os.tag == .windows) {
+        const K32 = struct {
+            extern "kernel32" fn QueryPerformanceCounter(*i64) callconv(.winapi) i32;
+            extern "kernel32" fn QueryPerformanceFrequency(*i64) callconv(.winapi) i32;
+        };
+        var counter: i64 = 0;
+        var freq: i64 = 0;
+        if (K32.QueryPerformanceCounter(&counter) != 0 and K32.QueryPerformanceFrequency(&freq) != 0 and freq > 0 and counter > 0) {
+            const c: u128 = @intCast(counter);
+            const f: u128 = @intCast(freq);
+            return @intCast((c * 1_000_000_000) / f);
+        }
+        return 0;
+    } else if (builtin.os.tag == .linux) {
+        var ts: std.os.linux.timespec = .{ .sec = 0, .nsec = 0 };
+        _ = std.os.linux.clock_gettime(.MONOTONIC, &ts);
+        if (ts.sec < 0 or ts.nsec < 0) return 0;
+        return @as(u64, @intCast(ts.sec)) * 1_000_000_000 + @as(u64, @intCast(ts.nsec));
+    }
+    return 0;
+}
+
+fn osSleepNs(duration_ns: u64) void {
+    if (duration_ns == 0) return;
+    if (builtin.os.tag == .windows) {
+        const K32 = struct {
+            extern "kernel32" fn Sleep(dwMilliseconds: u32) callconv(.winapi) void;
+        };
+        const ms: u32 = @intCast(@max(@as(u64, 1), duration_ns / 1_000_000));
+        K32.Sleep(ms);
+    } else if (builtin.os.tag == .linux) {
+        const req = std.os.linux.timespec{
+            .sec = @intCast(duration_ns / 1_000_000_000),
+            .nsec = @intCast(duration_ns % 1_000_000_000),
+        };
+        _ = std.os.linux.nanosleep(&req, null);
+    }
+}
+
+pub const ResolvedSwapchainConfig = struct {
+    min_image_count: u32,
+    image_format: vk.Format,
+    image_color_space: vk.ColorSpaceKHR,
+    image_usage: u32,
+    composite_alpha: u32,
+    present_mode: vk.PresentModeKHR,
+    extent_w: u32,
+    extent_h: u32,
+};
+
+/// Selects a strictly spec-compliant VkCompositeAlphaFlagBitsKHR value supported by the surface.
+pub fn chooseCompositeAlpha(supported_mask: u32) u32 {
+    if ((supported_mask & vk.CompositeAlphaFlagsKHR.OPAQUE) != 0) return vk.CompositeAlphaFlagsKHR.OPAQUE;
+    if ((supported_mask & vk.CompositeAlphaFlagsKHR.PRE_MULTIPLIED) != 0) return vk.CompositeAlphaFlagsKHR.PRE_MULTIPLIED;
+    if ((supported_mask & vk.CompositeAlphaFlagsKHR.POST_MULTIPLIED) != 0) return vk.CompositeAlphaFlagsKHR.POST_MULTIPLIED;
+    if ((supported_mask & vk.CompositeAlphaFlagsKHR.INHERIT) != 0) return vk.CompositeAlphaFlagsKHR.INHERIT;
+    if (supported_mask != 0) return @as(u32, 1) << @intCast(@ctz(supported_mask));
+    return vk.CompositeAlphaFlagsKHR.OPAQUE;
+}
+
+/// Resolves swapchain image count, format, color space (including HDR10 ST2084 / scRGB),
+/// usage flags intersected with `caps.supportedUsageFlags`, compositeAlpha, extent, and present mode.
+pub fn resolveSwapchainConfig(
+    caps: vk.SurfaceCapabilitiesKHR,
+    formats: []const vk.SurfaceFormatKHR,
+    present_modes: []const vk.PresentModeKHR,
+    requested_count: u32,
+    requested_fmt: vk.Format,
+    requested_dxgi_cs: u32,
+    vendor_max_images: u32,
+    requested_w: u32,
+    requested_h: u32,
+    scale_to_surface_extent: bool,
+    sync_interval: u32,
+    allow_tearing: bool,
+) ResolvedSwapchainConfig {
+    const present_mode = vk_loader.choosePresentMode(present_modes, sync_interval, allow_tearing);
+
+    const desired_cs = dxgi.dxgiColorSpaceToVk(requested_dxgi_cs) orelse .srgb_nonlinear_khr;
+    var chosen_fmt: vk.Format = if (requested_fmt == .undefined) .b8g8r8a8_unorm else requested_fmt;
+    var chosen_cs: vk.ColorSpaceKHR = .srgb_nonlinear_khr;
+
+    if (formats.len > 0) {
+        var matched = false;
+        // 1. Exact format + requested color space (e.g., HDR10 ST2084 or scRGB)
+        for (formats) |sf| {
+            if (sf.format == chosen_fmt and sf.colorSpace == desired_cs) {
+                chosen_cs = sf.colorSpace;
+                matched = true;
+                break;
+            }
+        }
+        // 2. Any format matching requested HDR/extended color space if explicitly requested
+        if (!matched and desired_cs != .srgb_nonlinear_khr) {
+            for (formats) |sf| {
+                if (sf.colorSpace == desired_cs) {
+                    chosen_fmt = sf.format;
+                    chosen_cs = sf.colorSpace;
+                    matched = true;
+                    break;
+                }
+            }
+        }
+        // 3. Exact format with any advertised color space
+        if (!matched) {
+            for (formats) |sf| {
+                if (sf.format == chosen_fmt) {
+                    chosen_cs = sf.colorSpace;
+                    matched = true;
+                    break;
+                }
+            }
+        }
+        // 4. Fallback to B8G8R8A8_UNORM / R8G8B8A8_UNORM or first advertised surface format
+        if (!matched) {
+            chosen_fmt = formats[0].format;
+            chosen_cs = formats[0].colorSpace;
+            for (formats) |sf| {
+                if (sf.format == .b8g8r8a8_unorm or sf.format == .r8g8b8a8_unorm) {
+                    chosen_fmt = sf.format;
+                    chosen_cs = sf.colorSpace;
+                    break;
+                }
+            }
+        }
+    }
+
+    var extent_w = requested_w;
+    var extent_h = requested_h;
+    if (scale_to_surface_extent and caps.currentExtent.width != 0xFFFF_FFFF and caps.currentExtent.width > 0 and caps.currentExtent.height > 0) {
+        extent_w = caps.currentExtent.width;
+        extent_h = caps.currentExtent.height;
+    } else {
+        if (caps.minImageExtent.width > 0 and caps.maxImageExtent.width >= caps.minImageExtent.width) {
+            extent_w = std.math.clamp(extent_w, caps.minImageExtent.width, caps.maxImageExtent.width);
+        }
+        if (caps.minImageExtent.height > 0 and caps.maxImageExtent.height >= caps.minImageExtent.height) {
+            extent_h = std.math.clamp(extent_h, caps.minImageExtent.height, caps.maxImageExtent.height);
+        }
+    }
+
+    var desired_imgs: u32 = if (present_mode == .mailbox_khr or present_mode == .immediate_khr or present_mode == .fifo_latest_ready_ext)
+        @max(requested_count, 3)
+    else
+        @max(requested_count, 2);
+
+    // Honor VendorProfile.max_swapchain_images only within [caps.minImageCount, caps.maxImageCount].
+    if (vendor_max_images > 0) {
+        const floor = @max(caps.minImageCount, 1);
+        const eff_cap = if (caps.maxImageCount > 0)
+            std.math.clamp(vendor_max_images, floor, caps.maxImageCount)
+        else
+            @max(vendor_max_images, floor);
+        desired_imgs = @min(desired_imgs, eff_cap);
+    }
+    if (caps.minImageCount > 0) desired_imgs = @max(desired_imgs, caps.minImageCount);
+    if (caps.maxImageCount > 0) desired_imgs = @min(desired_imgs, caps.maxImageCount);
+
+    // Blindly asking for TRANSFER_SRC on a Wayland swapchain that didn't advertise it is how you summon a 12-foot goose in a Vulkan validation robe to kick your shit in—mask it with caps.supportedUsageFlags.
+    const desired_usage = vk.ImageUsageFlags.COLOR_ATTACHMENT | vk.ImageUsageFlags.TRANSFER_DST | vk.ImageUsageFlags.TRANSFER_SRC;
+    const masked_usage = if (caps.supportedUsageFlags != 0)
+        (desired_usage & caps.supportedUsageFlags)
+    else
+        vk.ImageUsageFlags.COLOR_ATTACHMENT;
+    const final_usage = if (masked_usage != 0) masked_usage else vk.ImageUsageFlags.COLOR_ATTACHMENT;
+
+    return .{
+        .min_image_count = desired_imgs,
+        .image_format = chosen_fmt,
+        .image_color_space = chosen_cs,
+        .image_usage = final_usage,
+        .composite_alpha = chooseCompositeAlpha(caps.supportedCompositeAlpha),
+        .present_mode = present_mode,
+        .extent_w = extent_w,
+        .extent_h = extent_h,
+    };
+}
 
 const win_k32 = if (builtin.os.tag == .windows) struct {
     extern "kernel32" fn CreateEventW(lpEventAttributes: ?*anyopaque, bManualReset: i32, bInitialState: i32, lpName: ?[*:0]const u16) callconv(win_cc) ?*anyopaque;
@@ -250,6 +526,9 @@ pub const SwapChain = extern struct {
     present_flush_ctx: ?*anyopaque = null,
     owns_vk_device: bool = false,
     shared_vk_device: bool = false,
+    vendor_max_swapchain_images: u32 = 0,
+    fps_limit: u32 = DEFAULT_MAX_FPS,
+    last_present_ns: u64 = 0,
 
     pub fn setPresentFlushHook(self: *SwapChain, cb: *const fn (?*anyopaque, ?*anyopaque) void, ctx: ?*anyopaque) void {
         self.present_flush_cb = cb;
@@ -384,6 +663,7 @@ pub const SwapChain = extern struct {
             .vk_loader_ptr = loader,
             .vk_instance = vk_instance,
             .vk_phys_dev = vk_phys_dev,
+            .fps_limit = queryConfiguredFpsLimit(),
         };
         ptr.syncLegacyDesc();
 
@@ -451,6 +731,18 @@ pub const SwapChain = extern struct {
 
         if (loader.vkGetPhysicalDeviceMemoryProperties) |get_mp| {
             get_mp(phys, &self.vk_mem_props);
+        }
+        if (loader.vkGetPhysicalDeviceProperties) |get_props| {
+            var pd_props = vk.PhysicalDeviceProperties{};
+            get_props(phys, &pd_props);
+            const vp = vk_vendor.computeProfile(
+                pd_props.vendorID,
+                pd_props.deviceID,
+                if (pd_props.apiVersion != 0) pd_props.apiVersion else vk.API_VERSION_1_3,
+                @enumFromInt(@intFromEnum(pd_props.deviceType)),
+                self.vk_mem_props,
+            );
+            self.vendor_max_swapchain_images = vp.max_swapchain_images;
         }
 
         // 1. Create logical VkDevice + graphics queue if we don't already share one from D3D11.
@@ -557,84 +849,59 @@ pub const SwapChain = extern struct {
 
         const allow_tearing = sc_hook.allow_tearing;
         const eff_sync = sc_hook.sync_interval;
-        const present_mode = vk_loader.choosePresentMode(available_modes[0..mode_count], eff_sync, allow_tearing);
         self.current_sync_interval = eff_sync;
         self.current_allow_tearing = allow_tearing;
 
-        const vk_fmt = dxgi.toVkFormat(self.desc1.Format);
-        var chosen_fmt: vk.Format = if (vk_fmt == .undefined) .b8g8r8a8_unorm else vk_fmt;
-        var chosen_cs: vk.ColorSpaceKHR = .srgb_nonlinear_khr;
+        var surf_fmts: [32]vk.SurfaceFormatKHR = undefined;
+        var fmt_count: u32 = 0;
         if (self.vk_phys_dev) |phys| {
             if (loader.vkGetPhysicalDeviceSurfaceFormatsKHR) |get_fmts| {
-                var fmt_count: u32 = 0;
                 if (get_fmts(phys, self.vk_surface, &fmt_count, null) == .success and fmt_count > 0) {
-                    var surf_fmts: [16]vk.SurfaceFormatKHR = undefined;
-                    var cap: u32 = @min(fmt_count, 16);
-                    if (get_fmts(phys, self.vk_surface, &cap, &surf_fmts) == .success and cap > 0) {
-                        var matched = false;
-                        for (surf_fmts[0..cap]) |sf| {
-                            if (sf.format == chosen_fmt) {
-                                chosen_cs = sf.colorSpace;
-                                matched = true;
-                                break;
-                            }
-                        }
-                        if (!matched) {
-                            // Prefer B8G8R8A8_UNORM or R8G8B8A8_UNORM so upload swizzle is exact.
-                            chosen_fmt = surf_fmts[0].format;
-                            chosen_cs = surf_fmts[0].colorSpace;
-                            for (surf_fmts[0..cap]) |sf| {
-                                if (sf.format == .b8g8r8a8_unorm or sf.format == .r8g8b8a8_unorm) {
-                                    chosen_fmt = sf.format;
-                                    chosen_cs = sf.colorSpace;
-                                    break;
-                                }
-                            }
-                        }
+                    var cap: u32 = @min(fmt_count, @as(u32, surf_fmts.len));
+                    if (get_fmts(phys, self.vk_surface, &cap, &surf_fmts) == .success) {
+                        fmt_count = cap;
+                    } else {
+                        fmt_count = 0;
                     }
                 }
             }
         }
-        self.vk_swapchain_fmt = chosen_fmt;
-        var extent_w: u32 = sc_hook.width;
-        var extent_h: u32 = sc_hook.height;
-        // Triple-buffer when running unlocked (MAILBOX / IMMEDIATE) so high-FPS rendering
-        // (90/120/144/240fps) never stalls waiting for compositor scanout release.
-        var desired_imgs: u32 = if (present_mode == .mailbox_khr or present_mode == .immediate_khr)
-            @max(self.desc1.BufferCount, 3)
-        else
-            @max(self.desc1.BufferCount, 2);
+
+        var caps = vk.SurfaceCapabilitiesKHR{};
         if (self.vk_phys_dev) |pd| {
             if (loader.vkGetPhysicalDeviceSurfaceCapabilitiesKHR) |get_caps| {
-                var caps = vk.SurfaceCapabilitiesKHR{};
-                if (get_caps(pd, self.vk_surface, &caps) == .success) {
-                    if (sc_hook.scale_to_surface_extent and caps.currentExtent.width != 0xFFFF_FFFF and caps.currentExtent.width > 0 and caps.currentExtent.height > 0) {
-                        extent_w = caps.currentExtent.width;
-                        extent_h = caps.currentExtent.height;
-                    } else {
-                        if (caps.minImageExtent.width > 0 and caps.maxImageExtent.width >= caps.minImageExtent.width) {
-                            extent_w = std.math.clamp(extent_w, caps.minImageExtent.width, caps.maxImageExtent.width);
-                        }
-                        if (caps.minImageExtent.height > 0 and caps.maxImageExtent.height >= caps.minImageExtent.height) {
-                            extent_h = std.math.clamp(extent_h, caps.minImageExtent.height, caps.maxImageExtent.height);
-                        }
-                    }
-                    if (caps.minImageCount > 0) desired_imgs = @max(desired_imgs, caps.minImageCount);
-                    if (caps.maxImageCount > 0) desired_imgs = @min(desired_imgs, caps.maxImageCount);
-                }
+                _ = get_caps(pd, self.vk_surface, &caps);
             }
         }
-        self.vk_extent_w = extent_w;
-        self.vk_extent_h = extent_h;
+
+        const cfg = resolveSwapchainConfig(
+            caps,
+            surf_fmts[0..fmt_count],
+            available_modes[0..mode_count],
+            self.desc1.BufferCount,
+            dxgi.toVkFormat(self.desc1.Format),
+            self.color_space,
+            self.vendor_max_swapchain_images,
+            sc_hook.width,
+            sc_hook.height,
+            sc_hook.scale_to_surface_extent,
+            eff_sync,
+            allow_tearing,
+        );
+
+        self.vk_swapchain_fmt = cfg.image_format;
+        self.vk_extent_w = cfg.extent_w;
+        self.vk_extent_h = cfg.extent_h;
         const sci = vk.SwapchainCreateInfoKHR{
             .surface = self.vk_surface,
-            .minImageCount = desired_imgs,
-            .imageFormat = chosen_fmt,
-            .imageColorSpace = chosen_cs,
-            .imageExtent = .{ .width = extent_w, .height = extent_h },
+            .minImageCount = cfg.min_image_count,
+            .imageFormat = cfg.image_format,
+            .imageColorSpace = cfg.image_color_space,
+            .imageExtent = .{ .width = cfg.extent_w, .height = cfg.extent_h },
             .imageArrayLayers = 1,
-            .imageUsage = vk.ImageUsageFlags.COLOR_ATTACHMENT | vk.ImageUsageFlags.TRANSFER_DST | vk.ImageUsageFlags.TRANSFER_SRC,
-            .presentMode = present_mode,
+            .imageUsage = cfg.image_usage,
+            .compositeAlpha = cfg.composite_alpha,
+            .presentMode = cfg.present_mode,
             .oldSwapchain = self.vk_swapchain,
         };
 
@@ -987,6 +1254,18 @@ pub const SwapChain = extern struct {
                 }
                 self.current_image_index = (img_idx + 1) % @max(self.image_count, 1);
                 self.present_count +%= 1;
+                if (sync_interval == 0 and self.fps_limit > 0) {
+                    const now_ns = monotonicTimeNs();
+                    const sleep_ns = computeSleepDurationNs(self.last_present_ns, now_ns, self.fps_limit);
+                    if (sleep_ns > 0) {
+                        osSleepNs(sleep_ns);
+                        self.last_present_ns = monotonicTimeNs();
+                    } else {
+                        self.last_present_ns = now_ns;
+                    }
+                } else {
+                    self.last_present_ns = 0;
+                }
                 return HResult.S_OK;
             }
         }
@@ -1199,9 +1478,42 @@ pub const SwapChain = extern struct {
         return self.current_image_index % @max(self.desc1.BufferCount, 1);
     }
 
-    fn checkColorSpaceSupport(_: *anyopaque, color_space: u32, p_support: *u32) callconv(win_cc) i32 {
-        // DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709 (0) and G10 (12) are standard presentable sRGB/linear spaces.
-        p_support.* = if (color_space == 0 or color_space == 12)
+    fn checkColorSpaceSupport(self_raw: *anyopaque, color_space: u32, p_support: *u32) callconv(win_cc) i32 {
+        const self = fromOpaque(self_raw);
+        const want_vk_cs = dxgi.dxgiColorSpaceToVk(color_space) orelse {
+            p_support.* = 0;
+            return HResult.S_OK;
+        };
+
+        // Query real Vulkan surface formats when a live surface is attached (requires VK_EXT_swapchain_colorspace for HDR10).
+        if (self.vk_loader_ptr) |loader| {
+            if (self.vk_phys_dev) |phys| {
+                if (self.vk_surface != vk.NULL_HANDLE) {
+                    if (loader.vkGetPhysicalDeviceSurfaceFormatsKHR) |get_fmts| {
+                        var fmt_count: u32 = 0;
+                        if (get_fmts(phys, self.vk_surface, &fmt_count, null) == .success and fmt_count > 0) {
+                            var surf_fmts: [32]vk.SurfaceFormatKHR = undefined;
+                            var cap: u32 = @min(fmt_count, @as(u32, surf_fmts.len));
+                            if (get_fmts(phys, self.vk_surface, &cap, &surf_fmts) == .success) {
+                                for (surf_fmts[0..cap]) |sf| {
+                                    if (sf.colorSpace == want_vk_cs) {
+                                        p_support.* = dxgi.DXGI_SWAP_CHAIN_COLOR_SPACE_SUPPORT_FLAG_PRESENT;
+                                        return HResult.S_OK;
+                                    }
+                                }
+                                p_support.* = 0;
+                                return HResult.S_OK;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // Headless fallback: sRGB (0) and HDR10 ST2084 (12) / scRGB (1) advertise standard presentation support.
+        p_support.* = if (color_space == dxgi.DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709 or
+            color_space == dxgi.DXGI_COLOR_SPACE_RGB_FULL_G10_NONE_P709 or
+            color_space == dxgi.DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020)
             dxgi.DXGI_SWAP_CHAIN_COLOR_SPACE_SUPPORT_FLAG_PRESENT
         else
             0;
@@ -1209,7 +1521,15 @@ pub const SwapChain = extern struct {
     }
 
     fn setColorSpace1(self_raw: *anyopaque, color_space: u32) callconv(win_cc) i32 {
-        fromOpaque(self_raw).color_space = color_space;
+        const self = fromOpaque(self_raw);
+        if (dxgi.dxgiColorSpaceToVk(color_space) == null) {
+            return HResult.E_INVALIDARG;
+        }
+        const changed = (self.color_space != color_space);
+        self.color_space = color_space;
+        if (changed and self.vk_surface != vk.NULL_HANDLE and self.vk_device != null) {
+            self.recreateVkSwapchain(self.current_sync_interval, self.current_allow_tearing);
+        }
         return HResult.S_OK;
     }
 

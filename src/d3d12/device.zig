@@ -13,6 +13,8 @@ const abi = @import("../com/abi.zig");
 const vk = @import("../vk/types.zig");
 const vk_loader = @import("../vk/loader.zig");
 const vk_vendor = @import("../vk/vendor.zig");
+const vk_alloc = @import("../vk/allocator.zig");
+const d3d11_exec = @import("../d3d11/executor.zig");
 const dxgi = @import("../dxgi/types.zig");
 const dxbc = @import("../shader/dxbc.zig");
 const dxil = @import("../shader/dxil.zig");
@@ -92,14 +94,6 @@ const VkQueryPoolCreateInfo = extern struct {
     queryType: u32 = 0, // 0=OCCLUSION, 1=PIPELINE_STATISTICS, 2=TIMESTAMP
     queryCount: u32 = 0,
     pipelineStatistics: u32 = 0,
-};
-
-const VkPhysicalDeviceVulkan12Features = extern struct {
-    sType: vk.StructureType = .physical_device_vulkan_1_2_features,
-    pNext: ?*anyopaque = null,
-    _head: [32]u32 = @splat(0),
-    timelineSemaphore: u32 = vk.TRUE,
-    _tail: [16]u32 = @splat(0),
 };
 
 const VkClearDepthStencilValue = extern struct {
@@ -225,6 +219,11 @@ fn d3d12StateToVkAccess(state: u32) u64 {
 
 /// Compiles either DXIL (SM 6.0+) or DXBC (SM 5.0/5.1) shader bytecode to SPIR-V 1.6 words.
 pub fn compileD3D12ShaderToSpirv(allocator: std.mem.Allocator, bc: d3d.D3D12_SHADER_BYTECODE) !?[]u32 {
+    return compileD3D12ShaderToSpirvWithOptions(allocator, bc, .{});
+}
+
+/// Compiles either DXIL or DXBC shader bytecode to SPIR-V 1.6 words with explicit emission options.
+pub fn compileD3D12ShaderToSpirvWithOptions(allocator: std.mem.Allocator, bc: d3d.D3D12_SHADER_BYTECODE, options: spirv.EmitOptions) !?[]u32 {
     const ptr = bc.pShaderBytecode orelse return null;
     if (bc.BytecodeLength < 32) return null;
     const raw: [*]const u8 = @ptrCast(ptr);
@@ -238,7 +237,7 @@ pub fn compileD3D12ShaderToSpirv(allocator: std.mem.Allocator, bc: d3d.D3D12_SHA
     var ir_mod = ir.lowerDxbcToIr(allocator, &decoded) catch return null;
     defer ir_mod.deinit(allocator);
     _ = ir.optimize(allocator, &ir_mod) catch {};
-    return try spirv.emitSpirv(allocator, &ir_mod);
+    return try spirv.emitSpirvWithOptions(allocator, &ir_mod, options);
 }
 
 // ============================================================================
@@ -280,6 +279,14 @@ const VulkanContext = struct {
     queue: vk.Queue = null,
     queue_family: u32 = 0,
     mem_props: vk.PhysicalDeviceMemoryProperties = .{},
+    phys_props: vk.PhysicalDeviceProperties = .{},
+    vendor_profile: ?vk_vendor.VendorProfile = null,
+    features: d3d11_exec.NegotiatedDeviceFeatures = .{},
+    supports_d24_s8: bool = false,
+    supports_d32_s8: bool = true,
+    sub_allocator: ?vk_alloc.SubAllocator = null,
+    vk_pipeline_cache: vk.PipelineCache = vk.NULL_HANDLE,
+    gpl_fast_link_enabled: bool = false,
     vendor_id: u32 = 0,
     device_id: u32 = 0,
     adapter_luid: dxgi.LUID = .{ .LowPart = 0xB177_D312, .HighPart = 0 },
@@ -328,14 +335,83 @@ const VulkanContext = struct {
                     best_props = props;
                 }
             }
-            ctx.vendor_id = best_props.vendorID;
-            ctx.device_id = best_props.deviceID;
         }
         ctx.phys_dev = best_pd;
         if (ctx.phys_dev == null) return ctx;
+
+        var driver_props = vk.PhysicalDeviceDriverProperties{};
+        if (ldr.vkGetPhysicalDeviceProperties2) |get_p2| {
+            var p2 = vk.PhysicalDeviceProperties2{ .pNext = &driver_props };
+            get_p2(ctx.phys_dev, &p2);
+            best_props = p2.properties;
+        }
+        ctx.phys_props = best_props;
+        ctx.vendor_id = best_props.vendorID;
+        ctx.device_id = best_props.deviceID;
+
         if (ldr.vkGetPhysicalDeviceMemoryProperties) |f| {
             f(ctx.phys_dev, &ctx.mem_props);
         }
+        {
+            var vp = vk_vendor.computeProfile(
+                best_props.vendorID,
+                best_props.deviceID,
+                if (best_props.apiVersion != 0) best_props.apiVersion else vk.API_VERSION_1_3,
+                @enumFromInt(@intFromEnum(best_props.deviceType)),
+                ctx.mem_props,
+            );
+            const dlen = std.mem.indexOfScalar(u8, &driver_props.driverName, 0) orelse driver_props.driverName.len;
+            if (driver_props.driverID != 0 or dlen > 0) {
+                vp = vp.withDriverProperties(driver_props.driverID, driver_props.driverName[0..dlen]);
+            }
+            ctx.vendor_profile = vp;
+        }
+
+        if (ldr.vkGetPhysicalDeviceFormatProperties) |get_fp| {
+            var fp24 = vk.FormatProperties{};
+            var fp32 = vk.FormatProperties{};
+            get_fp(ctx.phys_dev, .d24_unorm_s8_uint, &fp24);
+            get_fp(ctx.phys_dev, .d32_sfloat_s8_uint, &fp32);
+            ctx.supports_d24_s8 = (fp24.optimalTilingFeatures & vk.FormatFeatureFlags.DEPTH_STENCIL_ATTACHMENT) != 0;
+            ctx.supports_d32_s8 = (fp32.optimalTilingFeatures & vk.FormatFeatureFlags.DEPTH_STENCIL_ATTACHMENT) != 0;
+        }
+
+        var avail_ext_props: [256]vk.ExtensionProperties = @splat(.{});
+        var avail_ext_slices: [256][]const u8 = undefined;
+        var avail_ext_count: usize = 0;
+        if (ldr.vkEnumerateDeviceExtensionProperties) |enum_exts| {
+            var cnt: u32 = 0;
+            if (enum_exts(ctx.phys_dev, null, &cnt, null) == .success and cnt > 0) {
+                var ecap: u32 = @min(cnt, @as(u32, avail_ext_props.len));
+                const rc = enum_exts(ctx.phys_dev, null, &ecap, &avail_ext_props);
+                if (rc == .success or rc == .incomplete) {
+                    for (0..ecap) |ei| {
+                        const nlen = std.mem.indexOfScalar(u8, &avail_ext_props[ei].extensionName, 0) orelse avail_ext_props[ei].extensionName.len;
+                        avail_ext_slices[avail_ext_count] = avail_ext_props[ei].extensionName[0..nlen];
+                        avail_ext_count += 1;
+                    }
+                }
+            }
+        }
+
+        var sup_f13 = vk.PhysicalDeviceVulkan13Features{ .synchronization2 = vk.FALSE, .dynamicRendering = vk.FALSE };
+        var sup_f12 = vk.PhysicalDeviceVulkan12Features{ .pNext = &sup_f13 };
+        var sup_f2 = vk.PhysicalDeviceFeatures2{ .pNext = &sup_f12 };
+        if (ldr.vkGetPhysicalDeviceFeatures2) |get_f2| {
+            get_f2(ctx.phys_dev, &sup_f2);
+        } else {
+            sup_f12.timelineSemaphore = vk.TRUE;
+            sup_f13.synchronization2 = vk.TRUE;
+            sup_f13.dynamicRendering = vk.TRUE;
+        }
+        ctx.features = d3d11_exec.negotiateDeviceFeatures(
+            sup_f2.features,
+            sup_f12,
+            sup_f13,
+            avail_ext_slices[0..avail_ext_count],
+            best_props.limits,
+        );
+
         if (ldr.vkGetPhysicalDeviceQueueFamilyProperties) |f| {
             var qf_count: u32 = 0;
             f(ctx.phys_dev, &qf_count, null);
@@ -356,26 +432,96 @@ const VulkanContext = struct {
             .queueCount = 1,
             .pQueuePriorities = &prio,
         };
-        var f13 = vk.PhysicalDeviceVulkan13Features{
-            .synchronization2 = vk.TRUE,
-            .dynamicRendering = vk.TRUE,
-        };
-        var f12 = VkPhysicalDeviceVulkan12Features{
-            .pNext = &f13,
-            .timelineSemaphore = vk.TRUE,
-        };
-        const dci = vk.DeviceCreateInfo{
+        var f13 = ctx.features.vk13_features;
+        f13.synchronization2 = vk.TRUE;
+        f13.dynamicRendering = vk.TRUE;
+        var f12 = ctx.features.vk12_features;
+        f12.pNext = &f13;
+        f12.timelineSemaphore = vk.TRUE;
+        var f2 = vk.PhysicalDeviceFeatures2{
             .pNext = &f12,
+            .features = ctx.features.core_features,
+        };
+
+        var enabled_exts: [8][*:0]const u8 = undefined;
+        var enabled_ext_count: u32 = 0;
+        if (ctx.features.memory_budget) {
+            enabled_exts[enabled_ext_count] = "VK_EXT_memory_budget";
+            enabled_ext_count += 1;
+        }
+        if (ctx.features.robustness2) {
+            enabled_exts[enabled_ext_count] = "VK_EXT_robustness2";
+            enabled_ext_count += 1;
+        }
+        if (ctx.features.custom_border_color) {
+            enabled_exts[enabled_ext_count] = "VK_EXT_custom_border_color";
+            enabled_ext_count += 1;
+        }
+        if (ctx.features.depth_clip_enable) {
+            enabled_exts[enabled_ext_count] = "VK_EXT_depth_clip_enable";
+            enabled_ext_count += 1;
+        }
+
+        const dci = vk.DeviceCreateInfo{
+            .pNext = &f2,
             .queueCreateInfoCount = 1,
             .pQueueCreateInfos = @ptrCast(&qci),
+            .enabledExtensionCount = enabled_ext_count,
+            .ppEnabledExtensionNames = if (enabled_ext_count > 0) &enabled_exts else null,
         };
-        if (create_dev(ctx.phys_dev, &dci, null, &ctx.device) != .success or ctx.device == null) return ctx;
+        if (create_dev(ctx.phys_dev, &dci, null, &ctx.device) != .success or ctx.device == null) {
+            // Fallback without optional extensions
+            ctx.features.memory_budget = false;
+            const dci_min = vk.DeviceCreateInfo{
+                .pNext = &f12,
+                .queueCreateInfoCount = 1,
+                .pQueueCreateInfos = @ptrCast(&qci),
+            };
+            if (create_dev(ctx.phys_dev, &dci_min, null, &ctx.device) != .success or ctx.device == null) return ctx;
+        }
         get_q(ctx.device, ctx.queue_family, 0, &ctx.queue);
 
         ctx.loader = ldr;
         ctx.extra = ExtraVkProcs.load(&ldr, ctx.instance);
+        ctx.gpl_fast_link_enabled = ctx.features.graphics_pipeline_library and
+            (if (ctx.vendor_profile) |vp| vp.prefer_gpl_fast_link else false);
+
+        if (ctx.loader.vkCreatePipelineCache) |create_pc| {
+            const disk_bytes = d3d11_exec.loadDiskPipelineCache(
+                std.heap.page_allocator,
+                ctx.phys_props.vendorID,
+                ctx.phys_props.deviceID,
+                ctx.phys_props.pipelineCacheUUID,
+            );
+            defer if (disk_bytes) |b| std.heap.page_allocator.free(b);
+            const pcci = vk.PipelineCacheCreateInfo{
+                .initialDataSize = if (disk_bytes) |b| b.len else 0,
+                .pInitialData = if (disk_bytes) |b| b.ptr else null,
+            };
+            _ = create_pc(ctx.device, &pcci, null, &ctx.vk_pipeline_cache);
+        }
+
         ctx.available = true;
         return ctx;
+    }
+
+    /// Initializes the live SubAllocator in-place after `VulkanContext` resides at its stable Device12 address.
+    fn initSubAllocatorInPlace(self: *VulkanContext) void {
+        if (!self.available or self.sub_allocator != null) return;
+        if (self.vendor_profile) |vp| {
+            self.sub_allocator = vk_alloc.SubAllocator.initVulkan(
+                std.heap.page_allocator,
+                64 * 1024 * 1024,
+                &self.loader,
+                self.phys_dev,
+                self.device,
+                self.mem_props,
+                vp,
+                self.features.buffer_image_granularity,
+                self.features.non_coherent_atom_size,
+                self.features.memory_budget,
+            );
+        }
     }
 
     fn findMemoryType(self: *const VulkanContext, type_bits: u32, desired_flags: u32) u32 {
@@ -391,6 +537,31 @@ const VulkanContext = struct {
     fn deinit(self: *VulkanContext) void {
         if (!self.available) return;
         if (self.loader.vkDeviceWaitIdle) |f| _ = f(self.device);
+        if (self.vk_pipeline_cache != vk.NULL_HANDLE) {
+            if (self.loader.vkGetPipelineCacheData) |get_pcd| {
+                var sz: usize = 0;
+                if (get_pcd(self.device, self.vk_pipeline_cache, &sz, null) == .success and sz > 0 and sz <= 32 * 1024 * 1024) {
+                    if (std.heap.page_allocator.alloc(u8, sz)) |buf| {
+                        defer std.heap.page_allocator.free(buf);
+                        var out_sz = sz;
+                        if (get_pcd(self.device, self.vk_pipeline_cache, &out_sz, buf.ptr) == .success and out_sz > 0) {
+                            d3d11_exec.saveDiskPipelineCache(
+                                self.phys_props.vendorID,
+                                self.phys_props.deviceID,
+                                self.phys_props.pipelineCacheUUID,
+                                buf[0..out_sz],
+                            );
+                        }
+                    } else |_| {}
+                }
+            }
+            if (self.loader.vkDestroyPipelineCache) |dpc| dpc(self.device, self.vk_pipeline_cache, null);
+            self.vk_pipeline_cache = vk.NULL_HANDLE;
+        }
+        if (self.sub_allocator) |*sa| {
+            sa.deinit();
+            self.sub_allocator = null;
+        }
         if (self.loader.vkDestroyDevice) |f| f(self.device, null);
         if (self.loader.vkDestroyInstance) |f| f(self.instance, null);
         self.available = false;
@@ -879,9 +1050,12 @@ pub const PipelineState12 = struct {
         self.* = .{ .device = device, .is_compute = false };
         _ = device.ref_count.addRef();
 
-        const vs_spv = compileD3D12ShaderToSpirv(alloc, desc.VS) catch null;
+        const emit_opts = spirv.EmitOptions{
+            .supports_demote_to_helper_invocation = !device.vk_ctx.available or device.vk_ctx.features.shader_demote_to_helper_invocation,
+        };
+        const vs_spv = compileD3D12ShaderToSpirvWithOptions(alloc, desc.VS, emit_opts) catch null;
         defer if (vs_spv) |s| alloc.free(s);
-        const ps_spv = compileD3D12ShaderToSpirv(alloc, desc.PS) catch null;
+        const ps_spv = compileD3D12ShaderToSpirvWithOptions(alloc, desc.PS, emit_opts) catch null;
         defer if (ps_spv) |s| alloc.free(s);
 
         if (vs_spv) |s| self.vs_spirv_words = s.len;
@@ -944,14 +1118,18 @@ pub const PipelineState12 = struct {
             },
         };
         const vp = vk.PipelineViewportStateCreateInfo{};
+        const feats = self.device.vk_ctx.features;
         const rs = vk.PipelineRasterizationStateCreateInfo{
-            .polygonMode = if (desc.RasterizerState.FillMode == 2) 1 else 0,
+            .depthClampEnable = if (feats.depth_clamp and desc.RasterizerState.DepthClipEnable == 0) vk.TRUE else vk.FALSE,
+            .polygonMode = if (desc.RasterizerState.FillMode == 2 and feats.fill_mode_non_solid) 1 else 0,
             .cullMode = switch (desc.RasterizerState.CullMode) {
                 2 => 1,
                 3 => 2,
                 else => 0,
             },
             .frontFace = if (desc.RasterizerState.FrontCounterClockwise != 0) 0 else 1,
+            .depthBiasClamp = if (feats.depth_bias_clamp) desc.RasterizerState.DepthBiasClamp else 0.0,
+            .depthBiasSlopeFactor = desc.RasterizerState.SlopeScaledDepthBias,
         };
         const ms = vk.PipelineMultisampleStateCreateInfo{ .rasterizationSamples = @max(desc.SampleDesc.Count, 1) };
         const ds = vk.PipelineDepthStencilStateCreateInfo{
@@ -986,7 +1164,7 @@ pub const PipelineState12 = struct {
             .pDynamicState = &dyn,
             .layout = self.vk_layout,
         };
-        _ = create_gp(self.device.vk_ctx.device, vk.NULL_HANDLE, 1, @ptrCast(&gp_ci), null, @ptrCast(&self.vk_pipeline));
+        _ = create_gp(self.device.vk_ctx.device, self.device.vk_ctx.vk_pipeline_cache, 1, @ptrCast(&gp_ci), null, @ptrCast(&self.vk_pipeline));
     }
 
     fn createCompute(device: *Device12, desc: *const d3d.D3D12_COMPUTE_PIPELINE_STATE_DESC) !*PipelineState12 {
@@ -1016,7 +1194,7 @@ pub const PipelineState12 = struct {
                             .stage = .{ .stage = vk.ShaderStageFlags.COMPUTE, .module = cs_mod, .pName = "main" },
                             .layout = self.vk_layout,
                         };
-                        _ = create_cp(device.vk_ctx.device, vk.NULL_HANDLE, 1, @ptrCast(&cp_ci), null, @ptrCast(&self.vk_pipeline));
+                        _ = create_cp(device.vk_ctx.device, device.vk_ctx.vk_pipeline_cache, 1, @ptrCast(&cp_ci), null, @ptrCast(&self.vk_pipeline));
                     }
                 }
             }
@@ -1174,6 +1352,8 @@ pub const Resource12 = struct {
     vk_image: vk.Image = vk.NULL_HANDLE,
     vk_image_view: vk.ImageView = vk.NULL_HANDLE,
     vk_memory: vk.DeviceMemory = vk.NULL_HANDLE,
+    vk_sub_alloc: vk_alloc.Allocation = .{},
+    vk_mapped_ptr: ?[*]u8 = null,
     vk_layout: vk.ImageLayout = .undefined,
 
     fn computeByteSize(desc: *const d3d.D3D12_RESOURCE_DESC) usize {
@@ -1233,6 +1413,12 @@ pub const Resource12 = struct {
     fn createVulkanBacking(self: *Resource12) void {
         const ctx = &self.device.vk_ctx;
         const ldr = &ctx.loader;
+        // D3D12 games love treating upload heaps like an all-you-can-eat buffet at a haunted Shoney's—route them through SubAllocator so we don't blow past NVIDIA's 4096 vkAllocateMemory limit and get evicted by the driver.
+        const domain: vk_alloc.Domain = switch (self.heap_props.Type) {
+            .UPLOAD => .host_visible_rebar,
+            .READBACK => .host_cached_readback,
+            else => .device_local,
+        };
         const host_flags = vk.MemoryPropertyFlags.HOST_VISIBLE | vk.MemoryPropertyFlags.HOST_COHERENT;
         const want_flags = if (self.heap_props.Type == .UPLOAD or self.heap_props.Type == .READBACK)
             host_flags
@@ -1242,7 +1428,6 @@ pub const Resource12 = struct {
         if (self.desc.Dimension == .BUFFER) {
             const create_buf = ldr.vkCreateBuffer orelse return;
             const get_req = ldr.vkGetBufferMemoryRequirements orelse return;
-            const alloc_mem = ldr.vkAllocateMemory orelse return;
             const bind_buf = ldr.vkBindBufferMemory orelse return;
 
             const bci = vk.BufferCreateInfo{
@@ -1254,6 +1439,20 @@ pub const Resource12 = struct {
             if (create_buf(ctx.device, &bci, null, &self.vk_buffer) != .success) return;
             var req = vk.MemoryRequirements{};
             get_req(ctx.device, self.vk_buffer, &req);
+
+            if (ctx.sub_allocator) |*sa| {
+                if (sa.allocateForRequirements(domain, req, false)) |sub_a| {
+                    if (bind_buf(ctx.device, self.vk_buffer, sub_a.memory, sub_a.offset) == .success) {
+                        self.vk_sub_alloc = sub_a;
+                        self.vk_memory = sub_a.memory;
+                        self.vk_mapped_ptr = sub_a.mapped_ptr;
+                        return;
+                    }
+                    sa.freeImmediate(sub_a);
+                } else |_| {}
+            }
+
+            const alloc_mem = ldr.vkAllocateMemory orelse return;
             const mai = vk.MemoryAllocateInfo{
                 .allocationSize = req.size,
                 .memoryTypeIndex = ctx.findMemoryType(req.memoryTypeBits, want_flags),
@@ -1264,13 +1463,22 @@ pub const Resource12 = struct {
         } else {
             const create_img = ldr.vkCreateImage orelse return;
             const get_req = ldr.vkGetImageMemoryRequirements orelse return;
-            const alloc_mem = ldr.vkAllocateMemory orelse return;
             const bind_img = ldr.vkBindImageMemory orelse return;
             const create_iv = ldr.vkCreateImageView orelse return;
 
             const vk_fmt = dxgi.toVkFormat(self.desc.Format);
-            const fmt = if (vk_fmt == .undefined) vk.Format.r8g8b8a8_unorm else vk_fmt;
-            const is_depth = (fmt == .d32_sfloat or fmt == .d24_unorm_s8_uint or fmt == .d16_unorm or fmt == .d32_sfloat_s8_uint);
+            const raw_fmt = if (vk_fmt == .undefined) vk.Format.r8g8b8a8_unorm else vk_fmt;
+            const is_depth = (raw_fmt == .d32_sfloat or raw_fmt == .d24_unorm_s8_uint or raw_fmt == .d16_unorm or raw_fmt == .d32_sfloat_s8_uint);
+            const want_stencil = (raw_fmt == .d24_unorm_s8_uint or raw_fmt == .d32_sfloat_s8_uint);
+            const fmt: vk.Format = if (is_depth)
+                d3d11_exec.resolveDepthFormat(
+                    raw_fmt,
+                    if (ctx.supports_d24_s8) vk.FormatFeatureFlags.DEPTH_STENCIL_ATTACHMENT else 0,
+                    if (ctx.supports_d32_s8) vk.FormatFeatureFlags.DEPTH_STENCIL_ATTACHMENT else 0,
+                    want_stencil,
+                )
+            else
+                raw_fmt;
             var usage: u32 = vk.ImageUsageFlags.TRANSFER_SRC | vk.ImageUsageFlags.TRANSFER_DST | vk.ImageUsageFlags.SAMPLED;
             if ((self.desc.Flags & d3d.D3D12_RESOURCE_FLAGS.ALLOW_RENDER_TARGET) != 0 and !is_depth) usage |= vk.ImageUsageFlags.COLOR_ATTACHMENT;
             if ((self.desc.Flags & d3d.D3D12_RESOURCE_FLAGS.ALLOW_DEPTH_STENCIL) != 0 or is_depth) usage |= vk.ImageUsageFlags.DEPTH_STENCIL_ATTACHMENT;
@@ -1296,12 +1504,31 @@ pub const Resource12 = struct {
             if (create_img(ctx.device, &ici, null, &self.vk_image) != .success) return;
             var req = vk.MemoryRequirements{};
             get_req(ctx.device, self.vk_image, &req);
-            const mai = vk.MemoryAllocateInfo{
-                .allocationSize = req.size,
-                .memoryTypeIndex = ctx.findMemoryType(req.memoryTypeBits, vk.MemoryPropertyFlags.DEVICE_LOCAL),
-            };
-            if (alloc_mem(ctx.device, &mai, null, &self.vk_memory) == .success) {
-                _ = bind_img(ctx.device, self.vk_image, self.vk_memory, 0);
+
+            var bound = false;
+            if (ctx.sub_allocator) |*sa| {
+                if (sa.allocateForRequirements(.device_local, req, true)) |sub_a| {
+                    if (bind_img(ctx.device, self.vk_image, sub_a.memory, sub_a.offset) == .success) {
+                        self.vk_sub_alloc = sub_a;
+                        self.vk_memory = sub_a.memory;
+                        bound = true;
+                    } else {
+                        sa.freeImmediate(sub_a);
+                    }
+                } else |_| {}
+            }
+            if (!bound) {
+                const alloc_mem = ldr.vkAllocateMemory orelse return;
+                const mai = vk.MemoryAllocateInfo{
+                    .allocationSize = req.size,
+                    .memoryTypeIndex = ctx.findMemoryType(req.memoryTypeBits, vk.MemoryPropertyFlags.DEVICE_LOCAL),
+                };
+                if (alloc_mem(ctx.device, &mai, null, &self.vk_memory) == .success) {
+                    _ = bind_img(ctx.device, self.vk_image, self.vk_memory, 0);
+                    bound = true;
+                }
+            }
+            if (bound) {
                 const ivci = vk.ImageViewCreateInfo{
                     .image = self.vk_image,
                     .viewType = if (self.desc.Dimension == .TEXTURE3D) 2 else 1,
@@ -1351,7 +1578,12 @@ pub const Resource12 = struct {
                 if (self.vk_buffer != vk.NULL_HANDLE) {
                     if (ldr.vkDestroyBuffer) |f| f(self.device.vk_ctx.device, self.vk_buffer, null);
                 }
-                if (self.vk_memory != vk.NULL_HANDLE) {
+                if (self.vk_sub_alloc.chunk_id != 0) {
+                    if (self.device.vk_ctx.sub_allocator) |*sa| sa.freeImmediate(self.vk_sub_alloc);
+                    self.vk_sub_alloc = .{};
+                    self.vk_memory = vk.NULL_HANDLE;
+                    self.vk_mapped_ptr = null;
+                } else if (self.vk_memory != vk.NULL_HANDLE) {
                     if (ldr.vkFreeMemory) |f| f(self.device.vk_ctx.device, self.vk_memory, null);
                 }
             }
@@ -1371,7 +1603,11 @@ pub const Resource12 = struct {
 
     fn map(raw: *anyopaque, _: u32, _: ?*const d3d.D3D12_RANGE, pp_data: ?*?*anyopaque) callconv(win_cc) i32 {
         const self: *Resource12 = @ptrCast(@alignCast(raw));
-        if (self.device.vk_ctx.available and self.vk_memory != vk.NULL_HANDLE and
+        if (self.vk_mapped_ptr) |p| {
+            if (pp_data) |out| out.* = @ptrCast(p);
+            return HResult.S_OK;
+        }
+        if (self.device.vk_ctx.available and self.vk_memory != vk.NULL_HANDLE and self.vk_sub_alloc.chunk_id == 0 and
             (self.heap_props.Type == .UPLOAD or self.heap_props.Type == .READBACK))
         {
             if (self.device.vk_ctx.loader.vkMapMemory) |vk_map| {
@@ -1390,6 +1626,7 @@ pub const Resource12 = struct {
 
     fn unmap(raw: *anyopaque, _: u32, _: ?*const d3d.D3D12_RANGE) callconv(win_cc) void {
         const self: *Resource12 = @ptrCast(@alignCast(raw));
+        if (self.vk_sub_alloc.chunk_id != 0) return; // Persistent sub-allocator chunk stays mapped.
         if (self.device.vk_ctx.available and self.vk_memory != vk.NULL_HANDLE and
             (self.heap_props.Type == .UPLOAD or self.heap_props.Type == .READBACK))
         {
@@ -2875,6 +3112,7 @@ pub const Device12 = struct {
             .feature_level = min_fl,
             .vk_ctx = VulkanContext.init(),
         };
+        self.vk_ctx.initSubAllocatorInPlace();
         return self;
     }
 
@@ -3175,9 +3413,15 @@ pub const Device12 = struct {
         var vk_samp: vk.Sampler = vk.NULL_HANDLE;
         if (self.vk_ctx.available) {
             if (self.vk_ctx.loader.vkCreateSampler) |cs| {
+                const enable_aniso = self.vk_ctx.features.sampler_anisotropy and p_desc.MaxAnisotropy > 1;
+                const max_aniso: f32 = if (enable_aniso)
+                    std.math.clamp(@as(f32, @floatFromInt(@max(p_desc.MaxAnisotropy, 1))), 1.0, self.vk_ctx.features.max_sampler_anisotropy)
+                else
+                    1.0;
                 const sci = vk.SamplerCreateInfo{
                     .mipLodBias = p_desc.MipLODBias,
-                    .maxAnisotropy = @floatFromInt(@max(p_desc.MaxAnisotropy, 1)),
+                    .anisotropyEnable = if (enable_aniso) vk.TRUE else vk.FALSE,
+                    .maxAnisotropy = max_aniso,
                     .minLod = p_desc.MinLOD,
                     .maxLod = p_desc.MaxLOD,
                 };

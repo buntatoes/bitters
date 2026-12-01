@@ -4,6 +4,8 @@
 // Portable @Vector SIMD vertex attribute conversion and index buffer expansion kernels.
 
 const std = @import("std");
+const builtin = @import("builtin");
+const simd_root = @import("root.zig");
 
 const Vec4f32 = @Vector(4, f32);
 const Vec4u8 = @Vector(4, u8);
@@ -45,10 +47,44 @@ pub fn unpackFloat16x4ToF32(dst: [][4]f32, src: []const [4]f16) void {
     }
 }
 
-/// Widens a 16-bit index buffer into 32-bit indices using 8-wide @Vector(8, u16) -> @Vector(8, u32).
+const use_llvm_avx2_asm = (builtin.cpu.arch == .x86_64 and builtin.zig_backend == .stage2_llvm);
+
+fn widenIndicesU16ToU32Avx2Chunks(dst: [*]u32, src: [*]const u16, chunks8: usize) void {
+    if (comptime !use_llvm_avx2_asm) return;
+    if (chunks8 == 0) return;
+    var d = dst;
+    var s = src;
+    var n = chunks8;
+    asm volatile (
+        \\1:
+        \\vpmovzxwd (%%rsi), %%ymm0
+        \\vmovdqu %%ymm0, (%%rdi)
+        \\addq $16, %%rsi
+        \\addq $32, %%rdi
+        \\decq %%rcx
+        \\jnz 1b
+        \\vzeroupper
+        : [d] "+{rdi}" (d),
+          [s] "+{rsi}" (s),
+          [n] "+{rcx}" (n),
+        :
+        : .{ .ymm0 = true, .cc = true, .memory = true }
+    );
+}
+
+/// Widens a 16-bit index buffer into 32-bit indices, using runtime-gated AVX2 `vpmovzxwd`
+/// on capable x86_64 CPUs and portable `@Vector(8, u16) -> @Vector(8, u32)` elsewhere.
 pub fn widenIndicesU16ToU32(dst: []u32, src: []const u16) void {
     std.debug.assert(dst.len >= src.len);
     var i: usize = 0;
+
+    if (comptime use_llvm_avx2_asm) {
+        if (src.len >= 8 and simd_root.hasAvx2()) {
+            const chunks = src.len / 8;
+            widenIndicesU16ToU32Avx2Chunks(dst.ptr, src.ptr, chunks);
+            i = chunks * 8;
+        }
+    }
 
     while (i + 8 <= src.len) : (i += 8) {
         const v16: Vec8u16 = src[i..][0..8].*;
