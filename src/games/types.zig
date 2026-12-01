@@ -8,8 +8,10 @@
 
 pub const GameStatus = enum {
     playable,
-    launches,
+    conditions,
     in_progress,
+    planned,
+    broken,
 };
 
 pub const EngineKind = enum {
@@ -17,6 +19,7 @@ pub const EngineKind = enum {
     unity,
     ue4,
     ue5,
+    sdl_love,
     source,
     custom,
 };
@@ -60,6 +63,12 @@ pub const GameFixFlags = struct {
     enable_d3d11_queries: bool = true,
     /// Scale present blit to the host Vulkan surface extent (fullscreen scaling on X11/XWayland).
     scale_to_surface_extent: bool = true,
+    /// Map D3D11_USAGE_DYNAMIC buffers directly into persistently-mapped Vulkan backings.
+    direct_dynamic_map: bool = true,
+    /// Deduplicate dynamic-rendering pipeline/viewport/scissor/VB/IB/descriptor state across consecutive draws.
+    dedup_pass_state: bool = true,
+    /// Number of overlapped CPU/GPU frame submission slots (1 = strict serial, 2 = double-buffered).
+    frames_in_flight: u8 = 2,
 };
 
 pub const EngineProfile = struct {

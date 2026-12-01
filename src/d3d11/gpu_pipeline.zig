@@ -194,9 +194,32 @@ pub fn renderLive3DCube(allocator: std.mem.Allocator, width: u32, height: u32) !
     if (create_inst(&ici, null, &inst) != .success or inst == null) return error.VkInstanceFailed;
     defer destroy_inst(inst, null);
 
-    var dev_count: u32 = 1;
-    var phys: vk.PhysicalDevice = null;
-    if (enum_devs(inst, &dev_count, @ptrCast(&phys)) != .success or phys == null) return error.VkNoPhysicalDevice;
+    var dev_count: u32 = 0;
+    if (enum_devs(inst, &dev_count, null) != .success or dev_count == 0) return error.VkNoPhysicalDevice;
+    var devs: [16]vk.PhysicalDevice = @splat(null);
+    var cap: u32 = @min(dev_count, @as(u32, devs.len));
+    const enum_rc = enum_devs(inst, &cap, &devs);
+    if ((enum_rc != .success and enum_rc != .incomplete) or cap == 0) return error.VkNoPhysicalDevice;
+    var phys: vk.PhysicalDevice = devs[0];
+    if (ldr.vkGetPhysicalDeviceProperties) |get_props| {
+        var best_score: u32 = 0;
+        for (0..cap) |di| {
+            const cand = devs[di] orelse continue;
+            var props = vk.PhysicalDeviceProperties{};
+            get_props(cand, &props);
+            const score = @import("../vk/vendor.zig").scorePhysicalDevice(
+                props.vendorID,
+                props.deviceID,
+                props.apiVersion,
+                @enumFromInt(@intFromEnum(props.deviceType)),
+            );
+            if (phys == null or score > best_score) {
+                phys = cand;
+                best_score = score;
+            }
+        }
+    }
+    if (phys == null) return error.VkNoPhysicalDevice;
 
     var mem_props = vk.PhysicalDeviceMemoryProperties{};
     get_mem_props(phys, &mem_props);

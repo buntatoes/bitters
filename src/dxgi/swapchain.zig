@@ -24,6 +24,25 @@ const win_k32 = if (builtin.os.tag == .windows) struct {
     extern "kernel32" fn GetProcAddress(mod: *anyopaque, name: [*:0]const u8) callconv(win_cc) ?*anyopaque;
 } else struct {};
 
+const PfnIsWindow = *const fn (*anyopaque) callconv(win_cc) i32;
+var g_is_window_probed: bool = false;
+var g_is_window_fn: ?PfnIsWindow = null;
+
+fn isWindowValid(hwnd: ?*anyopaque) bool {
+    if (builtin.os.tag != .windows) return true;
+    const hw = hwnd orelse return true;
+    if (!g_is_window_probed) {
+        g_is_window_probed = true;
+        if (win_k32.LoadLibraryA("user32.dll")) |u32_mod| {
+            if (win_k32.GetProcAddress(u32_mod, "IsWindow")) |p| {
+                g_is_window_fn = @ptrCast(@alignCast(p));
+            }
+        }
+    }
+    if (g_is_window_fn) |f| return f(hw) != 0;
+    return true;
+}
+
 fn queryWindowClientSize(hwnd: ?*anyopaque) ?struct { w: u32, h: u32 } {
     if (builtin.os.tag != .windows) return null;
     const hw = hwnd orelse return null;
@@ -870,6 +889,12 @@ pub const SwapChain = extern struct {
         const flags = present_hook.flags;
         const want_tearing = ((flags & dxgi.DXGI_PRESENT_ALLOW_TEARING) != 0) or ((self.desc1.Flags & dxgi.DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING) != 0);
 
+        if (self.hwnd != null and !isWindowValid(self.hwnd)) {
+            self.current_image_index = (self.current_image_index + 1) % @max(self.desc1.BufferCount, 1);
+            self.present_count +%= 1;
+            return HResult.S_OK;
+        }
+
         if (self.vk_loader_ptr) |loader| {
             if (self.vk_device != null and self.vk_queue != null and self.vk_swapchain != vk.NULL_HANDLE) {
                 const sync_changed = (sync_interval == 0) != (self.current_sync_interval == 0);
@@ -898,9 +923,16 @@ pub const SwapChain = extern struct {
                 var img_idx: u32 = self.current_image_index;
                 var acq_suboptimal = false;
                 if (loader.vkAcquireNextImageKHR) |acq| {
-                    const acq_res = acq(self.vk_device, self.vk_swapchain, std.math.maxInt(u64), acq_sem, vk.NULL_HANDLE, &img_idx);
+                    // Use a bounded 100ms timeout so unmapped/closing Wayland/XWayland surfaces
+                    // never deadlock render threads during application shutdown.
+                    const acq_res = acq(self.vk_device, self.vk_swapchain, 100_000_000, acq_sem, vk.NULL_HANDLE, &img_idx);
                     if (acq_res == .error_out_of_date_khr) {
                         self.recreateVkSwapchain(sync_interval, want_tearing);
+                        self.present_count +%= 1;
+                        return HResult.S_OK;
+                    }
+                    if (acq_res == .timeout or acq_res == .not_ready or acq_res == .error_surface_lost_khr) {
+                        self.current_image_index = (self.current_image_index + 1) % @max(self.image_count, 1);
                         self.present_count +%= 1;
                         return HResult.S_OK;
                     }
@@ -962,6 +994,7 @@ pub const SwapChain = extern struct {
         if (self.present_flush_cb) |cb| {
             cb(self.present_flush_ctx, self.backbuffer_unk);
         }
+        self.current_image_index = (self.current_image_index + 1) % @max(self.desc1.BufferCount, 1);
         self.present_count +%= 1;
         return HResult.S_OK;
     }

@@ -12,6 +12,7 @@ const builtin = @import("builtin");
 const abi = @import("../com/abi.zig");
 const vk = @import("../vk/types.zig");
 const vk_loader = @import("../vk/loader.zig");
+const vk_vendor = @import("../vk/vendor.zig");
 const dxgi = @import("../dxgi/types.zig");
 const dxbc = @import("../shader/dxbc.zig");
 const dxil = @import("../shader/dxil.zig");
@@ -302,17 +303,36 @@ const VulkanContext = struct {
 
         var pd_count: u32 = 0;
         if (enum_pd(ctx.instance, &pd_count, null) != .success or pd_count == 0) return ctx;
-        var pds: [8]vk.PhysicalDevice = @splat(null);
-        var cap: u32 = @min(pd_count, 8);
-        if (enum_pd(ctx.instance, &cap, &pds) != .success or cap == 0) return ctx;
-        ctx.phys_dev = pds[0];
+        var pds: [16]vk.PhysicalDevice = @splat(null);
+        var cap: u32 = @min(pd_count, @as(u32, pds.len));
+        const pd_rc = enum_pd(ctx.instance, &cap, &pds);
+        if ((pd_rc != .success and pd_rc != .incomplete) or cap == 0) return ctx;
 
+        var best_pd: vk.PhysicalDevice = pds[0];
+        var best_score: u32 = 0;
+        var best_props = vk.PhysicalDeviceProperties{};
         if (ldr.vkGetPhysicalDeviceProperties) |f| {
-            var props = vk.PhysicalDeviceProperties{};
-            f(ctx.phys_dev, &props);
-            ctx.vendor_id = props.vendorID;
-            ctx.device_id = props.deviceID;
+            for (0..cap) |di| {
+                const cand = pds[di] orelse continue;
+                var props = vk.PhysicalDeviceProperties{};
+                f(cand, &props);
+                const score = vk_vendor.scorePhysicalDevice(
+                    props.vendorID,
+                    props.deviceID,
+                    props.apiVersion,
+                    @enumFromInt(@intFromEnum(props.deviceType)),
+                );
+                if (best_pd == null or score > best_score) {
+                    best_pd = cand;
+                    best_score = score;
+                    best_props = props;
+                }
+            }
+            ctx.vendor_id = best_props.vendorID;
+            ctx.device_id = best_props.deviceID;
         }
+        ctx.phys_dev = best_pd;
+        if (ctx.phys_dev == null) return ctx;
         if (ldr.vkGetPhysicalDeviceMemoryProperties) |f| {
             f(ctx.phys_dev, &ctx.mem_props);
         }

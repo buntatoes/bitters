@@ -135,12 +135,25 @@ pub const ResourceTag = enum(u32) {
     texture3d = 3,
 };
 
+pub const MAX_BUFFER_BACKINGS: usize = 16;
+
+pub const BufferBacking = extern struct {
+    vk_buffer: vk.Buffer = vk.NULL_HANDLE,
+    vk_mem: vk.DeviceMemory = vk.NULL_HANDLE,
+    vk_mapped: ?[*]u8 = null,
+    vk_capacity: u64 = 0,
+    last_use_epoch: u64 = 0,
+};
+
+pub var g_buffer_release_hook: ?*const fn (*Buffer) void = null;
+
 pub const Buffer = extern struct {
     lpVtbl: *const ID3D11BufferVtbl = &buffer_vtbl,
     tag: ResourceTag = .buffer,
     refs: abi.ComRefCount = .{},
     desc: d3d.D3D11_BUFFER_DESC = .{},
     eviction_priority: u32 = 0,
+    owner_gpu_id: u32 = 0,
     vk_buffer: vk.Buffer = vk.NULL_HANDLE,
     vk_mem: vk.DeviceMemory = vk.NULL_HANDLE,
     vk_mapped: ?[*]u8 = null,
@@ -149,6 +162,17 @@ pub const Buffer = extern struct {
     ring_epoch: u64 = 0,
     ring_offset: u64 = 0,
     ring_len: u64 = 0,
+    active_vk_buf: vk.Buffer = vk.NULL_HANDLE,
+    active_vk_offset: u64 = 0,
+    active_vk_mapped: ?[*]u8 = null,
+    active_vk_cap: u64 = 0,
+    active_ring_epoch: u64 = 0,
+    backings: [MAX_BUFFER_BACKINGS]BufferBacking = @splat(.{}),
+    backing_count: u8 = 0,
+    active_backing_idx: i8 = -1,
+    active_is_ring: bool = false,
+    direct_mapped: bool = false,
+    last_map_type: d3d.D3D11_MAP = .WRITE_DISCARD,
     gpu_dirty: bool = true,
     vk_stale: bool = true,
     data_ptr: ?[*]u8 = null,
@@ -181,6 +205,16 @@ pub const Buffer = extern struct {
         return &.{};
     }
 
+    pub fn cpuReadableSlice(self: *Buffer) []u8 {
+        if (self.direct_mapped) {
+            if (self.active_vk_mapped) |m| {
+                const len = @min(self.data_len, @as(usize, @intCast(self.active_vk_cap)));
+                return m[0..len];
+            }
+        }
+        return self.slice();
+    }
+
     fn fromOpaque(p: *anyopaque) *Buffer {
         return @ptrCast(@alignCast(p));
     }
@@ -202,6 +236,7 @@ pub const Buffer = extern struct {
         const self = fromOpaque(self_raw);
         const rem = self.refs.release();
         if (rem == 0) {
+            if (g_buffer_release_hook) |hook| hook(self);
             if (self.data_ptr) |p| std.heap.page_allocator.free(p[0..self.data_len]);
             std.heap.page_allocator.destroy(self);
         }

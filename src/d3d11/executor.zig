@@ -15,17 +15,20 @@ const ir = @import("../shader/ir.zig");
 const d3d = @import("types.zig");
 const res = @import("resources.zig");
 const trace = @import("trace.zig");
+const game_fixes = @import("../game_fixes.zig");
 
 pub const MAX_BOUND_VBS = 16;
 pub const MAX_BOUND_CBS = 14;
 pub const MAX_BOUND_SRVS = 16;
 pub const MAX_BOUND_RTVS = 8;
-const MAX_DRAWS_PER_BATCH: u32 = 16384;
-const DESCRIPTOR_POOL_MAX_SETS: u32 = 16384;
+const FRAMES_IN_FLIGHT: usize = 2;
+const MAX_DRAWS_PER_BATCH: u32 = 65536;
+const DESCRIPTOR_POOL_MAX_SETS: u32 = 32768;
+const MAX_DESCS: usize = MAX_BOUND_CBS * 2 + MAX_BOUND_SRVS * 4;
 const DYNAMIC_RING_SIZE: u64 = 64 * 1024 * 1024;
 const DYNAMIC_RING_FALLBACK_SIZE: u64 = 16 * 1024 * 1024;
 const DYNAMIC_RING_ALIGN: u64 = 256;
-const DYNAMIC_RING_HEADROOM: u64 = 4 * 1024 * 1024;
+const DYNAMIC_RING_HEADROOM: u64 = 1 * 1024 * 1024;
 
 pub const DrawState = struct {
     indexed: bool = false,
@@ -169,8 +172,135 @@ fn findMemoryType(props: *const vk.PhysicalDeviceMemoryProperties, type_bits: u3
 const TempBuffer = struct {
     buf: vk.Buffer = vk.NULL_HANDLE,
     mem: vk.DeviceMemory = vk.NULL_HANDLE,
+    mapped: ?[*]u8 = null,
     size: u64 = 0,
 };
+
+const RetiredBuffer = struct {
+    buf: vk.Buffer = vk.NULL_HANDLE,
+    mem: vk.DeviceMemory = vk.NULL_HANDLE,
+    was_mapped: bool = false,
+    last_use_epoch: u64 = 0,
+};
+
+const FrameSlot = struct {
+    cmd: vk.CommandBuffer = null,
+    fence: vk.Fence = vk.NULL_HANDLE,
+    desc_pool: vk.DescriptorPool = vk.NULL_HANDLE,
+    desc_sets_used: u32 = 0,
+    ring_buf: vk.Buffer = vk.NULL_HANDLE,
+    ring_mem: vk.DeviceMemory = vk.NULL_HANDLE,
+    ring_mapped: ?[*]u8 = null,
+    ring_size: u64 = 0,
+    ring_offset: u64 = 0,
+    submitted: bool = false,
+    has_recorded: bool = false,
+    epoch: u64 = 0,
+    deferred_staging: std.ArrayListUnmanaged(TempBuffer) = .empty,
+};
+
+const DescBindingSig = struct {
+    binding: u32 = 0,
+    dtype: vk.DescriptorType = .uniform_buffer,
+    h0: u64 = 0,
+    v1: u64 = 0,
+    v2: u64 = 0,
+};
+
+const PassBoundState = struct {
+    valid_vp: bool = false,
+    vp: vk.Viewport = .{},
+    valid_sc: bool = false,
+    sc: vk.Rect2D = .{},
+    valid_blend: bool = false,
+    blend_factor: [4]f32 = .{ 0, 0, 0, 0 },
+    valid_stencil: bool = false,
+    stencil_ref: u32 = 0,
+    vb_bufs: [MAX_BOUND_VBS]vk.Buffer = @splat(vk.NULL_HANDLE),
+    vb_offs: [MAX_BOUND_VBS]u64 = @splat(0),
+    valid_ib: bool = false,
+    ib_buf: vk.Buffer = vk.NULL_HANDLE,
+    ib_off: u64 = 0,
+    ib_type: vk.IndexType = .uint16,
+    dset_layout: vk.PipelineLayout = vk.NULL_HANDLE,
+    dset_handle: vk.DescriptorSet = vk.NULL_HANDLE,
+    dset_count: u32 = 0,
+    dset_sigs: [MAX_DESCS]DescBindingSig = @splat(.{}),
+
+    fn reset(self: *PassBoundState) void {
+        self.valid_vp = false;
+        self.valid_sc = false;
+        self.valid_blend = false;
+        self.valid_stencil = false;
+        self.vb_bufs = @splat(vk.NULL_HANDLE);
+        self.vb_offs = @splat(0);
+        self.valid_ib = false;
+        self.ib_buf = vk.NULL_HANDLE;
+        self.dset_layout = vk.NULL_HANDLE;
+        self.dset_handle = vk.NULL_HANDLE;
+        self.dset_count = 0;
+    }
+};
+
+const MAX_GPU_DEVICES: usize = 16;
+const GpuDeviceEntry = struct {
+    id: u32 = 0,
+    dev: ?*GpuDevice = null,
+};
+var g_gpu_reg_lock: std.atomic.Value(u8) = std.atomic.Value(u8).init(0);
+var g_gpu_devices: [MAX_GPU_DEVICES]GpuDeviceEntry = @splat(.{});
+var g_next_gpu_id: u32 = 1;
+
+fn lockGpuReg() void {
+    while (g_gpu_reg_lock.cmpxchgWeak(0, 1, .acquire, .monotonic) != null) {
+        std.atomic.spinLoopHint();
+    }
+}
+fn unlockGpuReg() void {
+    g_gpu_reg_lock.store(0, .release);
+}
+
+fn registerGpuDevice(gpu: *GpuDevice) u32 {
+    lockGpuReg();
+    defer unlockGpuReg();
+    const id = g_next_gpu_id;
+    g_next_gpu_id +%= 1;
+    if (g_next_gpu_id == 0) g_next_gpu_id = 1;
+    for (&g_gpu_devices) |*entry| {
+        if (entry.dev == null) {
+            entry.* = .{ .id = id, .dev = gpu };
+            break;
+        }
+    }
+    return id;
+}
+
+fn unregisterGpuDevice(id: u32) void {
+    if (id == 0) return;
+    lockGpuReg();
+    defer unlockGpuReg();
+    for (&g_gpu_devices) |*entry| {
+        if (entry.id == id) {
+            entry.* = .{};
+            break;
+        }
+    }
+}
+
+fn onBufferReleased(buf: *res.Buffer) void {
+    const owner_id = buf.owner_gpu_id;
+    if (owner_id == 0) return;
+    lockGpuReg();
+    defer unlockGpuReg();
+    for (g_gpu_devices) |entry| {
+        if (entry.id == owner_id) {
+            if (entry.dev) |gpu| {
+                gpu.enqueueRetiredBuffer(buf);
+            }
+            return;
+        }
+    }
+}
 
 const CachedPipeline = struct {
     dsl: vk.DescriptorSetLayout = vk.NULL_HANDLE,
@@ -259,28 +389,25 @@ pub const GpuDevice = struct {
     queue: vk.Queue = null,
     queue_family: u32 = 0,
     wsi_enabled: bool = false,
+    gpu_id: u32 = 0,
     cmd_pool: vk.CommandPool = vk.NULL_HANDLE,
     frame_cmd: vk.CommandBuffer = null,
-    fence: vk.Fence = vk.NULL_HANDLE,
-    desc_pool: vk.DescriptorPool = vk.NULL_HANDLE,
-    desc_sets_used: u32 = 0,
     default_sampler: vk.Sampler = vk.NULL_HANDLE,
     vendor_profile: ?vk_vendor.VendorProfile = null,
 
-    // Persistent dynamic upload ring buffer (eliminates mid-frame GPU stalls on Map/UpdateSubresource)
-    ring_buf: vk.Buffer = vk.NULL_HANDLE,
-    ring_mem: vk.DeviceMemory = vk.NULL_HANDLE,
-    ring_mapped: ?[*]u8 = null,
-    ring_size: u64 = 0,
-    ring_offset: u64 = 0,
+    // Double-buffered frame submission slots (each owns cmd, fence, descriptor pool, dynamic ring, staging)
+    slots: [FRAMES_IN_FLIGHT]FrameSlot = @splat(.{}),
+    cur_slot: usize = 0,
 
     // Frame batching state
     frame_active: bool = false,
-    frame_submitted: bool = false,
     submit_epoch: u64 = 1,
     pending_draws: u32 = 0,
     frame_tracker: barriers.BarrierTracker,
-    deferred_staging: std.ArrayListUnmanaged(TempBuffer) = .empty,
+
+    // Deferred destruction queue for released D3D11 Buffer Vulkan backings
+    retired_lock: std.atomic.Value(u8) = std.atomic.Value(u8).init(0),
+    retired_buffers: std.ArrayListUnmanaged(RetiredBuffer) = .empty,
 
     // Active Dynamic Rendering pass coalescing state (keeps vkCmdBeginRendering open across draws sharing RTV/DSV)
     rendering_active: bool = false,
@@ -293,6 +420,7 @@ pub const GpuDevice = struct {
     active_render_w: u32 = 0,
     active_render_h: u32 = 0,
     active_pipeline: vk.Pipeline = vk.NULL_HANDLE,
+    pass_state: PassBoundState = .{},
 
     // Pipeline cache keyed by combined shader + state + binding-mask hash
     pipeline_cache: std.AutoHashMapUnmanaged(u64, CachedPipeline) = .{},
@@ -302,6 +430,7 @@ pub const GpuDevice = struct {
     total_flushes: u64 = 0,
     pipeline_cache_hits: u64 = 0,
     pipeline_cache_misses: u64 = 0,
+    desc_dedup_hits: u64 = 0,
 
     pub fn create() ?*GpuDevice {
         var ldr = vk_loader.Loader.loadSystem() orelse return null;
@@ -344,28 +473,79 @@ pub const GpuDevice = struct {
         ldr.loadInstanceFns(self.instance);
         self.loader = ldr;
 
-        var dev_count: u32 = 1;
-        if (enum_devs(self.instance, &dev_count, @ptrCast(&self.phys_dev)) != .success or self.phys_dev == null) {
+        var dev_count: u32 = 0;
+        if (enum_devs(self.instance, &dev_count, null) != .success or dev_count == 0) {
+            self.destroy();
+            return null;
+        }
+        var phys_devs: [16]vk.PhysicalDevice = @splat(null);
+        var cap: u32 = @min(dev_count, @as(u32, phys_devs.len));
+        const enum_rc = enum_devs(self.instance, &cap, &phys_devs);
+        if ((enum_rc != .success and enum_rc != .incomplete) or cap == 0) {
+            self.destroy();
+            return null;
+        }
+
+        // Select the highest-scoring physical device across hybrid/multi-GPU hosts
+        // (discrete AMD/NVIDIA/Intel > integrated AMD/Intel > virtual > CPU llvmpipe).
+        var best_dev: vk.PhysicalDevice = phys_devs[0];
+        var best_score: u32 = 0;
+        var best_props = vk.PhysicalDeviceProperties{};
+        if (ldr.vkGetPhysicalDeviceProperties) |get_props| {
+            for (0..cap) |di| {
+                const cand = phys_devs[di] orelse continue;
+                var props = vk.PhysicalDeviceProperties{};
+                get_props(cand, &props);
+                const score = vk_vendor.scorePhysicalDevice(
+                    props.vendorID,
+                    props.deviceID,
+                    props.apiVersion,
+                    @enumFromInt(@intFromEnum(props.deviceType)),
+                );
+                if (best_dev == null or score > best_score) {
+                    best_dev = cand;
+                    best_score = score;
+                    best_props = props;
+                }
+            }
+        }
+        self.phys_dev = best_dev;
+        if (self.phys_dev == null) {
             self.destroy();
             return null;
         }
         get_mem_props(self.phys_dev, &self.mem_props);
 
-        if (ldr.vkGetPhysicalDeviceProperties) |get_props| {
-            var props = vk.PhysicalDeviceProperties{};
-            get_props(self.phys_dev, &props);
+        if (ldr.vkGetPhysicalDeviceProperties != null) {
             self.vendor_profile = vk_vendor.computeProfile(
-                props.vendorID,
-                props.deviceID,
-                props.apiVersion,
-                @enumFromInt(@intFromEnum(props.deviceType)),
+                best_props.vendorID,
+                best_props.deviceID,
+                best_props.apiVersion,
+                @enumFromInt(@intFromEnum(best_props.deviceType)),
                 self.mem_props,
             );
         }
 
+        var gfx_qfamily: u32 = 0;
+        if (ldr.vkGetPhysicalDeviceQueueFamilyProperties) |get_qfp| {
+            var qf_count: u32 = 0;
+            get_qfp(self.phys_dev, &qf_count, null);
+            if (qf_count > 0) {
+                var qfs: [16]vk.QueueFamilyProperties = @splat(.{});
+                var qcap: u32 = @min(qf_count, @as(u32, qfs.len));
+                get_qfp(self.phys_dev, &qcap, &qfs);
+                for (0..qcap) |qi| {
+                    if ((qfs[qi].queueFlags & vk.QueueFlags.GRAPHICS) != 0) {
+                        gfx_qfamily = @intCast(qi);
+                        break;
+                    }
+                }
+            }
+        }
+
         const prio = [_]f32{1.0};
         const qci = [_]vk.DeviceQueueCreateInfo{.{
-            .queueFamilyIndex = 0,
+            .queueFamilyIndex = gfx_qfamily,
             .queueCount = 1,
             .pQueuePriorities = &prio,
         }};
@@ -399,45 +579,120 @@ pub const GpuDevice = struct {
                 return null;
             }
         }
-        get_q(self.dev, 0, 0, &self.queue);
+        get_q(self.dev, gfx_qfamily, 0, &self.queue);
 
         const cpci = vk.CommandPoolCreateInfo{
             .flags = 2, // RESET_COMMAND_BUFFER_BIT
-            .queueFamilyIndex = 0,
+            .queueFamilyIndex = gfx_qfamily,
         };
         if (create_cp(self.dev, &cpci, null, &self.cmd_pool) != .success) {
             self.destroy();
             return null;
         }
 
-        const cbai = vk.CommandBufferAllocateInfo{ .commandPool = self.cmd_pool, .commandBufferCount = 1 };
-        if (alloc_cb(self.dev, &cbai, @ptrCast(&self.frame_cmd)) != .success or self.frame_cmd == null) {
-            self.destroy();
-            return null;
+        for (0..FRAMES_IN_FLIGHT) |si| {
+            const cbai = vk.CommandBufferAllocateInfo{ .commandPool = self.cmd_pool, .commandBufferCount = 1 };
+            if (alloc_cb(self.dev, &cbai, @ptrCast(&self.slots[si].cmd)) != .success or self.slots[si].cmd == null) {
+                self.destroy();
+                return null;
+            }
+            const fci = vk.FenceCreateInfo{};
+            if (create_fence(self.dev, &fci, null, &self.slots[si].fence) != .success) {
+                self.destroy();
+                return null;
+            }
+            if (!self.createDescriptorPoolForSlot(si)) {
+                self.destroy();
+                return null;
+            }
+            self.initDynamicRingForSlot(si);
         }
-
-        const fci = vk.FenceCreateInfo{};
-        if (create_fence(self.dev, &fci, null, &self.fence) != .success) {
-            self.destroy();
-            return null;
-        }
-
-        if (!self.createDescriptorPool()) {
-            self.destroy();
-            return null;
-        }
+        self.cur_slot = 0;
+        self.frame_cmd = self.slots[0].cmd;
 
         if (self.loader.vkCreateSampler) |cs| {
             const sci = vk.SamplerCreateInfo{};
             _ = cs(self.dev, &sci, null, &self.default_sampler);
         }
 
-        self.initDynamicRing();
+        self.gpu_id = registerGpuDevice(self);
+        res.g_buffer_release_hook = &onBufferReleased;
 
         return self;
     }
 
-    fn initDynamicRing(self: *GpuDevice) void {
+    fn activeSlotCount(self: *const GpuDevice) usize {
+        _ = self;
+        const flags = game_fixes.activeFlags();
+        if (flags.force_strict_sync or flags.frames_in_flight <= 1) return 1;
+        return FRAMES_IN_FLIGHT;
+    }
+
+    fn enqueueRetiredBuffer(self: *GpuDevice, buf: *res.Buffer) void {
+        while (self.retired_lock.cmpxchgWeak(0, 1, .acquire, .monotonic) != null) {
+            std.atomic.spinLoopHint();
+        }
+        defer self.retired_lock.store(0, .release);
+
+        if (buf.vk_buffer != vk.NULL_HANDLE or buf.vk_mem != vk.NULL_HANDLE) {
+            self.retired_buffers.append(std.heap.page_allocator, .{
+                .buf = buf.vk_buffer,
+                .mem = buf.vk_mem,
+                .was_mapped = (buf.vk_mapped != null),
+                .last_use_epoch = buf.last_use_epoch,
+            }) catch {};
+            buf.vk_buffer = vk.NULL_HANDLE;
+            buf.vk_mem = vk.NULL_HANDLE;
+            buf.vk_mapped = null;
+        }
+        const n = @min(@as(usize, buf.backing_count), res.MAX_BUFFER_BACKINGS);
+        for (0..n) |i| {
+            const b = &buf.backings[i];
+            if (b.vk_buffer != vk.NULL_HANDLE or b.vk_mem != vk.NULL_HANDLE) {
+                self.retired_buffers.append(std.heap.page_allocator, .{
+                    .buf = b.vk_buffer,
+                    .mem = b.vk_mem,
+                    .was_mapped = (b.vk_mapped != null),
+                    .last_use_epoch = b.last_use_epoch,
+                }) catch {};
+                b.* = .{};
+            }
+        }
+        buf.backing_count = 0;
+        buf.owner_gpu_id = 0;
+    }
+
+    fn drainRetiredBuffers(self: *GpuDevice, force_all: bool) void {
+        const dev = self.dev orelse return;
+        while (self.retired_lock.cmpxchgWeak(0, 1, .acquire, .monotonic) != null) {
+            std.atomic.spinLoopHint();
+        }
+        defer self.retired_lock.store(0, .release);
+        if (self.retired_buffers.items.len == 0) return;
+
+        const oldest = self.oldestActiveEpoch();
+        var i: usize = 0;
+        while (i < self.retired_buffers.items.len) {
+            const item = self.retired_buffers.items[i];
+            if (force_all or item.last_use_epoch < oldest) {
+                if (item.was_mapped and item.mem != vk.NULL_HANDLE) {
+                    if (self.loader.vkUnmapMemory) |um| um(dev, item.mem);
+                }
+                if (item.buf != vk.NULL_HANDLE) {
+                    if (self.loader.vkDestroyBuffer) |db| db(dev, item.buf, null);
+                }
+                if (item.mem != vk.NULL_HANDLE) {
+                    if (self.loader.vkFreeMemory) |fm| fm(dev, item.mem, null);
+                }
+                _ = self.retired_buffers.swapRemove(i);
+            } else {
+                i += 1;
+            }
+        }
+    }
+
+    fn initDynamicRingForSlot(self: *GpuDevice, slot_idx: usize) void {
+        const slot = &self.slots[slot_idx];
         const create_buf = self.loader.vkCreateBuffer orelse return;
         const get_req = self.loader.vkGetBufferMemoryRequirements orelse return;
         const alloc_mem = self.loader.vkAllocateMemory orelse return;
@@ -480,16 +735,17 @@ pub const GpuDevice = struct {
                 if (self.loader.vkFreeMemory) |fm| fm(self.dev, mem, null);
                 continue;
             }
-            self.ring_buf = buf;
-            self.ring_mem = mem;
-            self.ring_mapped = @ptrCast(mapped.?);
-            self.ring_size = try_sz;
-            self.ring_offset = 0;
+            slot.ring_buf = buf;
+            slot.ring_mem = mem;
+            slot.ring_mapped = @ptrCast(mapped.?);
+            slot.ring_size = try_sz;
+            slot.ring_offset = 0;
             return;
         }
     }
 
-    fn createDescriptorPool(self: *GpuDevice) bool {
+    fn createDescriptorPoolForSlot(self: *GpuDevice, slot_idx: usize) bool {
+        const slot = &self.slots[slot_idx];
         const create_dp = self.loader.vkCreateDescriptorPool orelse return false;
         const pool_sizes = [_]vk.DescriptorPoolSize{
             .{ .type = .uniform_buffer, .descriptorCount = DESCRIPTOR_POOL_MAX_SETS * 16 },
@@ -502,28 +758,43 @@ pub const GpuDevice = struct {
             .poolSizeCount = pool_sizes.len,
             .pPoolSizes = &pool_sizes,
         };
-        if (create_dp(self.dev, &dpci, null, &self.desc_pool) != .success) return false;
-        self.desc_sets_used = 0;
+        if (create_dp(self.dev, &dpci, null, &slot.desc_pool) != .success) return false;
+        slot.desc_sets_used = 0;
         return true;
     }
 
     pub fn destroy(self: *GpuDevice) void {
+        unregisterGpuDevice(self.gpu_id);
+        self.gpu_id = 0;
         if (self.frame_active) self.flushFrame();
-        self.waitSubmittedFrame();
+        self.waitAllSubmittedFrames();
         if (self.dev) |dev| {
             if (self.loader.vkDeviceWaitIdle) |wait| _ = wait(dev);
-            self.reclaimDeferredStaging();
-            if (self.ring_mapped != null and self.ring_mem != vk.NULL_HANDLE) {
-                if (self.loader.vkUnmapMemory) |um| um(dev, self.ring_mem);
-                self.ring_mapped = null;
-            }
-            if (self.ring_buf != vk.NULL_HANDLE) {
-                if (self.loader.vkDestroyBuffer) |d| d(dev, self.ring_buf, null);
-                self.ring_buf = vk.NULL_HANDLE;
-            }
-            if (self.ring_mem != vk.NULL_HANDLE) {
-                if (self.loader.vkFreeMemory) |f| f(dev, self.ring_mem, null);
-                self.ring_mem = vk.NULL_HANDLE;
+            self.drainRetiredBuffers(true);
+            for (0..FRAMES_IN_FLIGHT) |si| {
+                self.reclaimDeferredStagingForSlot(si);
+                const slot = &self.slots[si];
+                if (slot.ring_mapped != null and slot.ring_mem != vk.NULL_HANDLE) {
+                    if (self.loader.vkUnmapMemory) |um| um(dev, slot.ring_mem);
+                    slot.ring_mapped = null;
+                }
+                if (slot.ring_buf != vk.NULL_HANDLE) {
+                    if (self.loader.vkDestroyBuffer) |d| d(dev, slot.ring_buf, null);
+                    slot.ring_buf = vk.NULL_HANDLE;
+                }
+                if (slot.ring_mem != vk.NULL_HANDLE) {
+                    if (self.loader.vkFreeMemory) |f| f(dev, slot.ring_mem, null);
+                    slot.ring_mem = vk.NULL_HANDLE;
+                }
+                if (slot.desc_pool != vk.NULL_HANDLE) {
+                    if (self.loader.vkDestroyDescriptorPool) |d| d(dev, slot.desc_pool, null);
+                    slot.desc_pool = vk.NULL_HANDLE;
+                }
+                if (slot.fence != vk.NULL_HANDLE) {
+                    if (self.loader.vkDestroyFence) |d| d(dev, slot.fence, null);
+                    slot.fence = vk.NULL_HANDLE;
+                }
+                slot.deferred_staging.deinit(std.heap.page_allocator);
             }
 
             var it = self.pipeline_cache.valueIterator();
@@ -543,30 +814,29 @@ pub const GpuDevice = struct {
             if (self.default_sampler != vk.NULL_HANDLE) {
                 if (self.loader.vkDestroySampler) |d| d(dev, self.default_sampler, null);
             }
-            if (self.desc_pool != vk.NULL_HANDLE) {
-                if (self.loader.vkDestroyDescriptorPool) |d| d(dev, self.desc_pool, null);
-            }
-            if (self.fence != vk.NULL_HANDLE) {
-                if (self.loader.vkDestroyFence) |d| d(dev, self.fence, null);
-            }
             if (self.cmd_pool != vk.NULL_HANDLE) {
                 if (self.loader.vkDestroyCommandPool) |d| d(dev, self.cmd_pool, null);
             }
             if (self.loader.vkDestroyDevice) |d| d(dev, null);
+        } else {
+            for (0..FRAMES_IN_FLIGHT) |si| {
+                self.slots[si].deferred_staging.deinit(std.heap.page_allocator);
+            }
         }
         if (self.instance) |inst| {
             if (self.loader.vkDestroyInstance) |d| d(inst, null);
         }
-        self.deferred_staging.deinit(std.heap.page_allocator);
+        self.retired_buffers.deinit(std.heap.page_allocator);
         self.frame_tracker.deinit();
         std.heap.page_allocator.destroy(self);
     }
 
-    fn reclaimDeferredStaging(self: *GpuDevice) void {
-        for (self.deferred_staging.items) |*tb| {
+    fn reclaimDeferredStagingForSlot(self: *GpuDevice, slot_idx: usize) void {
+        const slot = &self.slots[slot_idx];
+        for (slot.deferred_staging.items) |*tb| {
             self.destroyTempBuffer(tb);
         }
-        self.deferred_staging.clearRetainingCapacity();
+        slot.deferred_staging.clearRetainingCapacity();
     }
 
     fn createHostBuffer(self: *GpuDevice, usage: u32, data: ?[]const u8, min_size: u64) !TempBuffer {
@@ -605,6 +875,10 @@ pub const GpuDevice = struct {
     }
 
     fn destroyTempBuffer(self: *GpuDevice, tb: *TempBuffer) void {
+        if (tb.mapped != null and tb.mem != vk.NULL_HANDLE) {
+            if (self.loader.vkUnmapMemory) |um| um(self.dev, tb.mem);
+            tb.mapped = null;
+        }
         if (tb.buf != vk.NULL_HANDLE) {
             if (self.loader.vkDestroyBuffer) |d| d(self.dev, tb.buf, null);
             tb.buf = vk.NULL_HANDLE;
@@ -615,43 +889,204 @@ pub const GpuDevice = struct {
         }
     }
 
+    fn allocPersistentBacking(self: *GpuDevice, size: u64) !res.BufferBacking {
+        const create_buf = self.loader.vkCreateBuffer orelse return error.MissingVulkanFn;
+        const get_req = self.loader.vkGetBufferMemoryRequirements orelse return error.MissingVulkanFn;
+        const alloc_mem = self.loader.vkAllocateMemory orelse return error.MissingVulkanFn;
+        const bind_buf = self.loader.vkBindBufferMemory orelse return error.MissingVulkanFn;
+        const map_mem = self.loader.vkMapMemory orelse return error.MissingVulkanFn;
+
+        const all_usage = vk.BufferUsageFlags.VERTEX_BUFFER |
+            vk.BufferUsageFlags.INDEX_BUFFER |
+            vk.BufferUsageFlags.UNIFORM_BUFFER |
+            vk.BufferUsageFlags.STORAGE_BUFFER |
+            vk.BufferUsageFlags.TRANSFER_SRC |
+            vk.BufferUsageFlags.TRANSFER_DST;
+
+        var vk_buf: vk.Buffer = vk.NULL_HANDLE;
+        const bci = vk.BufferCreateInfo{ .size = size, .usage = all_usage };
+        if (create_buf(self.dev, &bci, null, &vk_buf) != .success) return error.VkBufferFailed;
+        errdefer if (self.loader.vkDestroyBuffer) |db| db(self.dev, vk_buf, null);
+
+        var req = vk.MemoryRequirements{};
+        get_req(self.dev, vk_buf, &req);
+        const host_flags = vk.MemoryPropertyFlags.HOST_VISIBLE | vk.MemoryPropertyFlags.HOST_COHERENT;
+        const mt = findMemoryType(&self.mem_props, req.memoryTypeBits, host_flags) orelse return error.NoHostMemory;
+        var vk_mem: vk.DeviceMemory = vk.NULL_HANDLE;
+        const mai = vk.MemoryAllocateInfo{ .allocationSize = req.size, .memoryTypeIndex = mt };
+        if (alloc_mem(self.dev, &mai, null, &vk_mem) != .success) return error.VkAllocFailed;
+        errdefer if (self.loader.vkFreeMemory) |fm| fm(self.dev, vk_mem, null);
+
+        if (bind_buf(self.dev, vk_buf, vk_mem, 0) != .success) return error.VkBindFailed;
+        var mapped: ?*anyopaque = null;
+        if (map_mem(self.dev, vk_mem, 0, size, 0, &mapped) != .success or mapped == null) return error.VkMapFailed;
+
+        return .{
+            .vk_buffer = vk_buf,
+            .vk_mem = vk_mem,
+            .vk_mapped = @ptrCast(mapped.?),
+            .vk_capacity = size,
+            .last_use_epoch = 0,
+        };
+    }
+
+    /// Directly maps a D3D11_USAGE_DYNAMIC buffer into a persistently-mapped host-coherent
+    /// Vulkan backing, eliminating full-buffer copies on WRITE_NO_OVERWRITE and mid-frame
+    /// fence stalls on WRITE_DISCARD. Returns null when all persistent backings are still
+    /// referenced by in-flight GPU work so the caller falls back safely to the CPU backing
+    /// and draw-time ring upload path.
+    pub fn mapBufferForCpu(self: *GpuDevice, buf: *res.Buffer, map_type: d3d.D3D11_MAP) ?[*]u8 {
+        if (!game_fixes.activeFlags().direct_dynamic_map) return null;
+        if (map_type != .WRITE_DISCARD and map_type != .WRITE_NO_OVERWRITE) return null;
+        const needed: u64 = @max(@as(u64, buf.desc.ByteWidth), 16);
+
+        if (map_type == .WRITE_NO_OVERWRITE) {
+            if (buf.direct_mapped and !buf.active_is_ring and buf.active_vk_mapped != null and buf.active_vk_cap >= needed) {
+                buf.last_map_type = map_type;
+                buf.gpu_dirty = false;
+                buf.vk_stale = false;
+                return buf.active_vk_mapped;
+            }
+            // First map or promotion after a CPU-backed write: select an idle persistent backing
+            // (never overwriting a backing still referenced by in-flight GPU work) and seed it
+            // once with the buffer's current contents.
+            self.pollCompletedSlots();
+            const oldest_active = self.oldestActiveEpoch();
+            const prev_bytes = buf.cpuReadableSlice();
+            const cnt = @min(@as(usize, buf.backing_count), res.MAX_BUFFER_BACKINGS);
+            var chosen_idx: ?usize = null;
+            for (0..cnt) |i| {
+                const cand = &buf.backings[i];
+                if (cand.vk_buffer != vk.NULL_HANDLE and cand.vk_mapped != null and cand.vk_capacity >= needed and cand.last_use_epoch < oldest_active) {
+                    chosen_idx = i;
+                    break;
+                }
+            }
+            const bidx: usize = chosen_idx orelse blk: {
+                if (buf.backing_count >= res.MAX_BUFFER_BACKINGS) {
+                    return null;
+                }
+                const nb = self.allocPersistentBacking(needed) catch return null;
+                const idx: usize = buf.backing_count;
+                buf.backings[idx] = nb;
+                buf.backing_count += 1;
+                buf.owner_gpu_id = self.gpu_id;
+                break :blk idx;
+            };
+            const bk = &buf.backings[bidx];
+            if (bk.vk_mapped) |dst| {
+                const copy_n = @min(prev_bytes.len, @as(usize, @intCast(bk.vk_capacity)));
+                if (copy_n > 0) @memcpy(dst[0..copy_n], prev_bytes[0..copy_n]);
+                if (copy_n < bk.vk_capacity) @memset(dst[copy_n..@intCast(bk.vk_capacity)], 0);
+            }
+            buf.active_vk_buf = bk.vk_buffer;
+            buf.active_vk_offset = 0;
+            buf.active_vk_mapped = bk.vk_mapped;
+            buf.active_vk_cap = bk.vk_capacity;
+            buf.active_backing_idx = @intCast(bidx);
+            buf.active_is_ring = false;
+            buf.direct_mapped = true;
+            buf.last_map_type = map_type;
+            buf.gpu_dirty = false;
+            buf.vk_stale = false;
+            return bk.vk_mapped;
+        }
+
+        // D3D11_MAP_WRITE_DISCARD: poll completed GPU fences non-blockingly and reuse any
+        // backing whose last_use_epoch is strictly older than all in-flight submissions.
+        self.pollCompletedSlots();
+        const oldest_active = self.oldestActiveEpoch();
+        const cnt = @min(@as(usize, buf.backing_count), res.MAX_BUFFER_BACKINGS);
+        for (0..cnt) |i| {
+            const bk = &buf.backings[i];
+            if (bk.vk_buffer != vk.NULL_HANDLE and bk.vk_mapped != null and bk.vk_capacity >= needed and bk.last_use_epoch < oldest_active) {
+                buf.active_vk_buf = bk.vk_buffer;
+                buf.active_vk_offset = 0;
+                buf.active_vk_mapped = bk.vk_mapped;
+                buf.active_vk_cap = bk.vk_capacity;
+                buf.active_backing_idx = @intCast(i);
+                buf.active_is_ring = false;
+                buf.direct_mapped = true;
+                buf.last_map_type = map_type;
+                buf.gpu_dirty = false;
+                buf.vk_stale = false;
+                return bk.vk_mapped;
+            }
+        }
+
+        if (buf.backing_count < res.MAX_BUFFER_BACKINGS) {
+            const nb = self.allocPersistentBacking(needed) catch null;
+            if (nb) |bk_val| {
+                const idx: usize = buf.backing_count;
+                buf.backings[idx] = bk_val;
+                buf.backing_count += 1;
+                buf.owner_gpu_id = self.gpu_id;
+                buf.active_vk_buf = bk_val.vk_buffer;
+                buf.active_vk_offset = 0;
+                buf.active_vk_mapped = bk_val.vk_mapped;
+                buf.active_vk_cap = bk_val.vk_capacity;
+                buf.active_backing_idx = @intCast(idx);
+                buf.active_is_ring = false;
+                buf.direct_mapped = true;
+                buf.last_map_type = map_type;
+                buf.gpu_dirty = false;
+                buf.vk_stale = false;
+                return bk_val.vk_mapped;
+            }
+        }
+
+        // All persistent backings are referenced in active epochs: demote cleanly to the CPU
+        // backing buffer so draw-time resolution uploads via the active frame slot's ring
+        // after any mid-frame flush without losing contents across epochs.
+        buf.direct_mapped = false;
+        buf.active_is_ring = false;
+        return null;
+    }
+
+    pub fn unmapBufferForCpu(_: *GpuDevice, buf: *res.Buffer) void {
+        if (!buf.direct_mapped) {
+            buf.gpu_dirty = true;
+            buf.vk_stale = true;
+            return;
+        }
+        buf.gpu_dirty = false;
+        buf.vk_stale = false;
+    }
+
+    fn enqueueRetiredBufferBacking(self: *GpuDevice, bk: *res.BufferBacking) void {
+        while (self.retired_lock.cmpxchgWeak(0, 1, .acquire, .monotonic) != null) {
+            std.atomic.spinLoopHint();
+        }
+        defer self.retired_lock.store(0, .release);
+        self.retired_buffers.append(std.heap.page_allocator, .{
+            .buf = bk.vk_buffer,
+            .mem = bk.vk_mem,
+            .was_mapped = (bk.vk_mapped != null),
+            .last_use_epoch = bk.last_use_epoch,
+        }) catch {};
+        bk.* = .{};
+    }
+
     /// Ensures a persistent, persistently-mapped host-coherent VkBuffer exists on a D3D11 Buffer.
     fn syncPersistentBuffer(self: *GpuDevice, buf: *res.Buffer) !vk.Buffer {
         const needed: u64 = @max(@as(u64, buf.desc.ByteWidth), 16);
         if (buf.vk_buffer == vk.NULL_HANDLE or buf.vk_capacity < needed) {
-            const create_buf = self.loader.vkCreateBuffer orelse return error.MissingVulkanFn;
-            const get_req = self.loader.vkGetBufferMemoryRequirements orelse return error.MissingVulkanFn;
-            const alloc_mem = self.loader.vkAllocateMemory orelse return error.MissingVulkanFn;
-            const bind_buf = self.loader.vkBindBufferMemory orelse return error.MissingVulkanFn;
-            const map_mem = self.loader.vkMapMemory orelse return error.MissingVulkanFn;
-
-            const all_usage = vk.BufferUsageFlags.VERTEX_BUFFER |
-                vk.BufferUsageFlags.INDEX_BUFFER |
-                vk.BufferUsageFlags.UNIFORM_BUFFER |
-                vk.BufferUsageFlags.STORAGE_BUFFER |
-                vk.BufferUsageFlags.TRANSFER_SRC |
-                vk.BufferUsageFlags.TRANSFER_DST;
-
-            var vk_buf: vk.Buffer = vk.NULL_HANDLE;
-            const bci = vk.BufferCreateInfo{ .size = needed, .usage = all_usage };
-            if (create_buf(self.dev, &bci, null, &vk_buf) != .success) return error.VkBufferFailed;
-
-            var req = vk.MemoryRequirements{};
-            get_req(self.dev, vk_buf, &req);
-            const host_flags = vk.MemoryPropertyFlags.HOST_VISIBLE | vk.MemoryPropertyFlags.HOST_COHERENT;
-            const mt = findMemoryType(&self.mem_props, req.memoryTypeBits, host_flags) orelse return error.NoHostMemory;
-            var vk_mem: vk.DeviceMemory = vk.NULL_HANDLE;
-            const mai = vk.MemoryAllocateInfo{ .allocationSize = req.size, .memoryTypeIndex = mt };
-            if (alloc_mem(self.dev, &mai, null, &vk_mem) != .success) return error.VkAllocFailed;
-            if (bind_buf(self.dev, vk_buf, vk_mem, 0) != .success) return error.VkBindFailed;
-
-            var mapped: ?*anyopaque = null;
-            if (map_mem(self.dev, vk_mem, 0, needed, 0, &mapped) != .success or mapped == null) return error.VkMapFailed;
-
-            buf.vk_buffer = vk_buf;
-            buf.vk_mem = vk_mem;
-            buf.vk_mapped = @ptrCast(mapped.?);
-            buf.vk_capacity = needed;
+            if (buf.vk_buffer != vk.NULL_HANDLE or buf.vk_mem != vk.NULL_HANDLE) {
+                var old = res.BufferBacking{
+                    .vk_buffer = buf.vk_buffer,
+                    .vk_mem = buf.vk_mem,
+                    .vk_mapped = buf.vk_mapped,
+                    .vk_capacity = buf.vk_capacity,
+                    .last_use_epoch = buf.last_use_epoch,
+                };
+                self.enqueueRetiredBufferBacking(&old);
+            }
+            const bk = try self.allocPersistentBacking(needed);
+            buf.vk_buffer = bk.vk_buffer;
+            buf.vk_mem = bk.vk_mem;
+            buf.vk_mapped = bk.vk_mapped;
+            buf.vk_capacity = bk.vk_capacity;
+            buf.owner_gpu_id = self.gpu_id;
             buf.gpu_dirty = true;
             buf.vk_stale = true;
         }
@@ -676,19 +1111,27 @@ pub const GpuDevice = struct {
         buf: vk.Buffer,
         offset: u64,
         size: u64,
+        mapped: [*]u8,
     };
 
+    fn allocRingSliceRaw(self: *GpuDevice, min_size: u64) ?RingSlice {
+        const slot = &self.slots[self.cur_slot];
+        const mapped = slot.ring_mapped orelse return null;
+        if (slot.ring_buf == vk.NULL_HANDLE or slot.ring_size == 0) return null;
+        const size: u64 = @max(min_size, 16);
+        const aligned_off = (slot.ring_offset + (DYNAMIC_RING_ALIGN - 1)) & ~(DYNAMIC_RING_ALIGN - 1);
+        if (aligned_off + size > slot.ring_size) return null;
+        slot.ring_offset = aligned_off + size;
+        return .{ .buf = slot.ring_buf, .offset = aligned_off, .size = size, .mapped = mapped + @as(usize, @intCast(aligned_off)) };
+    }
+
     fn allocRingSlice(self: *GpuDevice, data: []const u8, min_size: u64) ?RingSlice {
-        const mapped = self.ring_mapped orelse return null;
-        if (self.ring_buf == vk.NULL_HANDLE or self.ring_size == 0) return null;
         const size: u64 = @max(@max(@as(u64, data.len), min_size), 16);
-        const aligned_off = (self.ring_offset + (DYNAMIC_RING_ALIGN - 1)) & ~(DYNAMIC_RING_ALIGN - 1);
-        if (aligned_off + size > self.ring_size) return null;
+        const sl = self.allocRingSliceRaw(size) orelse return null;
         const copy_n = @min(data.len, @as(usize, @intCast(size)));
-        if (copy_n > 0) @memcpy(mapped[@intCast(aligned_off)..][0..copy_n], data[0..copy_n]);
-        if (copy_n < size) @memset(mapped[@intCast(aligned_off + copy_n)..][0..@intCast(size - copy_n)], 0);
-        self.ring_offset = aligned_off + size;
-        return .{ .buf = self.ring_buf, .offset = aligned_off, .size = size };
+        if (copy_n > 0) @memcpy(sl.mapped[0..copy_n], data[0..copy_n]);
+        if (copy_n < size) @memset(sl.mapped[copy_n..@intCast(size)], 0);
+        return sl;
     }
 
     const ResolvedBuffer = struct {
@@ -698,25 +1141,47 @@ pub const GpuDevice = struct {
     };
 
     /// Resolves a D3D11 Buffer for a draw call in the active command buffer without causing mid-frame GPU stalls.
-    /// Static/clean buffers bind their persistent VkBuffer directly; dynamic or mid-frame updated buffers
-    /// sub-allocate a non-overlapping slice from the persistent frame ring buffer.
+    /// Direct-mapped dynamic buffers bind their active persistent backing or frame ring slice directly;
+    /// static/clean buffers bind their persistent VkBuffer; other updated buffers sub-allocate from the slot ring.
     fn resolveBufferForDraw(self: *GpuDevice, buf: *res.Buffer) !ResolvedBuffer {
         const epoch = self.submit_epoch;
         const needed: u64 = @max(@as(u64, buf.desc.ByteWidth), 16);
 
+        if (buf.direct_mapped and buf.active_vk_buf != vk.NULL_HANDLE and buf.active_vk_cap >= needed) {
+            if (!buf.active_is_ring) {
+                if (buf.active_backing_idx >= 0 and @as(usize, @intCast(buf.active_backing_idx)) < res.MAX_BUFFER_BACKINGS) {
+                    buf.backings[@intCast(buf.active_backing_idx)].last_use_epoch = epoch;
+                }
+                buf.last_use_epoch = epoch;
+                return .{ .buffer = buf.active_vk_buf, .base_offset = buf.active_vk_offset, .capacity = buf.active_vk_cap };
+            } else if (buf.active_ring_epoch == epoch) {
+                buf.last_use_epoch = epoch;
+                return .{ .buffer = buf.active_vk_buf, .base_offset = buf.active_vk_offset, .capacity = buf.active_vk_cap };
+            } else {
+                buf.direct_mapped = false;
+                buf.active_is_ring = false;
+                buf.gpu_dirty = true;
+                buf.vk_stale = true;
+            }
+        }
+
+        const slot = &self.slots[self.cur_slot];
+        const oldest_active = self.oldestActiveEpoch();
+        const in_flight = (buf.last_use_epoch >= oldest_active) or (buf.ring_epoch >= oldest_active);
         if (!buf.gpu_dirty) {
-            if (buf.ring_epoch == epoch and self.ring_buf != vk.NULL_HANDLE) {
-                return .{ .buffer = self.ring_buf, .base_offset = buf.ring_offset, .capacity = buf.ring_len };
+            if (buf.ring_epoch == epoch and slot.ring_buf != vk.NULL_HANDLE) {
+                return .{ .buffer = slot.ring_buf, .base_offset = buf.ring_offset, .capacity = buf.ring_len };
             }
             if (!buf.vk_stale and buf.vk_buffer != vk.NULL_HANDLE and buf.vk_capacity >= needed) {
                 buf.last_use_epoch = epoch;
                 return .{ .buffer = buf.vk_buffer, .base_offset = 0, .capacity = buf.vk_capacity };
             }
-            const vk_b = try self.syncPersistentBuffer(buf);
-            return .{ .buffer = vk_b, .base_offset = 0, .capacity = buf.vk_capacity };
+            if (!in_flight) {
+                const vk_b = try self.syncPersistentBuffer(buf);
+                return .{ .buffer = vk_b, .base_offset = 0, .capacity = buf.vk_capacity };
+            }
         }
 
-        const in_flight = (buf.last_use_epoch == epoch) or (buf.ring_epoch == epoch);
         const prefer_ring = in_flight or buf.desc.Usage == .DYNAMIC or (buf.desc.BindFlags & 0x04) != 0;
         if (prefer_ring) {
             if (self.allocRingSlice(buf.slice(), needed)) |sl| {
@@ -729,15 +1194,15 @@ pub const GpuDevice = struct {
                 return .{ .buffer = sl.buf, .base_offset = sl.offset, .capacity = sl.size };
             }
             if (in_flight) {
-                // Buffer already referenced this epoch and exceeds remaining ring capacity:
-                // allocate a one-shot host buffer reclaimed after frame submission.
+                // Buffer already referenced in an active epoch and exceeds remaining ring capacity:
+                // allocate a one-shot host buffer reclaimed after this frame slot finishes.
                 const all_usage = vk.BufferUsageFlags.VERTEX_BUFFER |
                     vk.BufferUsageFlags.INDEX_BUFFER |
                     vk.BufferUsageFlags.UNIFORM_BUFFER |
                     vk.BufferUsageFlags.STORAGE_BUFFER |
                     vk.BufferUsageFlags.TRANSFER_SRC;
                 const tb = try self.createHostBuffer(all_usage, buf.slice(), needed);
-                try self.deferred_staging.append(std.heap.page_allocator, tb);
+                try slot.deferred_staging.append(std.heap.page_allocator, tb);
                 return .{ .buffer = tb.buf, .base_offset = 0, .capacity = tb.size };
             }
         }
@@ -930,45 +1395,95 @@ pub const GpuDevice = struct {
         return self.default_sampler;
     }
 
-    fn resetDescriptorPool(self: *GpuDevice) void {
-        if (self.desc_sets_used == 0 or self.desc_pool == vk.NULL_HANDLE) return;
+    fn resetDescriptorPoolForSlot(self: *GpuDevice, slot_idx: usize) void {
+        const slot = &self.slots[slot_idx];
+        if (slot.desc_sets_used == 0 or slot.desc_pool == vk.NULL_HANDLE) return;
         if (self.loader.vkResetDescriptorPool) |rdp| {
-            if (rdp(self.dev, self.desc_pool, 0) == .success) {
-                self.desc_sets_used = 0;
+            if (rdp(self.dev, slot.desc_pool, 0) == .success) {
+                slot.desc_sets_used = 0;
                 return;
             }
         }
-        if (self.loader.vkDestroyDescriptorPool) |ddp| ddp(self.dev, self.desc_pool, null);
-        self.desc_pool = vk.NULL_HANDLE;
-        _ = self.createDescriptorPool();
+        if (self.loader.vkDestroyDescriptorPool) |ddp| ddp(self.dev, slot.desc_pool, null);
+        slot.desc_pool = vk.NULL_HANDLE;
+        _ = self.createDescriptorPoolForSlot(slot_idx);
     }
 
-    /// Waits for an asynchronously submitted frame (e.g. from GPU-to-GPU Present) and recycles its
+    fn oldestActiveEpoch(self: *const GpuDevice) u64 {
+        var oldest = self.submit_epoch;
+        for (self.slots) |slot| {
+            if (slot.submitted and slot.epoch < oldest) oldest = slot.epoch;
+        }
+        return oldest;
+    }
+
+    fn hasAnySubmittedSlot(self: *const GpuDevice) bool {
+        for (self.slots) |slot| {
+            if (slot.submitted) return true;
+        }
+        return false;
+    }
+
+    fn pollCompletedSlots(self: *GpuDevice) void {
+        const wait_fences = self.loader.vkWaitForFences orelse return;
+        var freed_any = false;
+        for (0..FRAMES_IN_FLIGHT) |si| {
+            const slot = &self.slots[si];
+            if (!slot.submitted) continue;
+            if (wait_fences(self.dev, 1, @ptrCast(&slot.fence), vk.TRUE, 0) == .success) {
+                slot.submitted = false;
+                slot.ring_offset = 0;
+                self.reclaimDeferredStagingForSlot(si);
+                self.resetDescriptorPoolForSlot(si);
+                freed_any = true;
+            }
+        }
+        if (freed_any) self.drainRetiredBuffers(false);
+    }
+
+    fn waitSlot(self: *GpuDevice, slot_idx: usize) void {
+        const slot = &self.slots[slot_idx];
+        if (!slot.submitted) return;
+        if (self.loader.vkWaitForFences) |wait_fences| {
+            _ = wait_fences(self.dev, 1, @ptrCast(&slot.fence), vk.TRUE, std.math.maxInt(u64));
+        }
+        slot.submitted = false;
+        slot.ring_offset = 0;
+        self.reclaimDeferredStagingForSlot(slot_idx);
+        self.resetDescriptorPoolForSlot(slot_idx);
+        self.drainRetiredBuffers(false);
+    }
+
+    fn waitAllSubmittedFrames(self: *GpuDevice) void {
+        for (0..FRAMES_IN_FLIGHT) |si| {
+            self.waitSlot(si);
+        }
+    }
+
+    /// Waits for the current frame slot if still in flight and recycles its
     /// staging buffers, dynamic upload ring, and descriptor pool before recording new commands.
     pub fn waitSubmittedFrame(self: *GpuDevice) void {
-        if (!self.frame_submitted) return;
-        if (self.loader.vkWaitForFences) |wait_fences| {
-            _ = wait_fences(self.dev, 1, @ptrCast(&self.fence), vk.TRUE, std.math.maxInt(u64));
-        }
-        self.frame_submitted = false;
-        self.ring_offset = 0;
-        self.reclaimDeferredStaging();
-        self.resetDescriptorPool();
+        self.waitSlot(self.cur_slot);
     }
 
     fn ensureFrameActive(self: *GpuDevice) !void {
-        self.waitSubmittedFrame();
+        self.pollCompletedSlots();
+        self.waitSlot(self.cur_slot);
+        const slot = &self.slots[self.cur_slot];
+        self.frame_cmd = slot.cmd;
         if (self.frame_active) return;
         const begin_cb = self.loader.vkBeginCommandBuffer orelse return error.MissingVulkanFn;
-        if (self.total_flushes > 0) {
+        if (slot.has_recorded) {
             if (self.loader.vkResetCommandBuffer) |rcb| {
-                _ = rcb(self.frame_cmd, 0);
+                _ = rcb(slot.cmd, 0);
             }
         }
         const cbbi = vk.CommandBufferBeginInfo{ .flags = 0 };
-        if (begin_cb(self.frame_cmd, &cbbi) != .success) return error.VkBeginCmdFailed;
+        if (begin_cb(slot.cmd, &cbbi) != .success) return error.VkBeginCmdFailed;
+        slot.has_recorded = true;
         self.frame_active = true;
         self.pending_draws = 0;
+        self.pass_state.reset();
     }
 
     fn endActiveRendering(self: *GpuDevice) void {
@@ -986,6 +1501,7 @@ pub const GpuDevice = struct {
         self.active_render_w = 0;
         self.active_render_h = 0;
         self.active_pipeline = vk.NULL_HANDLE;
+        self.pass_state.reset();
     }
 
     fn isImageActiveAttachment(self: *const GpuDevice, img: vk.Image) bool {
@@ -1000,29 +1516,32 @@ pub const GpuDevice = struct {
     /// Submits the currently batched command buffer to the GPU and waits for completion.
     pub fn flushFrame(self: *GpuDevice) void {
         if (!self.frame_active) {
-            self.waitSubmittedFrame();
+            self.waitAllSubmittedFrames();
             return;
         }
         self.endActiveRendering();
         const end_cb = self.loader.vkEndCommandBuffer orelse return;
         const q_submit = self.loader.vkQueueSubmit orelse return;
         const wait_fences = self.loader.vkWaitForFences orelse return;
+        const slot = &self.slots[self.cur_slot];
 
-        _ = end_cb(self.frame_cmd);
-        if (self.loader.vkResetFences) |rf| _ = rf(self.dev, 1, @ptrCast(&self.fence));
-        const submit = [_]vk.SubmitInfo{.{ .commandBufferCount = 1, .pCommandBuffers = @ptrCast(&self.frame_cmd) }};
-        if (q_submit(self.queue, 1, &submit, self.fence) == .success) {
-            _ = wait_fences(self.dev, 1, @ptrCast(&self.fence), vk.TRUE, std.math.maxInt(u64));
+        _ = end_cb(slot.cmd);
+        if (self.loader.vkResetFences) |rf| _ = rf(self.dev, 1, @ptrCast(&slot.fence));
+        const submit = [_]vk.SubmitInfo{.{ .commandBufferCount = 1, .pCommandBuffers = @ptrCast(&slot.cmd) }};
+        if (q_submit(self.queue, 1, &submit, slot.fence) == .success) {
+            _ = wait_fences(self.dev, 1, @ptrCast(&slot.fence), vk.TRUE, std.math.maxInt(u64));
         }
 
         self.frame_active = false;
-        self.frame_submitted = false;
+        slot.submitted = false;
         self.pending_draws = 0;
         self.total_flushes += 1;
         self.submit_epoch += 1;
-        self.ring_offset = 0;
-        self.reclaimDeferredStaging();
-        self.resetDescriptorPool();
+        slot.ring_offset = 0;
+        self.reclaimDeferredStagingForSlot(self.cur_slot);
+        self.resetDescriptorPoolForSlot(self.cur_slot);
+        self.waitAllSubmittedFrames();
+        self.drainRetiredBuffers(false);
     }
 
     fn uploadTextureData(self: *GpuDevice, tex: *res.Texture2D) !void {
@@ -1045,7 +1564,7 @@ pub const GpuDevice = struct {
         }
         if (src_buf == vk.NULL_HANDLE) {
             const stg = try self.createHostBuffer(vk.BufferUsageFlags.TRANSFER_SRC, data, data.len);
-            try self.deferred_staging.append(std.heap.page_allocator, stg);
+            try self.slots[self.cur_slot].deferred_staging.append(std.heap.page_allocator, stg);
             src_buf = stg.buf;
             src_off = 0;
         }
@@ -1194,8 +1713,9 @@ pub const GpuDevice = struct {
         };
         cmd_barrier2(self.frame_cmd, &dep_post);
 
-        _ = end_cb(self.frame_cmd);
-        if (self.loader.vkResetFences) |rf| _ = rf(self.dev, 1, @ptrCast(&self.fence));
+        const slot = &self.slots[self.cur_slot];
+        _ = end_cb(slot.cmd);
+        if (self.loader.vkResetFences) |rf| _ = rf(self.dev, 1, @ptrCast(&slot.fence));
 
         const wait_stage = [_]u32{0x0000_1000}; // VK_PIPELINE_STAGE_TRANSFER_BIT
         const submit = [_]vk.SubmitInfo{.{
@@ -1203,21 +1723,24 @@ pub const GpuDevice = struct {
             .pWaitSemaphores = if (wait_sem != vk.NULL_HANDLE) @ptrCast(&wait_sem) else null,
             .pWaitDstStageMask = if (wait_sem != vk.NULL_HANDLE) &wait_stage else null,
             .commandBufferCount = 1,
-            .pCommandBuffers = @ptrCast(&self.frame_cmd),
+            .pCommandBuffers = @ptrCast(&slot.cmd),
             .signalSemaphoreCount = if (signal_sem != vk.NULL_HANDLE) 1 else 0,
             .pSignalSemaphores = if (signal_sem != vk.NULL_HANDLE) @ptrCast(&signal_sem) else null,
         }};
-        if (q_submit(self.queue, 1, &submit, self.fence) != .success) {
+        if (q_submit(self.queue, 1, &submit, slot.fence) != .success) {
             self.frame_active = false;
-            self.frame_submitted = false;
+            slot.submitted = false;
             return false;
         }
 
         self.frame_active = false;
-        self.frame_submitted = true;
+        slot.submitted = true;
+        slot.epoch = self.submit_epoch;
         self.pending_draws = 0;
         self.total_flushes += 1;
         self.submit_epoch += 1;
+        self.cur_slot = (self.cur_slot + 1) % self.activeSlotCount();
+        self.frame_cmd = self.slots[self.cur_slot].cmd;
         return true;
     }
 
@@ -1301,7 +1824,7 @@ pub const GpuDevice = struct {
 
     /// Ensures any batched GPU draws to `tex` are flushed and copies its VRAM contents into `tex.slice()`.
     pub fn readbackTextureToCpu(self: *GpuDevice, tex: *res.Texture2D) void {
-        if (!tex.cpu_stale and !self.frame_active and !self.frame_submitted) return;
+        if (!tex.cpu_stale and !self.frame_active and !self.hasAnySubmittedSlot()) return;
         if (tex.pending_clear) {
             if (tex.desc.Format == .R8G8B8A8_UNORM or tex.desc.Format == .R8G8B8A8_UNORM_SRGB or tex.desc.Format == .R8G8B8A8_TYPELESS or
                 tex.desc.Format == .B8G8R8A8_UNORM or tex.desc.Format == .B8G8R8A8_UNORM_SRGB or tex.desc.Format == .B8G8R8A8_TYPELESS)
@@ -1397,9 +1920,10 @@ pub const GpuDevice = struct {
         const height = ref_tex.desc.Height;
         if (width == 0 or height == 0) return;
 
+        const cur_s = &self.slots[self.cur_slot];
         if (self.pending_draws >= MAX_DRAWS_PER_BATCH or
-            self.desc_sets_used >= DESCRIPTOR_POOL_MAX_SETS - 16 or
-            (self.ring_size > DYNAMIC_RING_HEADROOM and self.ring_size - self.ring_offset < DYNAMIC_RING_HEADROOM))
+            cur_s.desc_sets_used >= DESCRIPTOR_POOL_MAX_SETS - 16 or
+            (cur_s.ring_size > DYNAMIC_RING_HEADROOM and cur_s.ring_size - cur_s.ring_offset < DYNAMIC_RING_HEADROOM))
         {
             self.flushFrame();
         }
@@ -2019,18 +2543,68 @@ pub const GpuDevice = struct {
             break :blk entry;
         };
 
-        // 5. Allocate & update descriptor set from persistent frame pool.
+        // 5. Deduplicate or allocate & update descriptor set from the active frame slot's pool.
+        const dedup_on = game_fixes.activeFlags().dedup_pass_state;
+        var cur_sigs: [MAX_DESCS]DescBindingSig = undefined;
+        if (write_count > 0) {
+            for (0..write_count) |i| {
+                const w = writes[i];
+                if (w.pBufferInfo) |bi| {
+                    cur_sigs[i] = .{
+                        .binding = w.dstBinding,
+                        .dtype = w.descriptorType,
+                        .h0 = bi[0].buffer,
+                        .v1 = bi[0].offset,
+                        .v2 = bi[0].range,
+                    };
+                } else if (w.pImageInfo) |ii| {
+                    cur_sigs[i] = .{
+                        .binding = w.dstBinding,
+                        .dtype = w.descriptorType,
+                        .h0 = ii[0].imageView,
+                        .v1 = ii[0].sampler,
+                        .v2 = @intCast(@intFromEnum(ii[0].imageLayout)),
+                    };
+                } else {
+                    cur_sigs[i] = .{ .binding = w.dstBinding, .dtype = w.descriptorType };
+                }
+            }
+        }
+
         var dset: vk.DescriptorSet = vk.NULL_HANDLE;
+        var reuse_bound_dset = false;
         if (cached.dsl != vk.NULL_HANDLE and write_count > 0) {
-            const dsai = vk.DescriptorSetAllocateInfo{
-                .descriptorPool = self.desc_pool,
-                .descriptorSetCount = 1,
-                .pSetLayouts = @ptrCast(&cached.dsl),
-            };
-            if (alloc_ds(self.dev, &dsai, @ptrCast(&dset)) != .success) return error.VkAllocDsFailed;
-            self.desc_sets_used += 1;
-            for (0..write_count) |i| writes[i].dstSet = dset;
-            update_ds(self.dev, write_count, &writes, 0, null);
+            if (can_reuse_pass and dedup_on and
+                self.pass_state.dset_handle != vk.NULL_HANDLE and
+                self.pass_state.dset_layout == cached.layout and
+                self.pass_state.dset_count == write_count)
+            {
+                var same = true;
+                for (0..write_count) |i| {
+                    const a = cur_sigs[i];
+                    const b = self.pass_state.dset_sigs[i];
+                    if (a.binding != b.binding or a.dtype != b.dtype or a.h0 != b.h0 or a.v1 != b.v1 or a.v2 != b.v2) {
+                        same = false;
+                        break;
+                    }
+                }
+                if (same) {
+                    reuse_bound_dset = true;
+                    self.desc_dedup_hits += 1;
+                }
+            }
+            if (!reuse_bound_dset) {
+                const slot = &self.slots[self.cur_slot];
+                const dsai = vk.DescriptorSetAllocateInfo{
+                    .descriptorPool = slot.desc_pool,
+                    .descriptorSetCount = 1,
+                    .pSetLayouts = @ptrCast(&cached.dsl),
+                };
+                if (alloc_ds(self.dev, &dsai, @ptrCast(&dset)) != .success) return error.VkAllocDsFailed;
+                slot.desc_sets_used += 1;
+                for (0..write_count) |i| writes[i].dstSet = dset;
+                update_ds(self.dev, write_count, &writes, 0, null);
+            }
         }
 
         // 6. Record Dynamic Rendering draw into active frame command buffer, coalescing
@@ -2101,10 +2675,21 @@ pub const GpuDevice = struct {
             self.active_render_w = width;
             self.active_render_h = height;
             self.active_pipeline = vk.NULL_HANDLE;
+            self.pass_state.reset();
         }
         if (cached.pipeline != self.active_pipeline) {
             cmd_bind_pipe(self.frame_cmd, 0, cached.pipeline);
             self.active_pipeline = cached.pipeline;
+            // Binding a pipeline with static blend/stencil state disturbs dynamic state
+            // for subsequent dynamic-state pipelines, and an incompatible layout disturbs
+            // bound descriptor sets even when the new draw binds zero descriptors.
+            self.pass_state.valid_blend = false;
+            self.pass_state.valid_stencil = false;
+            if (cached.layout != self.pass_state.dset_layout) {
+                self.pass_state.dset_layout = vk.NULL_HANDLE;
+                self.pass_state.dset_handle = vk.NULL_HANDLE;
+                self.pass_state.dset_count = 0;
+            }
         }
 
         const d3d_vp = state.viewport orelse d3d.D3D11_VIEWPORT{
@@ -2115,45 +2700,90 @@ pub const GpuDevice = struct {
             .MinDepth = 0.0,
             .MaxDepth = 1.0,
         };
-        const vp = [_]vk.Viewport{.{
+        const vp_val = vk.Viewport{
             .x = d3d_vp.TopLeftX,
             .y = d3d_vp.TopLeftY + d3d_vp.Height,
             .width = d3d_vp.Width,
             .height = -d3d_vp.Height,
             .minDepth = d3d_vp.MinDepth,
             .maxDepth = d3d_vp.MaxDepth,
-        }};
+        };
+        const vp = [_]vk.Viewport{vp_val};
         const scissor_enabled = if (state.rasterizer) |r| r.rasterizer_desc.ScissorEnable != 0 else false;
-        const sc = [_]vk.Rect2D{if (scissor_enabled) (if (state.scissor) |r| .{
+        const sc_val: vk.Rect2D = if (scissor_enabled) (if (state.scissor) |r| .{
             .offset = .{ .x = @max(r.left, 0), .y = @max(r.top, 0) },
             .extent = .{
                 .width = @intCast(@max(r.right - r.left, 1)),
                 .height = @intCast(@max(r.bottom - r.top, 1)),
             },
-        } else .{ .extent = .{ .width = width, .height = height } }) else .{ .extent = .{ .width = width, .height = height } }};
-        cmd_vp(self.frame_cmd, 0, 1, &vp);
-        cmd_sc(self.frame_cmd, 0, 1, &sc);
+        } else .{ .extent = .{ .width = width, .height = height } }) else .{ .extent = .{ .width = width, .height = height } };
+        const sc = [_]vk.Rect2D{sc_val};
+
+        const vp_same = dedup_on and self.pass_state.valid_vp and
+            self.pass_state.vp.x == vp_val.x and self.pass_state.vp.y == vp_val.y and
+            self.pass_state.vp.width == vp_val.width and self.pass_state.vp.height == vp_val.height and
+            self.pass_state.vp.minDepth == vp_val.minDepth and self.pass_state.vp.maxDepth == vp_val.maxDepth;
+        if (!vp_same) {
+            cmd_vp(self.frame_cmd, 0, 1, &vp);
+            self.pass_state.vp = vp_val;
+            self.pass_state.valid_vp = true;
+        }
+        const sc_same = dedup_on and self.pass_state.valid_sc and
+            self.pass_state.sc.offset.x == sc_val.offset.x and self.pass_state.sc.offset.y == sc_val.offset.y and
+            self.pass_state.sc.extent.width == sc_val.extent.width and self.pass_state.sc.extent.height == sc_val.extent.height;
+        if (!sc_same) {
+            cmd_sc(self.frame_cmd, 0, 1, &sc);
+            self.pass_state.sc = sc_val;
+            self.pass_state.valid_sc = true;
+        }
         if (self.loader.vkCmdSetBlendConstants) |cmd_bc| {
-            cmd_bc(self.frame_cmd, &state.blend_factor);
+            const bc_same = dedup_on and self.pass_state.valid_blend and
+                self.pass_state.blend_factor[0] == state.blend_factor[0] and
+                self.pass_state.blend_factor[1] == state.blend_factor[1] and
+                self.pass_state.blend_factor[2] == state.blend_factor[2] and
+                self.pass_state.blend_factor[3] == state.blend_factor[3];
+            if (!bc_same) {
+                cmd_bc(self.frame_cmd, &state.blend_factor);
+                self.pass_state.blend_factor = state.blend_factor;
+                self.pass_state.valid_blend = true;
+            }
         }
         if (self.loader.vkCmdSetStencilReference) |cmd_sr| {
-            // VK_STENCIL_FACE_FRONT_AND_BACK = 3
-            cmd_sr(self.frame_cmd, 3, state.stencil_ref);
+            if (!dedup_on or !self.pass_state.valid_stencil or self.pass_state.stencil_ref != state.stencil_ref) {
+                // VK_STENCIL_FACE_FRONT_AND_BACK = 3
+                cmd_sr(self.frame_cmd, 3, state.stencil_ref);
+                self.pass_state.stencil_ref = state.stencil_ref;
+                self.pass_state.valid_stencil = true;
+            }
         }
 
-        if (dset != vk.NULL_HANDLE) {
+        if (dset != vk.NULL_HANDLE and !reuse_bound_dset) {
             cmd_bind_ds(self.frame_cmd, 0, cached.layout, 0, 1, @ptrCast(&dset), 0, null);
+            self.pass_state.dset_layout = cached.layout;
+            self.pass_state.dset_handle = dset;
+            self.pass_state.dset_count = write_count;
+            for (0..write_count) |i| self.pass_state.dset_sigs[i] = cur_sigs[i];
         }
         if (max_vb_slot > 0) {
             for (0..max_vb_slot) |s| {
                 if (bound_vb_handles[s] != vk.NULL_HANDLE) {
-                    cmd_vb(self.frame_cmd, @intCast(s), 1, @ptrCast(&bound_vb_handles[s]), @ptrCast(&bound_vb_offs[s]));
+                    if (!dedup_on or self.pass_state.vb_bufs[s] != bound_vb_handles[s] or self.pass_state.vb_offs[s] != bound_vb_offs[s]) {
+                        cmd_vb(self.frame_cmd, @intCast(s), 1, @ptrCast(&bound_vb_handles[s]), @ptrCast(&bound_vb_offs[s]));
+                        self.pass_state.vb_bufs[s] = bound_vb_handles[s];
+                        self.pass_state.vb_offs[s] = bound_vb_offs[s];
+                    }
                 }
             }
         }
         if (state.indexed) {
             const idx_ty: vk.IndexType = if (state.ib_format == .R32_UINT) .uint32 else .uint16;
-            cmd_ib(self.frame_cmd, vk_ib, vk_ib_offset, idx_ty);
+            if (!dedup_on or !self.pass_state.valid_ib or self.pass_state.ib_buf != vk_ib or self.pass_state.ib_off != vk_ib_offset or self.pass_state.ib_type != idx_ty) {
+                cmd_ib(self.frame_cmd, vk_ib, vk_ib_offset, idx_ty);
+                self.pass_state.ib_buf = vk_ib;
+                self.pass_state.ib_off = vk_ib_offset;
+                self.pass_state.ib_type = idx_ty;
+                self.pass_state.valid_ib = true;
+            }
             cmd_draw_idx(self.frame_cmd, state.count, state.instance_count, state.start, state.base_vertex, state.first_instance);
         } else {
             cmd_draw(self.frame_cmd, state.count, state.instance_count, state.start, state.first_instance);

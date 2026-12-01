@@ -17,6 +17,7 @@ pub const d3d10 = @import("d3d10/root.zig");
 pub const d3d9 = @import("d3d9/root.zig");
 pub const d3d8 = @import("d3d8/root.zig");
 pub const game_fixes = @import("game_fixes.zig");
+pub const contracts_test = @import("contracts_test.zig");
 
 pub const VERSION = "0.1.0-dev";
 
@@ -55,6 +56,7 @@ test "Bitters core ABI constants, GUID equality, and DXBC header check" {
     std.testing.refAllDecls(d3d9);
     std.testing.refAllDecls(d3d8);
     std.testing.refAllDecls(game_fixes);
+    std.testing.refAllDecls(contracts_test);
 
     try std.testing.expectEqual(@as(usize, 16), @sizeOf(Guid));
     try std.testing.expectEqual(@as(u32, 0x0723_0203), SPIRV_MAGIC);

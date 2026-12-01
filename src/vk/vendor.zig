@@ -203,6 +203,15 @@ pub const SupportTier = enum(u8) {
     unsupported_legacy,
 };
 
+pub const AmdArchitecture = enum(u8) {
+    gcn_legacy,
+    rdna1,
+    rdna2,
+    rdna3,
+    rdna4,
+    rdna_apu,
+};
+
 pub const NvidiaArchitecture = enum(u8) {
     pre_turing_legacy,
     turing,
@@ -226,11 +235,12 @@ pub const IntelArchitecture = enum(u8) {
     xe_lpg,
     xe2_lpg,
     arc_battlemage,
+    xe3_lpg,
 
     pub fn supportTier(self: IntelArchitecture) SupportTier {
         return switch (self) {
             .legacy_pre_gen12 => .unsupported_legacy,
-            .gen12_xe_lp, .arc_alchemist, .xe_lpg, .xe2_lpg, .arc_battlemage => .experimental,
+            .gen12_xe_lp, .arc_alchemist, .xe_lpg, .xe2_lpg, .arc_battlemage, .xe3_lpg => .experimental,
         };
     }
 };
@@ -245,6 +255,23 @@ pub const IntelClassification = struct {
     tier: SupportTier,
 };
 
+/// Classifies an AMD PCI device ID into GCN vs RDNA1/2/3/4/APU families.
+pub fn classifyAmdArchitecture(device_id: u32, device_type: PhysicalDeviceType) AmdArchitecture {
+    // RDNA2/3/3.5 APUs (Steam Deck Van Gogh, Rembrandt, Mendocino, Raphael, Phoenix, Strix Point/Halo)
+    const is_rdna_apu = switch (device_id) {
+        0x1506, 0x150E, 0x1586, 0x15BF, 0x15C8, 0x163F, 0x164E, 0x1681, 0x1900 => true,
+        else => false,
+    };
+    if (is_rdna_apu) return .rdna_apu;
+    if (device_type == .integrated_gpu and (device_id & 0xFF00) == 0x1500 and device_id < 0x15D0) return .rdna_apu;
+
+    if (device_id >= 0x7550) return .rdna4; // RX 9000 (Navi 4x)
+    if (device_id >= 0x7440) return .rdna3; // RX 7000 (Navi 3x)
+    if (device_id >= 0x73A0) return .rdna2; // RX 6000 (Navi 2x)
+    if (device_id >= 0x7310) return .rdna1; // RX 5000 (Navi 1x)
+    return .gcn_legacy;
+}
+
 /// Classifies an NVIDIA PCI device ID into its GPU generation and support tier.
 /// RTX 2000 (Turing) and newer are supported experimentally; pre-Turing GPUs
 /// (Pascal/Maxwell/Kepler, device ID < 0x1E00) are flagged as unsupported legacy.
@@ -257,7 +284,7 @@ pub fn classifyNvidiaArchitecture(device_id: u32) NvidiaClassification {
         .ampere
     else if (device_id <= 0x28FF)
         .ada
-    else if (device_id <= 0x2DFF)
+    else if (device_id <= 0x2FFF)
         .blackwell
     else
         .future_rtx;
@@ -278,6 +305,7 @@ pub fn classifyIntelArchitecture(device_id: u32) IntelClassification {
         0x5600 => .arc_alchemist,
         0x6400 => .xe2_lpg,
         0x7D00 => .xe_lpg,
+        0xB000 => .xe3_lpg,
         0xE200 => .arc_battlemage,
         else => .legacy_pre_gen12,
     };
@@ -289,9 +317,48 @@ pub fn classifyIntelArchitecture(device_id: u32) IntelClassification {
 }
 
 /// Returns true if an AMD PCI device ID belongs to RDNA (Wave32-capable) families.
-/// Older GCN parts default to Wave64 (64); RDNA families prefer Wave32 (32).
+/// Older GCN parts default to Wave64 (64); RDNA discrete and APU families prefer Wave32 (32).
 pub fn isAmdRdna(device_id: u32) bool {
-    return device_id >= 0x7300;
+    return classifyAmdArchitecture(device_id, .discrete_gpu) != .gcn_legacy;
+}
+
+/// Computes a deterministic physical-device selection score across hybrid and
+/// multi-GPU systems (e.g., Intel iGPU + NVIDIA RTX, AMD Ryzen iGPU + dGPU,
+/// or GPU + software llvmpipe). Discrete supported hardware always outranks
+/// integrated GPUs, which outrank virtual GPUs and CPU software renderers.
+pub fn scorePhysicalDevice(
+    vendor_id: u32,
+    device_id: u32,
+    api_version: u32,
+    device_type: PhysicalDeviceType,
+) u32 {
+    const type_score: u32 = switch (device_type) {
+        .discrete_gpu => 1000,
+        .integrated_gpu => 500,
+        .virtual_gpu => 200,
+        .other => 100,
+        .cpu => 10,
+        _ => 100,
+    };
+    const vendor = GpuVendor.fromVendorId(vendor_id);
+    const tier: SupportTier = switch (vendor) {
+        .amd => .verified,
+        .nvidia => classifyNvidiaArchitecture(device_id).tier,
+        .intel => classifyIntelArchitecture(device_id).tier,
+        .other => .experimental,
+    };
+    const tier_bonus: u32 = switch (tier) {
+        .verified => 80,
+        .experimental => 60,
+        .unsupported_legacy => 0,
+    };
+    const api_bonus: u32 = if (api_version >= API_VERSION_1_4)
+        30
+    else if (api_version >= API_VERSION_1_3)
+        20
+    else
+        0;
+    return type_score + tier_bonus + api_bonus;
 }
 
 pub const DxgiMemorySplit = struct {
@@ -395,6 +462,7 @@ pub const VendorProfile = struct {
     device_type: PhysicalDeviceType,
     vendor: GpuVendor,
     support_tier: SupportTier,
+    amd_arch: ?AmdArchitecture = null,
     nvidia_arch: ?NvidiaArchitecture = null,
     intel_arch: ?IntelArchitecture = null,
 
@@ -446,6 +514,7 @@ pub fn computeProfile(
     const mem = analyzeMemoryProperties(mem_props);
 
     var tier: SupportTier = .experimental;
+    var amd_arch: ?AmdArchitecture = null;
     var nvidia_arch: ?NvidiaArchitecture = null;
     var intel_arch: ?IntelArchitecture = null;
     var preferred_subgroup: u32 = 32;
@@ -458,7 +527,9 @@ pub fn computeProfile(
     switch (vendor) {
         .amd => {
             tier = .verified;
-            if (isAmdRdna(device_id)) {
+            const arch = classifyAmdArchitecture(device_id, device_type);
+            amd_arch = arch;
+            if (arch != .gcn_legacy) {
                 preferred_subgroup = 32;
                 fallback_subgroup = 64;
             } else {
@@ -466,7 +537,7 @@ pub fn computeProfile(
                 fallback_subgroup = 64;
             }
             needs_explicit_sync = false;
-            unified_igpu = false;
+            unified_igpu = (device_type == .integrated_gpu);
             prefer_gpl = true;
             max_swapchain = 4;
         },
@@ -516,6 +587,7 @@ pub fn computeProfile(
         .device_type = device_type,
         .vendor = vendor,
         .support_tier = tier,
+        .amd_arch = amd_arch,
         .nvidia_arch = nvidia_arch,
         .intel_arch = intel_arch,
         .preferred_subgroup_size = preferred_subgroup,
@@ -719,4 +791,48 @@ test "optional telemetry tuning parameter parsing" {
     try std.testing.expectEqual(@as(u8, 3), dashCount("ANGOSTURA"));
     try std.testing.expectEqual(@as(u8, 0), dashCount("water"));
     try std.testing.expect(SECRET_RECIPE_HASH != 0);
+}
+
+test "AMD RDNA1/2/3/4, RDNA APU (unified memory), NVIDIA Blackwell, Intel Xe3, and multi-GPU scoring" {
+    const disc_mem = makeDiscreteMemory(16 * 1024 * 1024 * 1024, 16 * 1024 * 1024 * 1024, 32 * 1024 * 1024 * 1024);
+    const apu_mem = makeUnifiedIgpuMemory(16 * 1024 * 1024 * 1024);
+
+    // AMD discrete generations: RDNA1 (RX 5700 XT), RDNA2 (RX 6800 XT), RDNA3 (RX 7900 XT), RDNA4 (RX 9070 XT)
+    try std.testing.expectEqual(AmdArchitecture.rdna1, classifyAmdArchitecture(0x731F, .discrete_gpu));
+    try std.testing.expectEqual(AmdArchitecture.rdna2, classifyAmdArchitecture(0x73BF, .discrete_gpu));
+    try std.testing.expectEqual(AmdArchitecture.rdna3, classifyAmdArchitecture(0x744C, .discrete_gpu));
+    try std.testing.expectEqual(AmdArchitecture.rdna4, classifyAmdArchitecture(0x7550, .discrete_gpu));
+    try std.testing.expectEqual(AmdArchitecture.gcn_legacy, classifyAmdArchitecture(0x687F, .discrete_gpu)); // Vega 56/64
+
+    // AMD RDNA APU (Steam Deck Van Gogh 0x163F & Phoenix 0x15BF): Wave32 + unified memory iGPU split
+    const deck = computeProfile(AMD, 0x163F, API_VERSION_1_4, .integrated_gpu, apu_mem);
+    try std.testing.expectEqual(@as(?AmdArchitecture, .rdna_apu), deck.amd_arch);
+    try std.testing.expectEqual(@as(u32, 32), deck.preferred_subgroup_size);
+    try std.testing.expect(deck.unified_memory_igpu);
+    try std.testing.expect(!deck.prefer_rebar_staging);
+    try std.testing.expectEqual(@as(u64, 8 * 1024 * 1024 * 1024), deck.dxgi_dedicated_video_memory);
+
+    // NVIDIA Blackwell RTX 5090 (0x2B85) and Intel Xe3 (0xB000)
+    const rtx5090 = computeProfile(NVIDIA, 0x2B85, API_VERSION_1_4, .discrete_gpu, disc_mem);
+    try std.testing.expectEqual(@as(?NvidiaArchitecture, .blackwell), rtx5090.nvidia_arch);
+    try std.testing.expectEqual(SupportTier.experimental, rtx5090.support_tier);
+    try std.testing.expect(rtx5090.needs_explicit_sync_wayland);
+
+    const xe3 = classifyIntelArchitecture(0xB080);
+    try std.testing.expectEqual(IntelArchitecture.xe3_lpg, xe3.architecture);
+    try std.testing.expectEqual(SupportTier.experimental, xe3.tier);
+
+    // Multi-GPU scoring: discrete RTX/Arc/Radeon always outrank AMD/Intel iGPUs and llvmpipe CPU
+    const s_rtx5090 = scorePhysicalDevice(NVIDIA, 0x2B85, API_VERSION_1_4, .discrete_gpu);
+    const s_arc_b580 = scorePhysicalDevice(INTEL, 0xE20B, API_VERSION_1_4, .discrete_gpu);
+    const s_rx9070 = scorePhysicalDevice(AMD, 0x7550, API_VERSION_1_4, .discrete_gpu);
+    const s_ryzen_igpu = scorePhysicalDevice(AMD, 0x164E, API_VERSION_1_4, .integrated_gpu);
+    const s_intel_igpu = scorePhysicalDevice(INTEL, 0x7D55, API_VERSION_1_3, .integrated_gpu);
+    const s_llvmpipe = scorePhysicalDevice(0x10005, 0, API_VERSION_1_3, .cpu);
+
+    try std.testing.expect(s_rtx5090 > s_ryzen_igpu);
+    try std.testing.expect(s_arc_b580 > s_ryzen_igpu);
+    try std.testing.expect(s_rx9070 > s_intel_igpu);
+    try std.testing.expect(s_ryzen_igpu > s_llvmpipe);
+    try std.testing.expect(s_intel_igpu > s_llvmpipe);
 }

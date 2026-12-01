@@ -388,6 +388,8 @@ pub const AdapterInfo = struct {
     luid_low: u32 = 1,
     phys_dev: vk.PhysicalDevice = null,
     graphics_queue_family: u32 = 0,
+    api_version: u32 = vk.API_VERSION_1_3,
+    device_type: vk_vendor.PhysicalDeviceType = .discrete_gpu,
 };
 
 pub const Adapter = extern struct {
@@ -447,6 +449,8 @@ pub const Adapter = extern struct {
             get_props(phys, &props);
             if (props.vendorID != 0) info.vendor_id = props.vendorID;
             if (props.deviceID != 0) info.device_id = props.deviceID;
+            if (props.apiVersion != 0) info.api_version = props.apiVersion;
+            info.device_type = @enumFromInt(@intFromEnum(props.deviceType));
             if (props.deviceName[0] != 0) {
                 @memset(&info.name, 0);
                 const len = std.mem.indexOfScalar(u8, &props.deviceName, 0) orelse 127;

@@ -7,6 +7,7 @@ const std = @import("std");
 const abi = @import("../com/abi.zig");
 const vk = @import("../vk/types.zig");
 const vk_loader = @import("../vk/loader.zig");
+const vk_vendor = @import("../vk/vendor.zig");
 const dxgi = @import("types.zig");
 const adapter_mod = @import("adapter.zig");
 const swapchain_mod = @import("swapchain.zig");
@@ -163,11 +164,34 @@ pub const Factory = extern struct {
             if (enum_devs(inst, &count, null) == .success and count > 0) {
                 var devs: [MAX_ADAPTERS]vk.PhysicalDevice = @splat(null);
                 var cap: u32 = @min(count, MAX_ADAPTERS);
-                if (enum_devs(inst, &cap, &devs) == .success) {
-                    st.adapter_count = cap;
+                const enum_rc = enum_devs(inst, &cap, &devs);
+                if ((enum_rc == .success or enum_rc == .incomplete) and cap > 0) {
+                    var scores: [MAX_ADAPTERS]u32 = @splat(0);
                     for (0..cap) |i| {
-                        st.adapters[i] = adapter_mod.Adapter.queryPhysicalDeviceInfo(&st.loader, devs[i], @intCast(i));
+                        const info = adapter_mod.Adapter.queryPhysicalDeviceInfo(&st.loader, devs[i], @intCast(i));
+                        st.adapters[i] = info;
+                        scores[i] = vk_vendor.scorePhysicalDevice(
+                            info.vendor_id,
+                            info.device_id,
+                            info.api_version,
+                            info.device_type,
+                        );
                     }
+                    // Sort adapters descending by hardware priority so Adapter 0 is always
+                    // the highest-performance discrete GPU ahead of iGPUs and software renderers.
+                    var i: usize = 1;
+                    while (i < cap) : (i += 1) {
+                        const key_info = st.adapters[i];
+                        const key_score = scores[i];
+                        var j: usize = i;
+                        while (j > 0 and scores[j - 1] < key_score) : (j -= 1) {
+                            st.adapters[j] = st.adapters[j - 1];
+                            scores[j] = scores[j - 1];
+                        }
+                        st.adapters[j] = key_info;
+                        scores[j] = key_score;
+                    }
+                    st.adapter_count = cap;
                 }
             }
         }

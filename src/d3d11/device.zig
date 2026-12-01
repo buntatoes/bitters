@@ -413,10 +413,32 @@ pub const Context = extern struct {
         switch (hdr.tag) {
             .buffer => {
                 const b: *res.Buffer = @ptrCast(@alignCast(r));
-                if (map_type != .READ) {
-                    b.gpu_dirty = true;
-                    b.vk_stale = true;
+                if (map_type == .WRITE_DISCARD or map_type == .WRITE_NO_OVERWRITE) {
+                    if (self.parent_device) |dev| {
+                        if (dev.gpu_dev) |gp| {
+                            const gpu: *executor.GpuDevice = @ptrCast(@alignCast(gp));
+                            if (gpu.mapBufferForCpu(b, map_type)) |mapped_ptr| {
+                                out.* = .{ .pData = mapped_ptr, .RowPitch = b.desc.ByteWidth, .DepthPitch = b.desc.ByteWidth };
+                                return HResult.S_OK;
+                            }
+                        }
+                    }
                 }
+                if (map_type == .READ) {
+                    const src = b.cpuReadableSlice();
+                    out.* = .{ .pData = src.ptr, .RowPitch = b.desc.ByteWidth, .DepthPitch = b.desc.ByteWidth };
+                    return HResult.S_OK;
+                }
+                if (b.direct_mapped) {
+                    const src = b.cpuReadableSlice();
+                    const dst = b.slice();
+                    const n = @min(dst.len, src.len);
+                    if (n > 0 and dst.ptr != src.ptr) @memcpy(dst[0..n], src[0..n]);
+                    b.direct_mapped = false;
+                    b.active_is_ring = false;
+                }
+                b.gpu_dirty = true;
+                b.vk_stale = true;
                 out.* = .{ .pData = b.data_ptr, .RowPitch = b.desc.ByteWidth, .DepthPitch = b.desc.ByteWidth };
                 return HResult.S_OK;
             },
@@ -440,13 +462,23 @@ pub const Context = extern struct {
             },
         }
     }
-    fn unmap(_: *anyopaque, resource_raw: ?*anyopaque, _: u32) callconv(win_cc) void {
+    fn unmap(self_raw: *anyopaque, resource_raw: ?*anyopaque, _: u32) callconv(win_cc) void {
+        const self = fromOpaque(self_raw);
         const r = resource_raw orelse return;
         const Header = extern struct { lpVtbl: usize, tag: res.ResourceTag };
         const hdr: *const Header = @ptrCast(@alignCast(r));
         switch (hdr.tag) {
             .buffer => {
                 const b: *res.Buffer = @ptrCast(@alignCast(r));
+                if (b.direct_mapped) {
+                    if (self.parent_device) |dev| {
+                        if (dev.gpu_dev) |gp| {
+                            const gpu: *executor.GpuDevice = @ptrCast(@alignCast(gp));
+                            gpu.unmapBufferForCpu(b);
+                            return;
+                        }
+                    }
+                }
                 b.gpu_dirty = true;
                 b.vk_stale = true;
             },
@@ -629,6 +661,15 @@ pub const Context = extern struct {
             const b: *res.Buffer = @ptrCast(@alignCast(d));
             const src: [*]const u8 = @ptrCast(s);
             const dst = b.slice();
+            if (b.direct_mapped) {
+                if (dst_box != null) {
+                    const prev = b.cpuReadableSlice();
+                    const pn = @min(dst.len, prev.len);
+                    if (pn > 0 and dst.ptr != prev.ptr) @memcpy(dst[0..pn], prev[0..pn]);
+                }
+                b.direct_mapped = false;
+                b.active_is_ring = false;
+            }
             if (dst_box) |box| {
                 if (box.right > box.left and box.left < dst.len) {
                     const dst_off: usize = box.left;
@@ -716,8 +757,11 @@ pub const Context = extern struct {
         if (dh.tag == .buffer and sh.tag == .buffer) {
             const db: *res.Buffer = @ptrCast(@alignCast(d));
             const sb: *res.Buffer = @ptrCast(@alignCast(s));
-            const n = @min(db.slice().len, sb.slice().len);
-            @memcpy(db.slice()[0..n], sb.slice()[0..n]);
+            const src_bytes = sb.cpuReadableSlice();
+            const n = @min(db.slice().len, src_bytes.len);
+            @memcpy(db.slice()[0..n], src_bytes[0..n]);
+            db.direct_mapped = false;
+            db.active_is_ring = false;
             db.gpu_dirty = true;
             db.vk_stale = true;
         } else if (dh.tag == .texture2d and sh.tag == .texture2d) {

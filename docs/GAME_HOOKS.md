@@ -16,7 +16,7 @@ Bitters uses a **3-Tier Core + Engine + Direct-Hook (`GameHooks`) Architecture**
                                      | composed over (per-game wins)
 +------------------------------------v------------------------------------+
 | Tier 2: Engine Modules (`src/engines/`)                                 |
-|   - Reusable engine hook bundles: `unity.zig`, `ue4.zig`, `ue5.zig`     |
+|   - Reusable bundles: `unity.zig`, `ue4.zig`, `ue5.zig`, `sdl_love.zig` |
 |   - Resolved by `EngineKind` via `src/engines/registry.zig`             |
 |   - Declares `EngineProfile` (`kind`, `name`, `GameHooks`)              |
 +------------------------------------+------------------------------------+
@@ -35,8 +35,8 @@ Bitters uses a **3-Tier Core + Engine + Direct-Hook (`GameHooks`) Architecture**
 | Tier | Location | Responsibility |
 | :--- | :--- | :--- |
 | **Tier 1 — Universal Core** | `src/dxgi/`, `src/d3d12/`, `src/d3d11/`, `src/d3d10/`, `src/d3d9/`, `src/d3d8/`, `src/shader/`, `src/vk/` | Standard DXGI, Direct3D, shader translation, and Vulkan behavior benefiting every game. Contains **zero** title-specific branches; calls into `src/game_fixes.zig` only at explicit hook seams. |
-| **Tier 2 — Engine Modules** | `src/engines/` (`registry.zig`, `unity.zig`, `ue4.zig`, `ue5.zig`) | Reusable graphics hooks scoped to an engine (`EngineKind`: `.unity`, `.ue4`, `.ue5`, `.source`, `.custom`, `.generic`). Automatically composed beneath any game profile targeting that engine. |
-| **Tier 3 — Isolated Per-Game Modules** | `src/games/` (`types.zig`, `registry.zig`, `g<appid>_<slug>.zig`) | Title-specific metadata, `GameFixFlags`, and optional `GameHooks` function pointers. Current examples include `g2784470_9kings.zig` (9 Kings, Unity, `.playable`), `g548430_drg.zig` (Deep Rock Galactic, UE4, `.in_progress`), and `g739630_phasmophobia.zig` (Phasmophobia, Unity 6, `.in_progress`). |
+| **Tier 2 — Engine Modules** | `src/engines/` (`registry.zig`, `unity.zig`, `ue4.zig`, `ue5.zig`, `sdl_love.zig`) | Reusable graphics hooks scoped to an engine (`EngineKind`: `.unity`, `.ue4`, `.ue5`, `.sdl_love`, `.source`, `.custom`, `.generic`). Automatically composed beneath any game profile targeting that engine. |
+| **Tier 3 — Isolated Per-Game Modules** | `src/games/` (`types.zig`, `registry.zig`, `g<appid>_<slug>.zig`) | Title-specific metadata, `GameFixFlags`, and optional `GameHooks` function pointers. Current profiles include `g2784470_9kings.zig` (9 Kings, Unity, `.playable`), `g2379780_balatro.zig` (Balatro, SDL2/LOVE2D, `.in_progress`), `g548430_drg.zig` (Deep Rock Galactic, UE4, `.in_progress`), and `g739630_phasmophobia.zig` (Phasmophobia, Unity 6, `.in_progress`). |
 
 ---
 
@@ -72,7 +72,14 @@ pub const GameHooks = struct {
 Supporting types:
 - `SwapChainCreateHookInfo`: `{ width: u32, height: u32, sync_interval: u32, allow_tearing: bool, scale_to_surface_extent: bool }`
 - `PresentHookInfo`: `{ sync_interval: u32, flags: u32, backbuffer_w: u32, backbuffer_h: u32, surface_w: u32, surface_h: u32 }`
-- `GameFixFlags`: `{ force_strict_sync: bool = false, prefer_mailbox_present: bool = false, enable_d3d11_queries: bool = true, scale_to_surface_extent: bool = true }`
+- `GameFixFlags`:
+  - `force_strict_sync: bool = false`
+  - `prefer_mailbox_present: bool = false`
+  - `enable_d3d11_queries: bool = true`
+  - `scale_to_surface_extent: bool = true`
+  - `direct_dynamic_map: bool = true` (kill-switch for persistent multi-buffered `BufferBacking` direct mapping on `D3D11_MAP_WRITE_DISCARD` / `WRITE_NO_OVERWRITE`)
+  - `dedup_pass_state: bool = true` (kill-switch for `PassBoundState` dynamic-rendering viewport/scissor/VB/IB/descriptor deduplication)
+  - `frames_in_flight: u8 = 2` (overlapped `FrameSlot` submission count; set to `1` to force strict serial submission per title)
 
 ### Direct Core Wiring & Precedence
 
@@ -85,14 +92,14 @@ Every hook defaults to `null`. When unbound (`null`), dispatch reduces to a null
 | `on_present` | `onPresent` | `src/dxgi/swapchain.zig` (`present` — start of `IDXGISwapChain::Present`) | Engine runs first, then per-game, so per-game adjustments to `*PresentHookInfo` (`sync_interval`, `flags`) take final precedence. |
 | `on_create_shader` | `onCreateShader` | Exposed by `src/game_fixes.zig` for D3D shader creation paths (`stage`: `0=VS, 1=PS, 2=CS, 3=GS, 4=HS, 5=DS`) | Engine runs first, then per-game, so per-game shader hooks observe/override after engine hooks. |
 
-Declarative `GameFixFlags` are also queried via `game_fixes.activeFlags()` in Core — for example, `scale_to_surface_extent` in `src/dxgi/swapchain.zig` and `enable_d3d11_queries` in `src/d3d11/device.zig`.
+Declarative `GameFixFlags` are also queried via `game_fixes.activeFlags()` in Core — for example, `scale_to_surface_extent` in `src/dxgi/swapchain.zig`, `enable_d3d11_queries` in `src/d3d11/device.zig`, and `direct_dynamic_map` / `dedup_pass_state` / `frames_in_flight` in `src/d3d11/executor.zig`. Any game profile can opt out of a fast-path in one line without touching Core.
 
 ---
 
 ## 4. Zero Cross-Game Bleed Guarantee
 
 - **Single Active Binding**: Exactly one `GameProfile` and its associated `EngineProfile` are bound in process state (`g_active_profile`, `g_active_engine`, `g_active_hooks`) at `DllMain` attach. Hooks belonging to any other game are never referenced or executed.
-- **Verified Isolation**: Binding a new profile completely replaces the previous profile's hooks with zero residual state. This isolation is enforced by the unit test in `src/game_fixes.zig` (`zig build test`).
+- **Verified Isolation & Behavioral Contracts (`src/contracts_test.zig`, `src/d3d11/gpu_pipeline.zig`)**: Binding a new profile completely replaces the previous profile's hooks with zero residual state; `src/contracts_test.zig` locks down `IDXGISwapChain`–`IDXGISwapChain3` COM invariants, swapchain/present hook isolation, frozen profile flags, and a headless Vulkan D3D11 `WRITE_DISCARD` + `WRITE_NO_OVERWRITE` dynamic batching golden-pixel readback test alongside `src/d3d11/gpu_pipeline.zig` (`zig build test`).
 - **Clean Core**: Core swapchain, device, and shader code interacts only with the generic hook dispatchers in `src/game_fixes.zig`, never branching on AppIDs or executable names.
 
 ---
@@ -102,7 +109,7 @@ Declarative `GameFixFlags` are also queried via `game_fixes.activeFlags()` in Co
 The 3-tier model provides a disciplined path from initial game bring-up to universal graphics improvements:
 
 1. **Stage in Tier 3 (`src/games/g<appid>_<slug>.zig`)**: Prototype title-specific swapchain, present, or shader hooks strictly inside the title's isolated module. Verified playable games cannot be regressed by in-progress bring-up work.
-2. **Generalize to Tier 2 (`src/engines/<engine>.zig`)**: When multiple games on the same engine (Unity, UE4, UE5) require the same graphics adjustment, lift the hook into the corresponding engine module so all titles on that engine share it cleanly while retaining per-game override capability.
+2. **Generalize to Tier 2 (`src/engines/<engine>.zig`)**: When multiple games on the same engine (Unity, UE4, UE5, or SDL2 / LOVE2D) require the same graphics adjustment, lift the hook into the corresponding engine module so all titles on that engine share it cleanly while retaining per-game override capability.
 3. **Promote to Tier 1 (Universal Core)**: Once root-caused to standard DXGI, Direct3D, SPIR-V, or Vulkan semantics and verified against existing playable titles and `zig build test`, implement the proper behavior in Core and remove the temporary Tier 2/3 hook.
 
 ---
