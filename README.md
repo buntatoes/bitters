@@ -17,6 +17,9 @@
 
 ---
 
+> [!NOTE]
+> **Developer's Note:** Generative AI—specifically Google's Gemini—was used to generate portions of the code in this project. Everything generated is heavily audited by me and verified to ensure it works as intended. It won't always be perfect, but it enables a much faster turnaround time than standard manual coding.
+
 ## Overview
 
 **Bitters** is a from-scratch implementation of **DXGI**, **Direct3D 12** (`d3d12.dll` + `d3d12core.dll`), **Direct3D 11**, **Direct3D 10**, **Direct3D 9**, and **Direct3D 8** on top of **Vulkan 1.4** (`VK_KHR_dynamic_rendering`, `VK_KHR_synchronization2`, `VK_EXT_graphics_pipeline_library`, and timeline semaphores).
@@ -38,10 +41,10 @@ Designed as the graphics translation layer for the **[Pisco](https://github.com/
 ## Key Design Goals
 
 - **100% From-Scratch Zig Implementation**: Cross-compiles directly to Windows PE DLLs (`dxgi.dll`, `d3d12.dll`, `d3d12core.dll`, `d3d11.dll`, `d3d10core.dll`, `d3d9.dll`, `d3d8.dll`) for `x86_64-windows` and `i386-windows` (Win64 + WoW64 on Linux `x86_64`) using Zig's built-in cross-compiler — no MinGW/Meson container required. The entire implementation is pure Zig + Assembly with zero C/C++ source code; the only C-header files in the repository are 4 standard Vulkan ABI interop headers in `include/vulkan/` (`vulkan.h`, `vulkan_core.h`, `vulkan_win32.h`, `vk_platform.h`).
-- **Vulkan 1.4-First Backend**: Targets modern Vulkan 1.4 features natively (`vkCmdBeginRendering` with dynamic render pass coalescing, `vkCmdPipelineBarrier2`, extended dynamic state, timeline semaphores, `ID3D11Query`, async `Flush`, and GPU-to-GPU blit `Present`) to minimize CPU overhead and pipeline hitching.
-- **Built-In Shader Compiler**: Translates Direct3D bytecode (**DXIL** Shader Model 6.x, **DXBC** Shader Model 4.0–5.1, and **DXSO** Shader Model 1.1–3.0) directly into validated **SPIR-V 1.6** with zero external LLVM or third-party shader compiler runtime dependencies.
+- **Vulkan 1.4-First Backend**: Targets modern Vulkan 1.3/1.4 features natively (`vkCmdBeginRendering` with dynamic render pass coalescing, `vkCmdPipelineBarrier2`, extended dynamic state, timeline semaphores, `ID3D11Query`, sRGB view aliasing via `VK_IMAGE_CREATE_EXTENDED_USAGE_BIT`, `Texture3D`, compute pipelines & UAVs, `VkBufferView` texel buffers, zero-copy `D3D11_MAP_WRITE_DISCARD` upload-ring sub-allocation, async `Flush`, and GPU-to-GPU blit `Present`) to minimize CPU overhead and pipeline hitching.
+- **Built-In Shader Compiler**: Translates Direct3D bytecode (**DXIL** Shader Model 6.x, **DXBC** Shader Model 4.0–5.1 including VS/PS/GS/CS, TGSM, typed UAVs, UAV atomics, and `gather4*`, and **DXSO** Shader Model 1.1–3.0) directly into validated **SPIR-V 1.6** with zero external LLVM or third-party shader compiler runtime dependencies.
 - **Inlined Graphics Spec & Frontend Modules**: Houses **Soju** (`src/soju/root.zig` + `include/vulkan/` C headers for Vulkan 1.4 & SPIR-V 1.6) and **Schnapps** (reserved future GLSL frontend) — see [docs/INLINED_SUBSYSTEMS.md](docs/INLINED_SUBSYSTEMS.md).
-- **3-Tier Core + Engine + Direct-Hook (`GameHooks`) Architecture (`src/game_fixes.zig`, `src/engines/`, `src/games/`)**: Universal DXGI, Direct3D, SPIR-V, and Vulkan fixes stay in Tier 1 core subsystems, reusable engine hook bundles (`unity.zig`, `ue4.zig`, `ue5.zig`) live in Tier 2 `src/engines/`, and title-specific flags and zero-overhead optional `GameHooks` (`on_init`, `on_swapchain_create`, `on_present`, `on_create_shader`) are isolated in Tier 3 `src/games/g<appid>_<slug>.zig` modules with zero cross-game bleed — see [docs/GAME_HOOKS.md](docs/GAME_HOOKS.md).
+- **3-Tier Layered Compatibility & Direct-Hook (`GameHooks`) Architecture (`src/game_fixes.zig`, `src/engines/`, `src/games/`)**: Universal DXGI, Direct3D, SPIR-V, and Vulkan fixes stay in Tier 1 core subsystems with concrete `CorePolicy` defaults; reusable engine `PolicyOverrides` & hook bundles (`generic.zig`, `unity.zig`, `ue4.zig`, `ue5.zig`, `sdl_love.zig`, selectable via `PISCO_ENGINE`) live in Tier 2 `src/engines/`; and title-specific `PolicyOverrides` (`CorePolicy |> Engine.overrides |> Game.overrides`) and zero-overhead optional `GameHooks` (`on_init`, `on_swapchain_create`, `on_present`, `on_present_frame`, `on_create_shader`, `on_draw`, `on_clear`, `on_dispatch`) are isolated in Tier 3 `src/games/g<appid>_<slug>.zig` modules with zero cross-game bleed — see [docs/GAME_HOOKS.md](docs/GAME_HOOKS.md).
 - **First-Class Vodka & Pisco Integration**: Pairs seamlessly with Vodka's dual **X11/XWayland** (`VK_KHR_xlib_surface`, default for Steam Overlay `LD_PRELOAD`) and opt-in native **Wayland** (`VK_KHR_wayland_surface`) WSI bridges, high-refresh **240Hz / 360Hz / 480Hz** triple-buffered swapchains, HDR10 (ST2084) & VRR/tearing, sleep-based frame pacing via `BITTERS_MAX_FPS` / `PISCO_FPS_LIMIT` (**500 FPS default ceiling**, `1`–`500` configurable, `0` or `unlimited` to disable — preventing runaway 3000+ FPS menu thermal spikes while letting games hit up to 500 FPS), persistent per-GPU `VkPipelineCache` (`BITTERS_SHADER_CACHE_PATH`), and fullscreen surface-extent scaling. Set `BITTERS_TRACE=1` for opt-in D3D11 diagnostic tracing.
 
 ---
@@ -89,7 +92,7 @@ Useful `build.zig` options:
 
 Bitters is the Direct3D/DXGI graphics layer of an Apache-2.0 Zig compatibility stack:
 
-- **[Pisco](https://github.com/buntatoes/pisco)** — Steam Play compatibility tool, native Zig launcher/tooling, and inlined **Campari** / **Cask** / **Decant**.
+- **[Pisco](https://github.com/buntatoes/pisco)** — Steam Play compatibility tool, static Go launcher & companion CLIs (`pisco`, `pisco-regress`, `pisco-clean`), native Zig prefix/PE tooling, and inlined **Campari** / **Cask** / **Decant**.
 - **[Vodka](https://github.com/buntatoes/vodka)** — Standalone Windows compatibility runtime built from scratch in Zig and inline assembly.
 - **[Tonic](https://github.com/buntatoes/tonic)** — From-scratch SAPI 5 (`sapi.dll`) speech synthesis (Klatt formant TTS, optional host `libspeechd` bridge) & finite-grammar MFCC/DTW voice-command engine in Zig (early alpha).
 - **[Coupe](https://github.com/buntatoes/coupe)**, **[Potato](https://github.com/buntatoes/potato)**, & **[Tumbler](https://github.com/buntatoes/tumbler)** — Companion Apache-2.0 Zig SIMD math (`libgraphene-1.0`), XR 1.1 loader/bridge (`libopenxr_loader.so` + `vodkaopenxr`), and AV1 decoder (`libdav1d` C-ABI) libraries.

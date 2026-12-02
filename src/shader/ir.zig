@@ -9,10 +9,12 @@ const dxbc = @import("dxbc.zig");
 
 pub const ValueId = u32;
 pub const BlockId = u32;
+// Sentinel SSA value ID: if this bastard ever leaks into an emitted operand, the entire CFG gets yeeted straight into the sun with its pants around its ankles.
 pub const INVALID_VALUE: ValueId = std.math.maxInt(ValueId);
 
 pub const ShaderStage = enum {
     vertex,
+    geometry,
     fragment,
     compute,
 };
@@ -44,6 +46,7 @@ pub const Type = union(enum) {
     pub const vec3u: Type = .{ .vector = .{ .elem = .u32, .count = 3 } };
     pub const vec4u: Type = .{ .vector = .{ .elem = .u32, .count = 4 } };
     pub const vec2i: Type = .{ .vector = .{ .elem = .i32, .count = 2 } };
+    pub const vec3i: Type = .{ .vector = .{ .elem = .i32, .count = 3 } };
     pub const vec4i: Type = .{ .vector = .{ .elem = .i32, .count = 4 } };
     pub const vec4b: Type = .{ .vector = .{ .elem = .bool, .count = 4 } };
 
@@ -62,6 +65,13 @@ pub const Builtin = enum {
     vertex_id,
     instance_id,
     global_invocation_id,
+    workgroup_id,
+    local_invocation_id,
+    local_invocation_index,
+    primitive_id,
+    sample_mask,
+    layer,
+    gs_invocation_id,
 };
 
 pub const IoDirection = enum {
@@ -79,12 +89,26 @@ pub const IoVar = struct {
     semantic_index: u32,
 };
 
+pub const ResourceReturnType = enum(u8) {
+    float = 0,
+    uint = 1,
+    sint = 2,
+};
+
 pub const DescriptorKind = enum {
     uniform_buffer,
     sampled_image_2d,
+    sampled_image_3d,
+    sampled_image_cube,
+    sampled_image_2d_array,
+    sampled_image_cube_array,
+    uniform_texel_buffer,
     sampler,
     storage_buffer_ro,
     storage_buffer_rw,
+    storage_image_2d,
+    storage_image_3d,
+    storage_texel_buffer,
 };
 
 /// Flat Vulkan descriptor set 0 binding layout bases:
@@ -96,9 +120,30 @@ pub const BindingBase = struct {
     pub const sampler: u32 = 144;
     pub const uav: u32 = 160;
     pub const fragment_offset: u32 = 256;
+    pub const geometry_offset: u32 = 512;
 
     pub fn stageOffset(stage: ShaderStage) u32 {
-        return if (stage == .fragment) fragment_offset else 0;
+        return switch (stage) {
+            .fragment => fragment_offset,
+            .geometry => geometry_offset,
+            else => 0,
+        };
+    }
+
+    pub fn bindingFor(stage: ShaderStage, kind: DescriptorKind, slot: u32) u32 {
+        return stageOffset(stage) + switch (kind) {
+            .uniform_buffer => cbuffer + slot,
+            .sampled_image_2d,
+            .sampled_image_3d,
+            .sampled_image_cube,
+            .sampled_image_2d_array,
+            .sampled_image_cube_array,
+            .uniform_texel_buffer,
+            .storage_buffer_ro,
+            => srv + slot,
+            .sampler => sampler + slot,
+            .storage_buffer_rw, .storage_image_2d, .storage_image_3d, .storage_texel_buffer => uav + slot,
+        };
     }
 };
 
@@ -109,10 +154,18 @@ pub const DescriptorBinding = struct {
     binding: u32,
     cbuffer_vec4_count: u32 = 0,
     stride_bytes: u32 = 4,
+    ret_type: ResourceReturnType = .float,
+    is_typed_uav_buf: bool = false,
+    is_structured: bool = false,
+    is_depth_compare: bool = false,
 };
 
 pub const BinaryOp = struct { lhs: ValueId, rhs: ValueId };
-pub const SampleDrefOp = struct { texture_binding: u32, sampler_binding: u32, coord: ValueId, dref: ValueId };
+pub const BitfieldExtractOp = struct { width: ValueId, offset: ValueId, src: ValueId };
+pub const SampleDrefOp = struct { texture_binding: u32, sampler_binding: u32, coord: ValueId, dref: ValueId, const_offset: ?[3]i8 = null };
+pub const AtomicKind = enum { iadd, bit_and, bit_or, bit_xor, xchg, cmp_xchg, imin, imax, umin, umax };
+pub const SwitchCase = struct { literal: u32, target: BlockId };
+pub const TgsmDecl = struct { reg: u32, word_count: u32, stride_bytes: u32, is_structured: bool = false };
 
 pub const IrOp = union(enum) {
     dead,
@@ -125,7 +178,10 @@ pub const IrOp = union(enum) {
     const_vec4i: [4]i32,
 
     load_input: struct { io_index: u32 },
+    load_gs_input: struct { io_index: u32, vertex_index: ValueId },
     store_output: struct { io_index: u32, value: ValueId },
+    emit_vertex: void,
+    end_primitive: void,
     load_temp: struct { temp_reg: u32 },
     store_temp: struct { temp_reg: u32, value: ValueId },
 
@@ -135,14 +191,44 @@ pub const IrOp = union(enum) {
     load_indexable_temp: struct { array_index: u32, elem_index: ValueId },
     store_indexable_temp: struct { array_index: u32, elem_index: ValueId, value: ValueId },
     bool_to_vec4f_mask: ValueId,
-    sample_2d: struct { texture_binding: u32, sampler_binding: u32, coord: ValueId },
-    sample_2d_lod: struct { texture_binding: u32, sampler_binding: u32, coord: ValueId, lod: ValueId },
-    sample_2d_bias: struct { texture_binding: u32, sampler_binding: u32, coord: ValueId, bias: ValueId },
-    sample_2d_grad: struct { texture_binding: u32, sampler_binding: u32, coord: ValueId, ddx: ValueId, ddy: ValueId },
+    sample_2d: struct { texture_binding: u32, sampler_binding: u32, coord: ValueId, const_offset: ?[3]i8 = null },
+    sample_2d_lod: struct { texture_binding: u32, sampler_binding: u32, coord: ValueId, lod: ValueId, const_offset: ?[3]i8 = null },
+    sample_2d_bias: struct { texture_binding: u32, sampler_binding: u32, coord: ValueId, bias: ValueId, const_offset: ?[3]i8 = null },
+    sample_2d_grad: struct { texture_binding: u32, sampler_binding: u32, coord: ValueId, ddx: ValueId, ddy: ValueId, const_offset: ?[3]i8 = null },
     sample_2d_dref: SampleDrefOp,
     sample_2d_dref_lz: SampleDrefOp,
-    texel_fetch_2d: struct { texture_binding: u32, coord: ValueId, lod: ValueId },
+    texel_fetch_2d: struct { texture_binding: u32, coord: ValueId, lod: ValueId, const_offset: ?[3]i8 = null },
     resinfo_2d: struct { texture_binding: u32, mip_level: ValueId, return_type: dxbc.ResinfoReturnType },
+    gather4: struct { texture_binding: u32, sampler_binding: u32, coord: ValueId, component: u32, const_offset: ?[3]i8 = null },
+    gather4_c: struct { texture_binding: u32, sampler_binding: u32, coord: ValueId, dref: ValueId, const_offset: ?[3]i8 = null },
+    lod_query: struct { texture_binding: u32, sampler_binding: u32, coord: ValueId },
+    load_uav_typed: struct { binding_index: u32, coord: ValueId },
+    store_uav_typed: struct { binding_index: u32, coord: ValueId, value: ValueId },
+    load_tgsm_raw: struct { tgsm_index: u32, byte_offset: ValueId },
+    store_tgsm_raw: struct { tgsm_index: u32, byte_offset: ValueId, value: ValueId, write_mask: u4 },
+    load_tgsm_structured: struct { tgsm_index: u32, elem_index: ValueId, byte_offset: ValueId },
+    store_tgsm_structured: struct { tgsm_index: u32, elem_index: ValueId, byte_offset: ValueId, value: ValueId, write_mask: u4 },
+    sync_barrier: u4,
+    atomic_uav: struct {
+        binding_index: u32,
+        elem_index: ValueId,
+        byte_offset: ValueId,
+        op: AtomicKind,
+        src0: ValueId,
+        src1: ValueId,
+        is_structured: bool,
+        returns_old: bool,
+    },
+    atomic_tgsm: struct {
+        tgsm_index: u32,
+        elem_index: ValueId,
+        byte_offset: ValueId,
+        op: AtomicKind,
+        src0: ValueId,
+        src1: ValueId,
+        is_structured: bool,
+        returns_old: bool,
+    },
     load_structured: struct { binding_index: u32, elem_index: ValueId, byte_offset: ValueId },
     store_structured: struct {
         binding_index: u32,
@@ -175,6 +261,7 @@ pub const IrOp = union(enum) {
     bitcast_f32_to_u32: ValueId,
     bitcast_u32_to_f32: ValueId,
     bitcast_u32_to_i32: ValueId,
+    bitcast_i32_to_u32: ValueId,
     bitcast_vec4f_to_vec4u: ValueId,
     bitcast_vec4f_to_vec4i: ValueId,
     bitcast_vec4u_to_vec4f: ValueId,
@@ -247,6 +334,21 @@ pub const IrOp = union(enum) {
 
     test_nonzero: ValueId, // scalar f32 or u32 -> bool (bitcast u32 != 0)
     test_zero: ValueId, // scalar f32 or u32 -> bool (bitcast u32 == 0)
+
+    f32tof16: ValueId,
+    f16tof32: ValueId,
+    uaddc_sum: BinaryOp,
+    uaddc_carry: BinaryOp,
+    usubb_diff: BinaryOp,
+    usubb_borrow: BinaryOp,
+    countbits: ValueId,
+    firstbit_hi: ValueId,
+    firstbit_lo: ValueId,
+    firstbit_shi: ValueId,
+    bfrev: ValueId,
+    ubfe: BitfieldExtractOp,
+    ibfe: BitfieldExtractOp,
+    bfi: struct { width: ValueId, offset: ValueId, insert: ValueId, base: ValueId },
 };
 
 pub const IrInst = struct {
@@ -269,6 +371,11 @@ pub const Terminator = union(enum) {
         true_block: BlockId,
         false_block: BlockId,
     },
+    switch_branch: struct {
+        selector: ValueId,
+        default_block: BlockId,
+        cases: []SwitchCase,
+    },
 };
 
 pub const BasicBlock = struct {
@@ -279,6 +386,10 @@ pub const BasicBlock = struct {
 
     pub fn deinit(self: *BasicBlock, allocator: std.mem.Allocator) void {
         self.insts.deinit(allocator);
+        switch (self.terminator) {
+            .switch_branch => |sb| if (sb.cases.len > 0) allocator.free(sb.cases),
+            else => {},
+        }
     }
 };
 
@@ -290,12 +401,18 @@ pub const IndexableTempDecl = struct {
 pub const IrModule = struct {
     stage: ShaderStage,
     workgroup_size: [3]u32 = .{ 1, 1, 1 },
+    gs_input_vertices: u32 = 3,
+    gs_input_primitive: u32 = 3,
+    gs_output_topology: u32 = 5,
+    gs_max_output_vertices: u32 = 3,
+    gs_invocations: u32 = 1,
     temp_count: u32 = 0,
     uses_temp_slots: bool = false,
     io_vars: std.ArrayList(IoVar) = .empty,
     bindings: std.ArrayList(DescriptorBinding) = .empty,
     icb_data: [][4]u32 = &.{},
     indexable_temps: std.ArrayList(IndexableTempDecl) = .empty,
+    tgsm_decls: std.ArrayList(TgsmDecl) = .empty,
     values: std.ArrayList(IrInst) = .empty,
     blocks: std.ArrayList(BasicBlock) = .empty,
 
@@ -304,6 +421,7 @@ pub const IrModule = struct {
         self.bindings.deinit(allocator);
         if (self.icb_data.len > 0) allocator.free(self.icb_data);
         self.indexable_temps.deinit(allocator);
+        self.tgsm_decls.deinit(allocator);
         self.values.deinit(allocator);
         for (self.blocks.items) |*blk| blk.deinit(allocator);
         self.blocks.deinit(allocator);
@@ -336,6 +454,7 @@ pub const LowerError = error{
 fn mapStage(pt: dxbc.ProgramType) LowerError!ShaderStage {
     return switch (pt) {
         .vertex => .vertex,
+        .geometry => .geometry,
         .pixel => .fragment,
         .compute => .compute,
         else => error.UnsupportedStage,
@@ -350,6 +469,8 @@ fn mapBuiltin(stage: ShaderStage, dir: IoDirection, sv: dxbc.SystemValueType, se
         .is_front_face => return .front_facing,
         .vertex_id => return .vertex_id,
         .instance_id => return .instance_id,
+        .primitive_id => return .primitive_id,
+        .render_target_array_index => return .layer,
         else => {},
     }
     if (std.ascii.eqlIgnoreCase(sem, "SV_Position")) {
@@ -360,15 +481,19 @@ fn mapBuiltin(stage: ShaderStage, dir: IoDirection, sv: dxbc.SystemValueType, se
     if (std.ascii.eqlIgnoreCase(sem, "SV_IsFrontFace")) return .front_facing;
     if (std.ascii.eqlIgnoreCase(sem, "SV_VertexID")) return .vertex_id;
     if (std.ascii.eqlIgnoreCase(sem, "SV_InstanceID")) return .instance_id;
+    if (std.ascii.eqlIgnoreCase(sem, "SV_PrimitiveID")) return .primitive_id;
+    if (std.ascii.eqlIgnoreCase(sem, "SV_RenderTargetArrayIndex")) return .layer;
+    if (std.ascii.eqlIgnoreCase(sem, "SV_GSInstanceID")) return .gs_invocation_id;
     return .none;
 }
 
 fn mapIoType(comp: dxbc.RegisterComponentType, builtin: Builtin) Type {
     return switch (builtin) {
-        .vertex_id, .instance_id => Type.u32_ty,
+        .vertex_id, .instance_id, .local_invocation_index, .primitive_id, .sample_mask => Type.u32_ty,
+        .layer, .gs_invocation_id => Type.i32_ty,
         .front_facing => Type.bool_ty,
         .frag_depth => Type.f32_ty,
-        .global_invocation_id => Type.vec3u,
+        .global_invocation_id, .workgroup_id, .local_invocation_id => Type.vec3u,
         else => switch (comp) {
             .uint32 => Type.vec4u,
             .sint32 => Type.vec4i,
@@ -388,6 +513,14 @@ const CfFrame = union(enum) {
         continue_block: BlockId,
         merge_block: BlockId,
     },
+    switch_block: struct {
+        header_block: BlockId,
+        merge_block: BlockId,
+        default_block: ?BlockId,
+        selector: ValueId,
+        cases: std.ArrayList(SwitchCase),
+        has_cur_body: bool,
+    },
 };
 
 const LowerCtx = struct {
@@ -402,12 +535,24 @@ const LowerCtx = struct {
     out_shadow_temps: std.ArrayList(u32) = .empty,
     cf_stack: std.ArrayList(CfFrame) = .empty,
     thread_id_io: ?u32 = null,
+    workgroup_id_io: ?u32 = null,
+    local_id_io: ?u32 = null,
+    local_idx_io: ?u32 = null,
+    prim_id_io: ?u32 = null,
+    sample_mask_io: ?u32 = null,
+    gs_invoc_io: ?u32 = null,
 
     fn deinit(self: *LowerCtx) void {
         self.ssa_regs.deinit(self.allocator);
         self.reg_dirty.deinit(self.allocator);
         self.out_regs.deinit(self.allocator);
         self.out_shadow_temps.deinit(self.allocator);
+        for (self.cf_stack.items) |*f| {
+            switch (f.*) {
+                .switch_block => |*sb| sb.cases.deinit(self.allocator),
+                else => {},
+            }
+        }
         self.cf_stack.deinit(self.allocator);
     }
 
@@ -484,6 +629,65 @@ const LowerCtx = struct {
         return idx;
     }
 
+    fn ensureBuiltinVec3uIo(self: *LowerCtx, cache: *?u32, reg_tag: u32, builtin: Builtin, sem: []const u8) !u32 {
+        if (cache.*) |idx| return idx;
+        const idx: u32 = @intCast(self.ir.io_vars.items.len);
+        try self.ir.io_vars.append(self.allocator, .{
+            .register = reg_tag,
+            .direction = .input,
+            .location = 0,
+            .builtin = builtin,
+            .ty = if (builtin == .local_invocation_index or builtin == .primitive_id or builtin == .sample_mask) Type.u32_ty else Type.vec3u,
+            .semantic_name = sem,
+            .semantic_index = 0,
+        });
+        cache.* = idx;
+        return idx;
+    }
+
+    fn findOrCreateTgsm(self: *LowerCtx, reg: u32, word_count: u32, stride_bytes: u32) !u32 {
+        const safe_stride = @max(stride_bytes, 4);
+        const safe_words = @max(word_count, 1);
+        for (self.ir.tgsm_decls.items, 0..) |*t, i| {
+            if (t.reg == reg) {
+                if (safe_words > t.word_count) t.word_count = safe_words;
+                if (t.stride_bytes == 0) t.stride_bytes = safe_stride;
+                return @intCast(i);
+            }
+        }
+        const idx: u32 = @intCast(self.ir.tgsm_decls.items.len);
+        try self.ir.tgsm_decls.append(self.allocator, .{
+            .reg = reg,
+            .word_count = safe_words,
+            .stride_bytes = safe_stride,
+        });
+        return idx;
+    }
+
+    fn findOrCreateSrvTexture(self: *LowerCtx, slot: u32) !u32 {
+        for (self.ir.bindings.items, 0..) |b, idx| {
+            if (b.d3d_slot == slot) {
+                switch (b.kind) {
+                    .sampled_image_2d, .sampled_image_3d, .sampled_image_cube, .sampled_image_2d_array, .sampled_image_cube_array, .uniform_texel_buffer => return @intCast(idx),
+                    else => {},
+                }
+            }
+        }
+        return self.findOrCreateBinding(.sampled_image_2d, slot, 0, 0);
+    }
+
+    fn findUavBinding(self: *LowerCtx, slot: u32) !u32 {
+        for (self.ir.bindings.items, 0..) |b, idx| {
+            if (b.d3d_slot == slot) {
+                switch (b.kind) {
+                    .storage_buffer_rw, .storage_image_2d, .storage_image_3d, .storage_texel_buffer => return @intCast(idx),
+                    else => {},
+                }
+            }
+        }
+        return self.findOrCreateBinding(.storage_buffer_rw, slot, 0, 16);
+    }
+
     fn findOrCreateBinding(
         self: *LowerCtx,
         kind: DescriptorKind,
@@ -494,17 +698,11 @@ const LowerCtx = struct {
         for (self.ir.bindings.items, 0..) |*b, idx| {
             if (b.kind == kind and b.d3d_slot == slot) {
                 if (cbuffer_vec4_count > b.cbuffer_vec4_count) b.cbuffer_vec4_count = cbuffer_vec4_count;
-                if (stride_bytes > b.stride_bytes) b.stride_bytes = stride_bytes;
+                if (b.stride_bytes == 0 and stride_bytes != 0) b.stride_bytes = stride_bytes;
                 return @intCast(idx);
             }
         }
-        const stage_off = BindingBase.stageOffset(self.ir.stage);
-        const binding_num: u32 = stage_off + switch (kind) {
-            .uniform_buffer => BindingBase.cbuffer + slot,
-            .sampled_image_2d, .storage_buffer_ro => BindingBase.srv + slot,
-            .sampler => BindingBase.sampler + slot,
-            .storage_buffer_rw => BindingBase.uav + slot,
-        };
+        const binding_num = BindingBase.bindingFor(self.ir.stage, kind, slot);
         const idx: u32 = @intCast(self.ir.bindings.items.len);
         try self.ir.bindings.append(self.allocator, .{
             .kind = kind,
@@ -601,7 +799,16 @@ const LowerCtx = struct {
                     .load_cbuffer = .{ .binding_index = b_idx, .vec4_index = rel.sub_index },
                 });
             },
-            else => return error.UnsupportedOperand,
+            .input_thread_id, .input_thread_group_id, .input_thread_id_in_group, .input_thread_id_in_group_flattened => blk: {
+                const sub_op = dxbc.Operand{
+                    .operand_type = rel.operand_type,
+                };
+                break :blk try self.readSourceVec4Raw(sub_op);
+            },
+            else => {
+                dxbc.recordDiag(2, 0, @intFromEnum(rel.operand_type), 99, 0);
+                return error.UnsupportedOperand;
+            },
         };
         const lane_f = try self.ir.emit(self.allocator, self.cur_block, Type.f32_ty, .{
             .extract = .{ .src = vec_val, .index = rel.component },
@@ -620,9 +827,16 @@ const LowerCtx = struct {
         var base: ValueId = switch (op.operand_type) {
             .temp => try self.readTemp(op.indices[0]),
             .input => blk: {
-                const io_idx = try self.findOrCreateIo(.input, op.indices[0]);
+                const is_gs_2d = (self.ir.stage == .geometry and op.index_dim >= 2);
+                const reg_num: u32 = if (is_gs_2d) op.indices[1] else op.indices[0];
+                const io_idx = try self.findOrCreateIo(.input, reg_num);
                 const io_ty = self.ir.io_vars.items[io_idx].ty;
-                const loaded = try self.ir.emit(self.allocator, self.cur_block, io_ty, .{
+                const loaded = if (is_gs_2d) blk_gs: {
+                    const vtx_idx = try self.readRelIndexU32(op.indices[0], op.rel_indices[0]);
+                    break :blk_gs try self.ir.emit(self.allocator, self.cur_block, io_ty, .{
+                        .load_gs_input = .{ .io_index = io_idx, .vertex_index = vtx_idx },
+                    });
+                } else try self.ir.emit(self.allocator, self.cur_block, io_ty, .{
                     .load_input = .{ .io_index = io_idx },
                 });
                 if (io_ty.eql(Type.vec4u)) {
@@ -637,6 +851,16 @@ const LowerCtx = struct {
                     // Scalar u32 built-ins (SV_VertexID, SV_InstanceID) -> bitcast to f32 and splat to vec4f.
                     const as_f = try self.ir.emit(self.allocator, self.cur_block, Type.f32_ty, .{
                         .bitcast_u32_to_f32 = loaded,
+                    });
+                    break :blk try self.ir.emit(self.allocator, self.cur_block, Type.vec4f, .{
+                        .splat_f32_to_vec4 = as_f,
+                    });
+                } else if (io_ty.eql(Type.i32_ty)) {
+                    const as_u = try self.ir.emit(self.allocator, self.cur_block, Type.u32_ty, .{
+                        .bitcast_i32_to_u32 = loaded,
+                    });
+                    const as_f = try self.ir.emit(self.allocator, self.cur_block, Type.f32_ty, .{
+                        .bitcast_u32_to_f32 = as_u,
                     });
                     break :blk try self.ir.emit(self.allocator, self.cur_block, Type.vec4f, .{
                         .splat_f32_to_vec4 = as_f,
@@ -660,6 +884,59 @@ const LowerCtx = struct {
                 break :blk try self.ir.emit(self.allocator, self.cur_block, Type.vec4f, .{
                     .vec3u_to_vec4f_bits = tid,
                 });
+            },
+            .input_thread_group_id => blk: {
+                const io_idx = try self.ensureBuiltinVec3uIo(&self.workgroup_id_io, std.math.maxInt(u32) - 2, .workgroup_id, "SV_GroupID");
+                const gid = try self.ir.emit(self.allocator, self.cur_block, Type.vec3u, .{
+                    .load_input = .{ .io_index = io_idx },
+                });
+                break :blk try self.ir.emit(self.allocator, self.cur_block, Type.vec4f, .{
+                    .vec3u_to_vec4f_bits = gid,
+                });
+            },
+            .input_thread_id_in_group => blk: {
+                const io_idx = try self.ensureBuiltinVec3uIo(&self.local_id_io, std.math.maxInt(u32) - 3, .local_invocation_id, "SV_GroupThreadID");
+                const lid = try self.ir.emit(self.allocator, self.cur_block, Type.vec3u, .{
+                    .load_input = .{ .io_index = io_idx },
+                });
+                break :blk try self.ir.emit(self.allocator, self.cur_block, Type.vec4f, .{
+                    .vec3u_to_vec4f_bits = lid,
+                });
+            },
+            .input_thread_id_in_group_flattened => blk: {
+                const io_idx = try self.ensureBuiltinVec3uIo(&self.local_idx_io, std.math.maxInt(u32) - 4, .local_invocation_index, "SV_GroupIndex");
+                const lidx = try self.ir.emit(self.allocator, self.cur_block, Type.u32_ty, .{
+                    .load_input = .{ .io_index = io_idx },
+                });
+                const as_f = try self.ir.emit(self.allocator, self.cur_block, Type.f32_ty, .{
+                    .bitcast_u32_to_f32 = lidx,
+                });
+                break :blk try self.ir.emit(self.allocator, self.cur_block, Type.vec4f, .{
+                    .splat_f32_to_vec4 = as_f,
+                });
+            },
+            .input_gs_instance_id => blk: {
+                const io_idx = blk_io: {
+                    if (self.gs_invoc_io) |ex| break :blk_io ex;
+                    const idx: u32 = @intCast(self.ir.io_vars.items.len);
+                    try self.ir.io_vars.append(self.allocator, .{
+                        .register = std.math.maxInt(u32) - 7,
+                        .direction = .input,
+                        .location = 0,
+                        .builtin = .gs_invocation_id,
+                        .ty = Type.i32_ty,
+                        .semantic_name = "SV_GSInstanceID",
+                        .semantic_index = 0,
+                    });
+                    self.gs_invoc_io = idx;
+                    break :blk_io idx;
+                };
+                const inv_i = try self.ir.emit(self.allocator, self.cur_block, Type.i32_ty, .{
+                    .load_input = .{ .io_index = io_idx },
+                });
+                const as_u = try self.ir.emit(self.allocator, self.cur_block, Type.u32_ty, .{ .bitcast_i32_to_u32 = inv_i });
+                const as_f = try self.ir.emit(self.allocator, self.cur_block, Type.f32_ty, .{ .bitcast_u32_to_f32 = as_u });
+                break :blk try self.ir.emit(self.allocator, self.cur_block, Type.vec4f, .{ .splat_f32_to_vec4 = as_f });
             },
             .constant_buffer => blk: {
                 const slot = op.indices[0];
@@ -712,6 +989,9 @@ const LowerCtx = struct {
             .input_primitive_id => try self.ir.emit(self.allocator, self.cur_block, Type.vec4f, .{
                 .const_vec4f = .{ 0.0, 0.0, 0.0, 0.0 },
             }),
+            .null_reg, .cycle_counter => try self.ir.emit(self.allocator, self.cur_block, Type.vec4f, .{
+                .const_vec4f = .{ 0.0, 0.0, 0.0, 0.0 },
+            }),
             .immediate32 => try self.ir.emit(self.allocator, self.cur_block, Type.vec4f, .{
                 .const_vec4f = .{
                     op.immFloat(0),
@@ -720,7 +1000,10 @@ const LowerCtx = struct {
                     op.immFloat(3),
                 },
             }),
-            else => return error.UnsupportedOperand,
+            else => {
+                dxbc.recordDiag(2, 0, @intFromEnum(op.operand_type), @intFromEnum(op.selection_mode), @intFromEnum(op.num_components));
+                return error.UnsupportedOperand;
+            },
         };
 
         // Apply swizzle if non-identity.
@@ -857,6 +1140,7 @@ const LowerCtx = struct {
         }
 
         switch (dst.operand_type) {
+            .null_reg => return,
             .temp => {
                 const reg = dst.indices[0];
                 try self.ensureTempCount(reg + 1);
@@ -958,24 +1242,52 @@ const LowerCtx = struct {
                     .store_output = .{ .io_index = io_idx, .value = depth_f },
                 });
             },
-            .null_reg => {},
             else => return error.UnsupportedOperand,
         }
     }
 
     fn findEnclosingLoop(self: *const LowerCtx) ?struct { continue_block: BlockId, merge_block: BlockId } {
+        findEnclosingLoop_lbl: {
+            var i = self.cf_stack.items.len;
+            while (i > 0) {
+                i -= 1;
+                switch (self.cf_stack.items[i]) {
+                    .loop_block => |lb| return .{
+                        .continue_block = lb.continue_block,
+                        .merge_block = lb.merge_block,
+                    },
+                    else => {},
+                }
+            }
+            break :findEnclosingLoop_lbl;
+        }
+        return null;
+    }
+
+    fn findEnclosingBreakMerge(self: *const LowerCtx) ?BlockId {
         var i = self.cf_stack.items.len;
         while (i > 0) {
             i -= 1;
             switch (self.cf_stack.items[i]) {
-                .loop_block => |lb| return .{
-                    .continue_block = lb.continue_block,
-                    .merge_block = lb.merge_block,
-                },
+                .loop_block => |lb| return lb.merge_block,
+                .switch_block => |sb| return sb.merge_block,
                 else => {},
             }
         }
         return null;
+    }
+
+    fn extractSampleCoord(self: *LowerCtx, addr: ValueId, kind: DescriptorKind) LowerError!ValueId {
+        return switch (kind) {
+            .sampled_image_2d => self.ir.emit(self.allocator, self.cur_block, Type.vec2f, .{
+                .swizzle = .{ .src = addr, .swizzle = .{ 0, 1, 0, 0 }, .out_count = 2 },
+            }),
+            .sampled_image_3d, .sampled_image_cube, .sampled_image_2d_array => self.ir.emit(self.allocator, self.cur_block, Type.vec3f, .{
+                .swizzle = .{ .src = addr, .swizzle = .{ 0, 1, 2, 0 }, .out_count = 3 },
+            }),
+            .sampled_image_cube_array => addr,
+            else => addr,
+        };
     }
 };
 
@@ -1048,13 +1360,25 @@ pub fn lowerDxbcToIr(allocator: std.mem.Allocator, mod: *const dxbc.DxbcModule) 
     };
     defer ctx.deinit();
 
-    // Detect if control flow exists so temps stay consistent across blocks.
+    // Detect control flow and UAV slots targeted by atomic operations.
+    var uav_has_atomic: u64 = 0;
     for (mod.instructions) |inst| {
         switch (inst.opcode) {
-            .if_op, .loop, .discard, .retc => {
+            .if_op, .loop, .switch_op, .discard, .retc => {
                 ctx.has_control_flow = true;
                 ir.uses_temp_slots = true;
-                break;
+            },
+            .atomic_and, .atomic_or, .atomic_xor, .atomic_cmp_store, .atomic_iadd, .atomic_imax, .atomic_imin, .atomic_umax, .atomic_umin => {
+                if (inst.operand_count > 0 and inst.operands[0].operand_type == .unordered_access_view) {
+                    const s = inst.operands[0].indices[0];
+                    if (s < 64) uav_has_atomic |= (@as(u64, 1) << @intCast(s));
+                }
+            },
+            .imm_atomic_iadd, .imm_atomic_and, .imm_atomic_or, .imm_atomic_xor, .imm_atomic_exch, .imm_atomic_cmp_exch, .imm_atomic_imax, .imm_atomic_imin, .imm_atomic_umax, .imm_atomic_umin => {
+                if (inst.operand_count > 1 and inst.operands[1].operand_type == .unordered_access_view) {
+                    const s = inst.operands[1].indices[0];
+                    if (s < 64) uav_has_atomic |= (@as(u64, 1) << @intCast(s));
+                }
             },
             else => {},
         }
@@ -1120,7 +1444,100 @@ pub fn lowerDxbcToIr(allocator: std.mem.Allocator, mod: *const dxbc.DxbcModule) 
                 }
                 continue;
             },
+            .case_op => {
+                if (ctx.cf_stack.items.len == 0) return error.UnbalancedControlFlow;
+                const top = &ctx.cf_stack.items[ctx.cf_stack.items.len - 1];
+                switch (top.*) {
+                    .switch_block => |*sb| {
+                        const lit: u32 = if (inst.operand_count >= 1) inst.operands[0].imm32[0] else 0;
+                        var target_blk = ctx.cur_block;
+                        if (ctx.block_terminated or sb.has_cur_body) {
+                            target_blk = try ir.addBlock(allocator);
+                            if (!ctx.block_terminated) {
+                                try ctx.flushDirtyTemps();
+                                ir.blocks.items[ctx.cur_block].terminator = .{ .branch = target_blk };
+                            }
+                            ctx.cur_block = target_blk;
+                            ctx.block_terminated = false;
+                            ctx.invalidateSsaCache();
+                        }
+                        var dup = false;
+                        for (sb.cases.items) |c| {
+                            if (c.literal == lit) {
+                                dup = true;
+                                break;
+                            }
+                        }
+                        if (!dup) {
+                            try sb.cases.append(allocator, .{ .literal = lit, .target = target_blk });
+                        }
+                        sb.has_cur_body = false;
+                    },
+                    else => return error.UnbalancedControlFlow,
+                }
+                continue;
+            },
+            .default_op => {
+                if (ctx.cf_stack.items.len == 0) return error.UnbalancedControlFlow;
+                const top = &ctx.cf_stack.items[ctx.cf_stack.items.len - 1];
+                switch (top.*) {
+                    .switch_block => |*sb| {
+                        var target_blk = ctx.cur_block;
+                        if (ctx.block_terminated or sb.has_cur_body) {
+                            target_blk = try ir.addBlock(allocator);
+                            if (!ctx.block_terminated) {
+                                try ctx.flushDirtyTemps();
+                                ir.blocks.items[ctx.cur_block].terminator = .{ .branch = target_blk };
+                            }
+                            ctx.cur_block = target_blk;
+                            ctx.block_terminated = false;
+                            ctx.invalidateSsaCache();
+                        }
+                        sb.default_block = target_blk;
+                        sb.has_cur_body = false;
+                    },
+                    else => return error.UnbalancedControlFlow,
+                }
+                continue;
+            },
+            .endswitch => {
+                if (ctx.cf_stack.items.len == 0) return error.UnbalancedControlFlow;
+                var frame = ctx.cf_stack.pop().?;
+                switch (frame) {
+                    .switch_block => |*sb| {
+                        if (!ctx.block_terminated) {
+                            try ctx.flushDirtyTemps();
+                            ir.blocks.items[ctx.cur_block].terminator = .{ .branch = sb.merge_block };
+                        }
+                        const def_blk = sb.default_block orelse sb.merge_block;
+                        ir.blocks.items[sb.header_block].terminator = .{
+                            .switch_branch = .{
+                                .selector = sb.selector,
+                                .default_block = def_blk,
+                                .cases = try sb.cases.toOwnedSlice(allocator),
+                            },
+                        };
+                        ctx.cur_block = sb.merge_block;
+                        ctx.block_terminated = false;
+                        ctx.invalidateSsaCache();
+                    },
+                    else => return error.UnbalancedControlFlow,
+                }
+                continue;
+            },
             else => {},
+        }
+
+        // Track if switch case body has executed real instructions (for fallthrough detection).
+        if (!ctx.block_terminated and ctx.cf_stack.items.len > 0) {
+            const top = &ctx.cf_stack.items[ctx.cf_stack.items.len - 1];
+            switch (top.*) {
+                .switch_block => |*sb| switch (inst.opcode) {
+                    .dcl_global_flags, .dcl_temps, .dcl_indexable_temp, .dcl_thread_group, .dcl_constantbuffer, .dcl_resource, .dcl_resource_raw, .dcl_resource_structured, .dcl_uav_structured, .dcl_uav_raw, .dcl_uav_typed, .dcl_tgsm_raw, .dcl_tgsm_structured, .dcl_sampler, .dcl_input, .dcl_input_sgv, .dcl_input_siv, .dcl_input_ps, .dcl_input_ps_sgv, .dcl_input_ps_siv, .dcl_output, .dcl_output_sgv, .dcl_output_siv => {},
+                    else => sb.has_cur_body = true,
+                },
+                else => {},
+            }
         }
 
         // Declarations can occur at top of shader; ignore dead code after unconditional terminator.
@@ -1153,10 +1570,20 @@ pub fn lowerDxbcToIr(allocator: std.mem.Allocator, mod: *const dxbc.DxbcModule) 
             .dcl_resource => {
                 const slot = inst.operands[0].indices[0];
                 const kind: DescriptorKind = switch (inst.resource_dim) {
-                    .structured_buffer, .raw_buffer, .buffer => .storage_buffer_ro,
+                    .structured_buffer, .raw_buffer => .storage_buffer_ro,
+                    .buffer => .uniform_texel_buffer,
+                    .texture3d => .sampled_image_3d,
+                    .texturecube => .sampled_image_cube,
+                    .texture2d_array => .sampled_image_2d_array,
+                    .texturecube_array => .sampled_image_cube_array,
                     else => .sampled_image_2d,
                 };
-                _ = try ctx.findOrCreateBinding(kind, slot, 0, 4);
+                const bi = try ctx.findOrCreateBinding(kind, slot, 0, 4);
+                ir.bindings.items[bi].ret_type = switch (inst.resource_return_type[0]) {
+                    3 => .sint,
+                    4 => .uint,
+                    else => .float,
+                };
                 continue;
             },
             .dcl_resource_raw => {
@@ -1166,14 +1593,82 @@ pub fn lowerDxbcToIr(allocator: std.mem.Allocator, mod: *const dxbc.DxbcModule) 
             },
             .dcl_resource_structured => {
                 const slot = inst.operands[0].indices[0];
-                _ = try ctx.findOrCreateBinding(.storage_buffer_ro, slot, 0, inst.structured_stride);
+                const bi = try ctx.findOrCreateBinding(.storage_buffer_ro, slot, 0, inst.structured_stride);
+                ir.bindings.items[bi].is_structured = true;
                 continue;
             },
-            .dcl_uav_structured, .dcl_uav_raw, .dcl_uav_typed => {
+            .dcl_uav_structured => {
                 const slot = inst.operands[0].indices[0];
-                _ = try ctx.findOrCreateBinding(.storage_buffer_rw, slot, 0, inst.structured_stride);
+                const bi = try ctx.findOrCreateBinding(.storage_buffer_rw, slot, 0, inst.structured_stride);
+                ir.bindings.items[bi].is_structured = true;
                 continue;
             },
+            .dcl_uav_raw => {
+                const slot = inst.operands[0].indices[0];
+                _ = try ctx.findOrCreateBinding(.storage_buffer_rw, slot, 0, 4);
+                continue;
+            },
+            .dcl_uav_typed => {
+                const slot = inst.operands[0].indices[0];
+                const is_atomic_buf = (inst.resource_dim == .buffer and slot < 64 and (uav_has_atomic & (@as(u64, 1) << @intCast(slot))) != 0);
+                const kind: DescriptorKind = switch (inst.resource_dim) {
+                    .texture2d, .texture2d_array => .storage_image_2d,
+                    .texture3d => .storage_image_3d,
+                    .buffer => if (is_atomic_buf) .storage_buffer_rw else .storage_texel_buffer,
+                    else => .storage_buffer_rw,
+                };
+                const stride: u32 = if (is_atomic_buf) 4 else 16;
+                const bi = try ctx.findOrCreateBinding(kind, slot, 0, stride);
+                ir.bindings.items[bi].ret_type = switch (inst.resource_return_type[0]) {
+                    3 => .sint,
+                    4 => .uint,
+                    else => .float,
+                };
+                ir.bindings.items[bi].is_typed_uav_buf = is_atomic_buf;
+                continue;
+            },
+            .dcl_tgsm_raw => {
+                const slot = inst.operands[0].indices[0];
+                _ = try ctx.findOrCreateTgsm(slot, @max(inst.tgsm_count / 4, 1), 4);
+                continue;
+            },
+            .dcl_tgsm_structured => {
+                const slot = inst.operands[0].indices[0];
+                const words_per_elem = @max(inst.structured_stride / 4, 1);
+                const ti = try ctx.findOrCreateTgsm(slot, words_per_elem * @max(inst.tgsm_count, 1), inst.structured_stride);
+                ir.tgsm_decls.items[ti].is_structured = true;
+                continue;
+            },
+            .dcl_gs_input_primitive => {
+                ir.gs_input_primitive = inst.gs_primitive;
+                ir.gs_input_vertices = switch (inst.gs_primitive) {
+                    1 => 1, // point
+                    2 => 2, // line
+                    3 => 3, // triangle
+                    6 => 4, // line_adj
+                    7 => 6, // triangle_adj
+                    else => 3,
+                };
+                continue;
+            },
+            .dcl_gs_output_primitive_topology => {
+                ir.gs_output_topology = inst.gs_topology;
+                continue;
+            },
+            .dcl_max_output_vertex_count => {
+                if (inst.gs_max_vertices > 0) ir.gs_max_output_vertices = inst.gs_max_vertices;
+                continue;
+            },
+            .dcl_gs_instance_count => {
+                ir.gs_invocations = @max(inst.gs_instance_count, 1);
+                continue;
+            },
+            .dcl_indexrange,
+            .dcl_function_body,
+            .dcl_function_table,
+            .dcl_interface,
+            .dcl_stream,
+            => continue,
             .dcl_sampler => {
                 const slot = inst.operands[0].indices[0];
                 _ = try ctx.findOrCreateBinding(.sampler, slot, 0, 0);
@@ -1186,6 +1681,18 @@ pub fn lowerDxbcToIr(allocator: std.mem.Allocator, mod: *const dxbc.DxbcModule) 
 
         switch (inst.opcode) {
             .nop => {},
+            .emit, .emit_stream => {
+                _ = try ir.emit(allocator, ctx.cur_block, Type.void_ty, .{ .emit_vertex = {} });
+                @memset(ctx.out_regs.items, INVALID_VALUE);
+            },
+            .cut, .cut_stream => {
+                _ = try ir.emit(allocator, ctx.cur_block, Type.void_ty, .{ .end_primitive = {} });
+            },
+            .emitthencut, .emitthencut_stream => {
+                _ = try ir.emit(allocator, ctx.cur_block, Type.void_ty, .{ .emit_vertex = {} });
+                _ = try ir.emit(allocator, ctx.cur_block, Type.void_ty, .{ .end_primitive = {} });
+                @memset(ctx.out_regs.items, INVALID_VALUE);
+            },
             .mov => {
                 const src = try ctx.readSourceVec4(inst.operands[1]);
                 try ctx.writeDest(inst.operands[0], src, inst.saturate);
@@ -1535,18 +2042,17 @@ pub fn lowerDxbcToIr(allocator: std.mem.Allocator, mod: *const dxbc.DxbcModule) 
             .sample => {
                 // sample dst, srcAddress, srcResource(t#), srcSampler(s#)
                 const addr = try ctx.readSourceVec4(inst.operands[1]);
-                const coord = try ir.emit(allocator, ctx.cur_block, Type.vec2f, .{
-                    .swizzle = .{ .src = addr, .swizzle = .{ 0, 1, 0, 0 }, .out_count = 2 },
-                });
                 const tex_slot = inst.operands[2].indices[0];
                 const samp_slot = inst.operands[3].indices[0];
-                const tex_b = try ctx.findOrCreateBinding(.sampled_image_2d, tex_slot, 0, 0);
+                const tex_b = try ctx.findOrCreateSrvTexture(tex_slot);
+                const coord = try ctx.extractSampleCoord(addr, ir.bindings.items[tex_b].kind);
                 const samp_b = try ctx.findOrCreateBinding(.sampler, samp_slot, 0, 0);
                 const sampled = try ir.emit(allocator, ctx.cur_block, Type.vec4f, .{
                     .sample_2d = .{
                         .texture_binding = tex_b,
                         .sampler_binding = samp_b,
                         .coord = coord,
+                        .const_offset = inst.texel_offset,
                     },
                 });
                 const swizzled = try ctx.applySwizzle(sampled, inst.operands[2].swizzle);
@@ -1555,10 +2061,8 @@ pub fn lowerDxbcToIr(allocator: std.mem.Allocator, mod: *const dxbc.DxbcModule) 
             .sample_l => {
                 // sample_l dst, srcAddress, srcResource(t#), srcSampler(s#), srcLOD
                 const addr = try ctx.readSourceVec4(inst.operands[1]);
-                const coord = try ir.emit(allocator, ctx.cur_block, Type.vec2f, .{
-                    .swizzle = .{ .src = addr, .swizzle = .{ 0, 1, 0, 0 }, .out_count = 2 },
-                });
-                const tex_b = try ctx.findOrCreateBinding(.sampled_image_2d, inst.operands[2].indices[0], 0, 0);
+                const tex_b = try ctx.findOrCreateSrvTexture(inst.operands[2].indices[0]);
+                const coord = try ctx.extractSampleCoord(addr, ir.bindings.items[tex_b].kind);
                 const samp_b = try ctx.findOrCreateBinding(.sampler, inst.operands[3].indices[0], 0, 0);
                 const lod = try ctx.readSourceScalarF32(inst.operands[4]);
                 const sampled = try ir.emit(allocator, ctx.cur_block, Type.vec4f, .{
@@ -1567,6 +2071,7 @@ pub fn lowerDxbcToIr(allocator: std.mem.Allocator, mod: *const dxbc.DxbcModule) 
                         .sampler_binding = samp_b,
                         .coord = coord,
                         .lod = lod,
+                        .const_offset = inst.texel_offset,
                     },
                 });
                 const swizzled = try ctx.applySwizzle(sampled, inst.operands[2].swizzle);
@@ -1575,10 +2080,8 @@ pub fn lowerDxbcToIr(allocator: std.mem.Allocator, mod: *const dxbc.DxbcModule) 
             .sample_b => {
                 // sample_b dst, srcAddress, srcResource(t#), srcSampler(s#), srcLODBias
                 const addr = try ctx.readSourceVec4(inst.operands[1]);
-                const coord = try ir.emit(allocator, ctx.cur_block, Type.vec2f, .{
-                    .swizzle = .{ .src = addr, .swizzle = .{ 0, 1, 0, 0 }, .out_count = 2 },
-                });
-                const tex_b = try ctx.findOrCreateBinding(.sampled_image_2d, inst.operands[2].indices[0], 0, 0);
+                const tex_b = try ctx.findOrCreateSrvTexture(inst.operands[2].indices[0]);
+                const coord = try ctx.extractSampleCoord(addr, ir.bindings.items[tex_b].kind);
                 const samp_b = try ctx.findOrCreateBinding(.sampler, inst.operands[3].indices[0], 0, 0);
                 const bias = try ctx.readSourceScalarF32(inst.operands[4]);
                 const sampled = try ir.emit(allocator, ctx.cur_block, Type.vec4f, .{
@@ -1587,6 +2090,7 @@ pub fn lowerDxbcToIr(allocator: std.mem.Allocator, mod: *const dxbc.DxbcModule) 
                         .sampler_binding = samp_b,
                         .coord = coord,
                         .bias = bias,
+                        .const_offset = inst.texel_offset,
                     },
                 });
                 const swizzled = try ctx.applySwizzle(sampled, inst.operands[2].swizzle);
@@ -1595,26 +2099,35 @@ pub fn lowerDxbcToIr(allocator: std.mem.Allocator, mod: *const dxbc.DxbcModule) 
             .sample_d => {
                 // sample_d dst, srcAddress, srcResource(t#), srcSampler(s#), srcXDerivatives, srcYDerivatives
                 const addr = try ctx.readSourceVec4(inst.operands[1]);
-                const coord = try ir.emit(allocator, ctx.cur_block, Type.vec2f, .{
-                    .swizzle = .{ .src = addr, .swizzle = .{ 0, 1, 0, 0 }, .out_count = 2 },
-                });
-                const tex_b = try ctx.findOrCreateBinding(.sampled_image_2d, inst.operands[2].indices[0], 0, 0);
+                const tex_b = try ctx.findOrCreateSrvTexture(inst.operands[2].indices[0]);
+                const coord = try ctx.extractSampleCoord(addr, ir.bindings.items[tex_b].kind);
                 const samp_b = try ctx.findOrCreateBinding(.sampler, inst.operands[3].indices[0], 0, 0);
                 const ddx_v4 = try ctx.readSourceVec4(inst.operands[4]);
                 const ddy_v4 = try ctx.readSourceVec4(inst.operands[5]);
-                const ddx_v2 = try ir.emit(allocator, ctx.cur_block, Type.vec2f, .{
-                    .swizzle = .{ .src = ddx_v4, .swizzle = .{ 0, 1, 0, 0 }, .out_count = 2 },
-                });
-                const ddy_v2 = try ir.emit(allocator, ctx.cur_block, Type.vec2f, .{
-                    .swizzle = .{ .src = ddy_v4, .swizzle = .{ 0, 1, 0, 0 }, .out_count = 2 },
-                });
+                const ddx_c = if (ir.bindings.items[tex_b].kind == .sampled_image_2d)
+                    try ir.emit(allocator, ctx.cur_block, Type.vec2f, .{
+                        .swizzle = .{ .src = ddx_v4, .swizzle = .{ 0, 1, 0, 0 }, .out_count = 2 },
+                    })
+                else
+                    try ir.emit(allocator, ctx.cur_block, Type.vec3f, .{
+                        .swizzle = .{ .src = ddx_v4, .swizzle = .{ 0, 1, 2, 0 }, .out_count = 3 },
+                    });
+                const ddy_c = if (ir.bindings.items[tex_b].kind == .sampled_image_2d)
+                    try ir.emit(allocator, ctx.cur_block, Type.vec2f, .{
+                        .swizzle = .{ .src = ddy_v4, .swizzle = .{ 0, 1, 0, 0 }, .out_count = 2 },
+                    })
+                else
+                    try ir.emit(allocator, ctx.cur_block, Type.vec3f, .{
+                        .swizzle = .{ .src = ddy_v4, .swizzle = .{ 0, 1, 2, 0 }, .out_count = 3 },
+                    });
                 const sampled = try ir.emit(allocator, ctx.cur_block, Type.vec4f, .{
                     .sample_2d_grad = .{
                         .texture_binding = tex_b,
                         .sampler_binding = samp_b,
                         .coord = coord,
-                        .ddx = ddx_v2,
-                        .ddy = ddy_v2,
+                        .ddx = ddx_c,
+                        .ddy = ddy_c,
+                        .const_offset = inst.texel_offset,
                     },
                 });
                 const swizzled = try ctx.applySwizzle(sampled, inst.operands[2].swizzle);
@@ -1623,10 +2136,9 @@ pub fn lowerDxbcToIr(allocator: std.mem.Allocator, mod: *const dxbc.DxbcModule) 
             .sample_c, .sample_c_lz => {
                 // sample_c[_lz] dst, srcAddress, srcResource(t#), srcSampler(s#), srcReferenceValue
                 const addr = try ctx.readSourceVec4(inst.operands[1]);
-                const coord = try ir.emit(allocator, ctx.cur_block, Type.vec2f, .{
-                    .swizzle = .{ .src = addr, .swizzle = .{ 0, 1, 0, 0 }, .out_count = 2 },
-                });
-                const tex_b = try ctx.findOrCreateBinding(.sampled_image_2d, inst.operands[2].indices[0], 0, 0);
+                const tex_b = try ctx.findOrCreateSrvTexture(inst.operands[2].indices[0]);
+                ir.bindings.items[tex_b].is_depth_compare = true;
+                const coord = try ctx.extractSampleCoord(addr, ir.bindings.items[tex_b].kind);
                 const samp_b = try ctx.findOrCreateBinding(.sampler, inst.operands[3].indices[0], 0, 0);
                 const dref = try ctx.readSourceScalarF32(inst.operands[4]);
                 const cmp_op: IrOp = if (inst.opcode == .sample_c_lz)
@@ -1635,6 +2147,7 @@ pub fn lowerDxbcToIr(allocator: std.mem.Allocator, mod: *const dxbc.DxbcModule) 
                         .sampler_binding = samp_b,
                         .coord = coord,
                         .dref = dref,
+                        .const_offset = inst.texel_offset,
                     } }
                 else
                     .{ .sample_2d_dref = .{
@@ -1642,6 +2155,7 @@ pub fn lowerDxbcToIr(allocator: std.mem.Allocator, mod: *const dxbc.DxbcModule) 
                         .sampler_binding = samp_b,
                         .coord = coord,
                         .dref = dref,
+                        .const_offset = inst.texel_offset,
                     } };
                 const scalar = try ir.emit(allocator, ctx.cur_block, Type.f32_ty, cmp_op);
                 const splat = try ir.emit(allocator, ctx.cur_block, Type.vec4f, .{ .splat_f32_to_vec4 = scalar });
@@ -1675,28 +2189,55 @@ pub fn lowerDxbcToIr(allocator: std.mem.Allocator, mod: *const dxbc.DxbcModule) 
                     try ctx.writeDest(inst.operands[0], swizzled, inst.saturate);
                 } else {
                     const addr_i4 = try ctx.readSourceVec4I32(inst.operands[1]);
-                    const coord_i2 = try ir.emit(allocator, ctx.cur_block, Type.vec2i, .{
-                        .swizzle = .{ .src = addr_i4, .swizzle = .{ 0, 1, 0, 0 }, .out_count = 2 },
-                    });
+                    const tex_b = try ctx.findOrCreateSrvTexture(res_slot);
+                    const coord_i = switch (ir.bindings.items[tex_b].kind) {
+                        .uniform_texel_buffer => try ir.emit(allocator, ctx.cur_block, Type.i32_ty, .{
+                            .extract = .{ .src = addr_i4, .index = 0 },
+                        }),
+                        .sampled_image_3d, .sampled_image_2d_array => try ir.emit(allocator, ctx.cur_block, Type.vec3i, .{
+                            .swizzle = .{ .src = addr_i4, .swizzle = .{ 0, 1, 2, 0 }, .out_count = 3 },
+                        }),
+                        else => try ir.emit(allocator, ctx.cur_block, Type.vec2i, .{
+                            .swizzle = .{ .src = addr_i4, .swizzle = .{ 0, 1, 0, 0 }, .out_count = 2 },
+                        }),
+                    };
                     const lod_i = try ir.emit(allocator, ctx.cur_block, Type.i32_ty, .{
                         .extract = .{ .src = addr_i4, .index = 3 },
                     });
-                    const tex_b = try ctx.findOrCreateBinding(.sampled_image_2d, res_slot, 0, 0);
                     const fetched = try ir.emit(allocator, ctx.cur_block, Type.vec4f, .{
                         .texel_fetch_2d = .{
                             .texture_binding = tex_b,
-                            .coord = coord_i2,
+                            .coord = coord_i,
                             .lod = lod_i,
+                            .const_offset = inst.texel_offset,
                         },
                     });
                     const swizzled = try ctx.applySwizzle(fetched, inst.operands[2].swizzle);
                     try ctx.writeDest(inst.operands[0], swizzled, inst.saturate);
                 }
             },
+            .ld_ms => {
+                // ld_ms dst, srcAddress, srcResource(t#), sampleIndex -> fallback fetch LOD 0
+                const res_slot = inst.operands[2].indices[0];
+                const addr_i4 = try ctx.readSourceVec4I32(inst.operands[1]);
+                const tex_b = try ctx.findOrCreateSrvTexture(res_slot);
+                const coord_i2 = try ir.emit(allocator, ctx.cur_block, Type.vec2i, .{
+                    .swizzle = .{ .src = addr_i4, .swizzle = .{ 0, 1, 0, 0 }, .out_count = 2 },
+                });
+                const lod0 = try ir.emit(allocator, ctx.cur_block, Type.i32_ty, .{ .const_i32 = 0 });
+                const fetched = try ir.emit(allocator, ctx.cur_block, Type.vec4f, .{
+                    .texel_fetch_2d = .{ .texture_binding = tex_b, .coord = coord_i2, .lod = lod0 },
+                });
+                const swizzled = try ctx.applySwizzle(fetched, inst.operands[2].swizzle);
+                try ctx.writeDest(inst.operands[0], swizzled, inst.saturate);
+            },
             .resinfo => {
-                // resinfo[_rcpFloat|_uint] dst, srcMipLevel, srcResource(t#)
+                // resinfo[_rcpFloat|_uint] dst, srcMipLevel, srcResource(t# or u#)
                 const mip_level = try ctx.readSourceScalarU32(inst.operands[1]);
-                const tex_b = try ctx.findOrCreateBinding(.sampled_image_2d, inst.operands[2].indices[0], 0, 0);
+                const tex_b = if (inst.operands[2].operand_type == .unordered_access_view)
+                    try ctx.findUavBinding(inst.operands[2].indices[0])
+                else
+                    try ctx.findOrCreateSrvTexture(inst.operands[2].indices[0]);
                 const info = try ir.emit(allocator, ctx.cur_block, Type.vec4f, .{
                     .resinfo_2d = .{
                         .texture_binding = tex_b,
@@ -1707,75 +2248,463 @@ pub fn lowerDxbcToIr(allocator: std.mem.Allocator, mod: *const dxbc.DxbcModule) 
                 const swizzled = try ctx.applySwizzle(info, inst.operands[2].swizzle);
                 try ctx.writeDest(inst.operands[0], swizzled, inst.saturate);
             },
+            .bufinfo => {
+                const res_op = inst.operands[1];
+                if (res_op.operand_type == .unordered_access_view or res_op.operand_type == .resource) {
+                    const slot = res_op.indices[0];
+                    const b_idx = if (res_op.operand_type == .unordered_access_view)
+                        try ctx.findUavBinding(slot)
+                    else
+                        try ctx.findOrCreateSrvTexture(slot);
+                    const zero_u = try ir.emit(allocator, ctx.cur_block, Type.u32_ty, .{ .const_u32 = 0 });
+                    const info = try ir.emit(allocator, ctx.cur_block, Type.vec4f, .{
+                        .resinfo_2d = .{ .texture_binding = b_idx, .mip_level = zero_u, .return_type = .uint },
+                    });
+                    const swizzled = try ctx.applySwizzle(info, res_op.swizzle);
+                    try ctx.writeDest(inst.operands[0], swizzled, inst.saturate);
+                } else {
+                    const zero = try ir.emit(allocator, ctx.cur_block, Type.vec4f, .{ .const_vec4f = .{ 0, 0, 0, 0 } });
+                    try ctx.writeDest(inst.operands[0], zero, false);
+                }
+            },
+            .gather4, .gather4_po => {
+                // gather4[_po] dst, srcCoord, [offset,] srcResource(t#), srcSampler(s#)
+                const is_po = (inst.opcode == .gather4_po);
+                const t_idx: usize = if (is_po) 3 else 2;
+                const s_idx: usize = if (is_po) 4 else 3;
+                const addr = try ctx.readSourceVec4(inst.operands[1]);
+                const tex_b = try ctx.findOrCreateSrvTexture(inst.operands[t_idx].indices[0]);
+                const coord = try ctx.extractSampleCoord(addr, ir.bindings.items[tex_b].kind);
+                const samp_b = try ctx.findOrCreateBinding(.sampler, inst.operands[s_idx].indices[0], 0, 0);
+                const comp: u32 = inst.operands[s_idx].swizzle[0];
+                const gathered = try ir.emit(allocator, ctx.cur_block, Type.vec4f, .{
+                    .gather4 = .{ .texture_binding = tex_b, .sampler_binding = samp_b, .coord = coord, .component = comp, .const_offset = inst.texel_offset },
+                });
+                const swizzled = try ctx.applySwizzle(gathered, inst.operands[t_idx].swizzle);
+                try ctx.writeDest(inst.operands[0], swizzled, inst.saturate);
+            },
+            .gather4_c, .gather4_po_c => {
+                const is_po = (inst.opcode == .gather4_po_c);
+                const t_idx: usize = if (is_po) 3 else 2;
+                const s_idx: usize = if (is_po) 4 else 3;
+                const r_idx: usize = if (is_po) 5 else 4;
+                const addr = try ctx.readSourceVec4(inst.operands[1]);
+                const tex_b = try ctx.findOrCreateSrvTexture(inst.operands[t_idx].indices[0]);
+                ir.bindings.items[tex_b].is_depth_compare = true;
+                const coord = try ctx.extractSampleCoord(addr, ir.bindings.items[tex_b].kind);
+                const samp_b = try ctx.findOrCreateBinding(.sampler, inst.operands[s_idx].indices[0], 0, 0);
+                const dref = try ctx.readSourceScalarF32(inst.operands[r_idx]);
+                const gathered = try ir.emit(allocator, ctx.cur_block, Type.vec4f, .{
+                    .gather4_c = .{ .texture_binding = tex_b, .sampler_binding = samp_b, .coord = coord, .dref = dref, .const_offset = inst.texel_offset },
+                });
+                const swizzled = try ctx.applySwizzle(gathered, inst.operands[t_idx].swizzle);
+                try ctx.writeDest(inst.operands[0], swizzled, inst.saturate);
+            },
+            .lod => {
+                const addr = try ctx.readSourceVec4(inst.operands[1]);
+                const tex_b = try ctx.findOrCreateSrvTexture(inst.operands[2].indices[0]);
+                const coord = try ctx.extractSampleCoord(addr, ir.bindings.items[tex_b].kind);
+                const samp_b = try ctx.findOrCreateBinding(.sampler, inst.operands[3].indices[0], 0, 0);
+                const queried = try ir.emit(allocator, ctx.cur_block, Type.vec4f, .{
+                    .lod_query = .{ .texture_binding = tex_b, .sampler_binding = samp_b, .coord = coord },
+                });
+                const swizzled = try ctx.applySwizzle(queried, inst.operands[2].swizzle);
+                try ctx.writeDest(inst.operands[0], swizzled, inst.saturate);
+            },
+            .ld_uav_typed => {
+                const b_idx = try ctx.findUavBinding(inst.operands[2].indices[0]);
+                const kind = ir.bindings.items[b_idx].kind;
+                if (kind == .storage_image_2d or kind == .storage_image_3d or kind == .storage_texel_buffer) {
+                    const addr_i4 = try ctx.readSourceVec4I32(inst.operands[1]);
+                    const coord = switch (kind) {
+                        .storage_texel_buffer => try ir.emit(allocator, ctx.cur_block, Type.i32_ty, .{
+                            .extract = .{ .src = addr_i4, .index = 0 },
+                        }),
+                        .storage_image_3d => try ir.emit(allocator, ctx.cur_block, Type.vec3i, .{
+                            .swizzle = .{ .src = addr_i4, .swizzle = .{ 0, 1, 2, 0 }, .out_count = 3 },
+                        }),
+                        else => try ir.emit(allocator, ctx.cur_block, Type.vec2i, .{
+                            .swizzle = .{ .src = addr_i4, .swizzle = .{ 0, 1, 0, 0 }, .out_count = 2 },
+                        }),
+                    };
+                    const loaded = try ir.emit(allocator, ctx.cur_block, Type.vec4f, .{
+                        .load_uav_typed = .{ .binding_index = b_idx, .coord = coord },
+                    });
+                    const swizzled = try ctx.applySwizzle(loaded, inst.operands[2].swizzle);
+                    try ctx.writeDest(inst.operands[0], swizzled, inst.saturate);
+                } else {
+                    const elem_idx = try ctx.readSourceScalarU32(inst.operands[1]);
+                    const zero_off = try ir.emit(allocator, ctx.cur_block, Type.u32_ty, .{ .const_u32 = 0 });
+                    const loaded = try ir.emit(allocator, ctx.cur_block, Type.vec4f, .{
+                        .load_structured = .{ .binding_index = b_idx, .elem_index = elem_idx, .byte_offset = zero_off },
+                    });
+                    const swizzled = try ctx.applySwizzle(loaded, inst.operands[2].swizzle);
+                    try ctx.writeDest(inst.operands[0], swizzled, inst.saturate);
+                }
+            },
+            .store_uav_typed => {
+                const b_idx = try ctx.findUavBinding(inst.operands[0].indices[0]);
+                const kind = ir.bindings.items[b_idx].kind;
+                const val = try ctx.readSourceVec4(inst.operands[2]);
+                if (kind == .storage_image_2d or kind == .storage_image_3d or kind == .storage_texel_buffer) {
+                    const addr_i4 = try ctx.readSourceVec4I32(inst.operands[1]);
+                    const coord = switch (kind) {
+                        .storage_texel_buffer => try ir.emit(allocator, ctx.cur_block, Type.i32_ty, .{
+                            .extract = .{ .src = addr_i4, .index = 0 },
+                        }),
+                        .storage_image_3d => try ir.emit(allocator, ctx.cur_block, Type.vec3i, .{
+                            .swizzle = .{ .src = addr_i4, .swizzle = .{ 0, 1, 2, 0 }, .out_count = 3 },
+                        }),
+                        else => try ir.emit(allocator, ctx.cur_block, Type.vec2i, .{
+                            .swizzle = .{ .src = addr_i4, .swizzle = .{ 0, 1, 0, 0 }, .out_count = 2 },
+                        }),
+                    };
+                    _ = try ir.emit(allocator, ctx.cur_block, Type.void_ty, .{
+                        .store_uav_typed = .{ .binding_index = b_idx, .coord = coord, .value = val },
+                    });
+                } else {
+                    const elem_idx = try ctx.readSourceScalarU32(inst.operands[1]);
+                    const zero_off = try ir.emit(allocator, ctx.cur_block, Type.u32_ty, .{ .const_u32 = 0 });
+                    _ = try ir.emit(allocator, ctx.cur_block, Type.void_ty, .{
+                        .store_structured = .{
+                            .binding_index = b_idx,
+                            .elem_index = elem_idx,
+                            .byte_offset = zero_off,
+                            .value = val,
+                            .write_mask = inst.operands[0].write_mask,
+                        },
+                    });
+                }
+            },
             .ld_structured => {
-                // ld_structured dst, srcAddress(elem_idx), srcByteOffset, srcSRV/UAV(t# or u#)
+                // ld_structured dst, srcAddress(elem_idx), srcByteOffset, srcSRV/UAV/TGSM
                 const elem_idx = try ctx.readSourceScalarU32(inst.operands[1]);
                 const byte_off = try ctx.readSourceScalarU32(inst.operands[2]);
                 const res_op = inst.operands[3];
-                const kind: DescriptorKind = if (res_op.operand_type == .unordered_access_view)
-                    .storage_buffer_rw
-                else
-                    .storage_buffer_ro;
-                const b_idx = try ctx.findOrCreateBinding(kind, res_op.indices[0], 0, 16);
-                const loaded = try ir.emit(allocator, ctx.cur_block, Type.vec4f, .{
-                    .load_structured = .{
-                        .binding_index = b_idx,
-                        .elem_index = elem_idx,
-                        .byte_offset = byte_off,
-                    },
-                });
+                const loaded = if (res_op.operand_type == .thread_group_shared_memory) blk_tgsm: {
+                    const tg_idx = try ctx.findOrCreateTgsm(res_op.indices[0], 64, 16);
+                    break :blk_tgsm try ir.emit(allocator, ctx.cur_block, Type.vec4f, .{
+                        .load_tgsm_structured = .{
+                            .tgsm_index = tg_idx,
+                            .elem_index = elem_idx,
+                            .byte_offset = byte_off,
+                        },
+                    });
+                } else blk_buf: {
+                    const kind: DescriptorKind = if (res_op.operand_type == .unordered_access_view)
+                        .storage_buffer_rw
+                    else
+                        .storage_buffer_ro;
+                    const b_idx = try ctx.findOrCreateBinding(kind, res_op.indices[0], 0, 16);
+                    break :blk_buf try ir.emit(allocator, ctx.cur_block, Type.vec4f, .{
+                        .load_structured = .{
+                            .binding_index = b_idx,
+                            .elem_index = elem_idx,
+                            .byte_offset = byte_off,
+                        },
+                    });
+                };
                 const swizzled = try ctx.applySwizzle(loaded, res_op.swizzle);
                 try ctx.writeDest(inst.operands[0], swizzled, inst.saturate);
             },
             .store_structured => {
-                // store_structured dstUAV(u#), dstAddress(elem_idx), dstByteOffset, srcValue
-                const uav_slot = inst.operands[0].indices[0];
-                const b_idx = try ctx.findOrCreateBinding(.storage_buffer_rw, uav_slot, 0, 16);
+                // store_structured dstUAV/TGSM, dstAddress(elem_idx), dstByteOffset, srcValue
                 const elem_idx = try ctx.readSourceScalarU32(inst.operands[1]);
                 const byte_off = try ctx.readSourceScalarU32(inst.operands[2]);
                 const val = try ctx.readSourceVec4(inst.operands[3]);
-                _ = try ir.emit(allocator, ctx.cur_block, Type.void_ty, .{
-                    .store_structured = .{
-                        .binding_index = b_idx,
-                        .elem_index = elem_idx,
-                        .byte_offset = byte_off,
-                        .value = val,
-                        .write_mask = inst.operands[0].write_mask,
-                    },
-                });
+                if (inst.operands[0].operand_type == .thread_group_shared_memory) {
+                    const tg_idx = try ctx.findOrCreateTgsm(inst.operands[0].indices[0], 64, 16);
+                    _ = try ir.emit(allocator, ctx.cur_block, Type.void_ty, .{
+                        .store_tgsm_structured = .{
+                            .tgsm_index = tg_idx,
+                            .elem_index = elem_idx,
+                            .byte_offset = byte_off,
+                            .value = val,
+                            .write_mask = inst.operands[0].write_mask,
+                        },
+                    });
+                } else {
+                    const b_idx = try ctx.findOrCreateBinding(.storage_buffer_rw, inst.operands[0].indices[0], 0, 16);
+                    _ = try ir.emit(allocator, ctx.cur_block, Type.void_ty, .{
+                        .store_structured = .{
+                            .binding_index = b_idx,
+                            .elem_index = elem_idx,
+                            .byte_offset = byte_off,
+                            .value = val,
+                            .write_mask = inst.operands[0].write_mask,
+                        },
+                    });
+                }
             },
             .ld_raw => {
-                // ld_raw dst, srcByteOffset, srcSRV/UAV(t# or u#)
+                // ld_raw dst, srcByteOffset, srcSRV/UAV/TGSM
                 const byte_off = try ctx.readSourceScalarU32(inst.operands[1]);
                 const res_op = inst.operands[2];
-                const kind: DescriptorKind = if (res_op.operand_type == .unordered_access_view)
-                    .storage_buffer_rw
-                else
-                    .storage_buffer_ro;
-                const b_idx = try ctx.findOrCreateBinding(kind, res_op.indices[0], 0, 4);
-                const loaded = try ir.emit(allocator, ctx.cur_block, Type.vec4f, .{
-                    .load_raw = .{
-                        .binding_index = b_idx,
-                        .byte_offset = byte_off,
-                    },
-                });
+                const loaded = if (res_op.operand_type == .thread_group_shared_memory) blk_tgsm: {
+                    const tg_idx = try ctx.findOrCreateTgsm(res_op.indices[0], 64, 4);
+                    break :blk_tgsm try ir.emit(allocator, ctx.cur_block, Type.vec4f, .{
+                        .load_tgsm_raw = .{ .tgsm_index = tg_idx, .byte_offset = byte_off },
+                    });
+                } else blk_buf: {
+                    const kind: DescriptorKind = if (res_op.operand_type == .unordered_access_view)
+                        .storage_buffer_rw
+                    else
+                        .storage_buffer_ro;
+                    const b_idx = try ctx.findOrCreateBinding(kind, res_op.indices[0], 0, 4);
+                    break :blk_buf try ir.emit(allocator, ctx.cur_block, Type.vec4f, .{
+                        .load_raw = .{ .binding_index = b_idx, .byte_offset = byte_off },
+                    });
+                };
                 const swizzled = try ctx.applySwizzle(loaded, res_op.swizzle);
                 try ctx.writeDest(inst.operands[0], swizzled, inst.saturate);
             },
             .store_raw => {
-                // store_raw dstUAV(u#), dstByteOffset, srcValue
-                const uav_slot = inst.operands[0].indices[0];
-                const b_idx = try ctx.findOrCreateBinding(.storage_buffer_rw, uav_slot, 0, 4);
+                // store_raw dstUAV/TGSM, dstByteOffset, srcValue
                 const byte_off = try ctx.readSourceScalarU32(inst.operands[1]);
                 const val = try ctx.readSourceVec4(inst.operands[2]);
-                _ = try ir.emit(allocator, ctx.cur_block, Type.void_ty, .{
-                    .store_raw = .{
-                        .binding_index = b_idx,
-                        .byte_offset = byte_off,
-                        .value = val,
-                        .write_mask = inst.operands[0].write_mask,
-                    },
+                if (inst.operands[0].operand_type == .thread_group_shared_memory) {
+                    const tg_idx = try ctx.findOrCreateTgsm(inst.operands[0].indices[0], 64, 4);
+                    _ = try ir.emit(allocator, ctx.cur_block, Type.void_ty, .{
+                        .store_tgsm_raw = .{
+                            .tgsm_index = tg_idx,
+                            .byte_offset = byte_off,
+                            .value = val,
+                            .write_mask = inst.operands[0].write_mask,
+                        },
+                    });
+                } else {
+                    const b_idx = try ctx.findOrCreateBinding(.storage_buffer_rw, inst.operands[0].indices[0], 0, 4);
+                    _ = try ir.emit(allocator, ctx.cur_block, Type.void_ty, .{
+                        .store_raw = .{
+                            .binding_index = b_idx,
+                            .byte_offset = byte_off,
+                            .value = val,
+                            .write_mask = inst.operands[0].write_mask,
+                        },
+                    });
+                }
+            },
+            .sync => {
+                _ = try ir.emit(allocator, ctx.cur_block, Type.void_ty, .{ .sync_barrier = inst.sync_flags });
+            },
+            .f32tof16 => {
+                const a = try ctx.readSourceVec4(inst.operands[1]);
+                const res = try ir.emit(allocator, ctx.cur_block, Type.vec4u, .{ .f32tof16 = a });
+                const fv = try ir.emit(allocator, ctx.cur_block, Type.vec4f, .{ .bitcast_vec4u_to_vec4f = res });
+                try ctx.writeDest(inst.operands[0], fv, false);
+            },
+            .f16tof32 => {
+                const a = try ctx.readSourceVec4U32(inst.operands[1]);
+                const res = try ir.emit(allocator, ctx.cur_block, Type.vec4f, .{ .f16tof32 = a });
+                try ctx.writeDest(inst.operands[0], res, inst.saturate);
+            },
+            .uaddc => {
+                // uaddc dst0, dst1(carry), src0, src1
+                const a = try ctx.readSourceVec4U32(inst.operands[2]);
+                const b = try ctx.readSourceVec4U32(inst.operands[3]);
+                if (inst.operands[0].operand_type != .null_reg) {
+                    const sum = try ir.emit(allocator, ctx.cur_block, Type.vec4u, .{ .uaddc_sum = .{ .lhs = a, .rhs = b } });
+                    const sf = try ir.emit(allocator, ctx.cur_block, Type.vec4f, .{ .bitcast_vec4u_to_vec4f = sum });
+                    try ctx.writeDest(inst.operands[0], sf, false);
+                }
+                if (inst.operands[1].operand_type != .null_reg) {
+                    const cy = try ir.emit(allocator, ctx.cur_block, Type.vec4u, .{ .uaddc_carry = .{ .lhs = a, .rhs = b } });
+                    const cf = try ir.emit(allocator, ctx.cur_block, Type.vec4f, .{ .bitcast_vec4u_to_vec4f = cy });
+                    try ctx.writeDest(inst.operands[1], cf, false);
+                }
+            },
+            .usubb => {
+                const a = try ctx.readSourceVec4U32(inst.operands[2]);
+                const b = try ctx.readSourceVec4U32(inst.operands[3]);
+                if (inst.operands[0].operand_type != .null_reg) {
+                    const diff = try ir.emit(allocator, ctx.cur_block, Type.vec4u, .{ .usubb_diff = .{ .lhs = a, .rhs = b } });
+                    const df = try ir.emit(allocator, ctx.cur_block, Type.vec4f, .{ .bitcast_vec4u_to_vec4f = diff });
+                    try ctx.writeDest(inst.operands[0], df, false);
+                }
+                if (inst.operands[1].operand_type != .null_reg) {
+                    const bw = try ir.emit(allocator, ctx.cur_block, Type.vec4u, .{ .usubb_borrow = .{ .lhs = a, .rhs = b } });
+                    const bf = try ir.emit(allocator, ctx.cur_block, Type.vec4f, .{ .bitcast_vec4u_to_vec4f = bw });
+                    try ctx.writeDest(inst.operands[1], bf, false);
+                }
+            },
+            .countbits => {
+                const a = try ctx.readSourceVec4U32(inst.operands[1]);
+                const res = try ir.emit(allocator, ctx.cur_block, Type.vec4u, .{ .countbits = a });
+                const fv = try ir.emit(allocator, ctx.cur_block, Type.vec4f, .{ .bitcast_vec4u_to_vec4f = res });
+                try ctx.writeDest(inst.operands[0], fv, false);
+            },
+            .firstbit_hi => {
+                const a = try ctx.readSourceVec4U32(inst.operands[1]);
+                const res = try ir.emit(allocator, ctx.cur_block, Type.vec4u, .{ .firstbit_hi = a });
+                const fv = try ir.emit(allocator, ctx.cur_block, Type.vec4f, .{ .bitcast_vec4u_to_vec4f = res });
+                try ctx.writeDest(inst.operands[0], fv, false);
+            },
+            .firstbit_lo => {
+                const a = try ctx.readSourceVec4U32(inst.operands[1]);
+                const res = try ir.emit(allocator, ctx.cur_block, Type.vec4u, .{ .firstbit_lo = a });
+                const fv = try ir.emit(allocator, ctx.cur_block, Type.vec4f, .{ .bitcast_vec4u_to_vec4f = res });
+                try ctx.writeDest(inst.operands[0], fv, false);
+            },
+            .firstbit_shi => {
+                const a = try ctx.readSourceVec4I32(inst.operands[1]);
+                const res = try ir.emit(allocator, ctx.cur_block, Type.vec4i, .{ .firstbit_shi = a });
+                const fv = try ir.emit(allocator, ctx.cur_block, Type.vec4f, .{ .bitcast_vec4i_to_vec4f = res });
+                try ctx.writeDest(inst.operands[0], fv, false);
+            },
+            .bfrev => {
+                const a = try ctx.readSourceVec4U32(inst.operands[1]);
+                const res = try ir.emit(allocator, ctx.cur_block, Type.vec4u, .{ .bfrev = a });
+                const fv = try ir.emit(allocator, ctx.cur_block, Type.vec4f, .{ .bitcast_vec4u_to_vec4f = res });
+                try ctx.writeDest(inst.operands[0], fv, false);
+            },
+            .ubfe => {
+                const w = try ctx.readSourceVec4U32(inst.operands[1]);
+                const o = try ctx.readSourceVec4U32(inst.operands[2]);
+                const s = try ctx.readSourceVec4U32(inst.operands[3]);
+                const res = try ir.emit(allocator, ctx.cur_block, Type.vec4u, .{ .ubfe = .{ .width = w, .offset = o, .src = s } });
+                const fv = try ir.emit(allocator, ctx.cur_block, Type.vec4f, .{ .bitcast_vec4u_to_vec4f = res });
+                try ctx.writeDest(inst.operands[0], fv, false);
+            },
+            .ibfe => {
+                const w = try ctx.readSourceVec4U32(inst.operands[1]);
+                const o = try ctx.readSourceVec4U32(inst.operands[2]);
+                const s = try ctx.readSourceVec4I32(inst.operands[3]);
+                const res = try ir.emit(allocator, ctx.cur_block, Type.vec4i, .{ .ibfe = .{ .width = w, .offset = o, .src = s } });
+                const fv = try ir.emit(allocator, ctx.cur_block, Type.vec4f, .{ .bitcast_vec4i_to_vec4f = res });
+                try ctx.writeDest(inst.operands[0], fv, false);
+            },
+            .bfi => {
+                const w = try ctx.readSourceVec4U32(inst.operands[1]);
+                const o = try ctx.readSourceVec4U32(inst.operands[2]);
+                const ins = try ctx.readSourceVec4U32(inst.operands[3]);
+                const b = try ctx.readSourceVec4U32(inst.operands[4]);
+                const res = try ir.emit(allocator, ctx.cur_block, Type.vec4u, .{
+                    .bfi = .{ .width = w, .offset = o, .insert = ins, .base = b },
                 });
+                const fv = try ir.emit(allocator, ctx.cur_block, Type.vec4f, .{ .bitcast_vec4u_to_vec4f = res });
+                try ctx.writeDest(inst.operands[0], fv, false);
+            },
+            .swapc => {
+                // swapc dst0, dst1, cond, src0, src1
+                const cond = try ctx.readSourceVec4Raw(inst.operands[2]);
+                const s0 = try ctx.readSourceVec4(inst.operands[3]);
+                const s1 = try ctx.readSourceVec4(inst.operands[4]);
+                if (inst.operands[0].operand_type != .null_reg) {
+                    const out0 = try ir.emit(allocator, ctx.cur_block, Type.vec4f, .{
+                        .movc = .{ .cond = cond, .true_val = s1, .false_val = s0 },
+                    });
+                    try ctx.writeDest(inst.operands[0], out0, inst.saturate);
+                }
+                if (inst.operands[1].operand_type != .null_reg) {
+                    const out1 = try ir.emit(allocator, ctx.cur_block, Type.vec4f, .{
+                        .movc = .{ .cond = cond, .true_val = s0, .false_val = s1 },
+                    });
+                    try ctx.writeDest(inst.operands[1], out1, inst.saturate);
+                }
+            },
+            .eval_snapped, .eval_sample_index, .eval_centroid => {
+                const v = try ctx.readSourceVec4(inst.operands[1]);
+                try ctx.writeDest(inst.operands[0], v, inst.saturate);
+            },
+            .abort_op, .debug_break => {},
+            .atomic_and,
+            .atomic_or,
+            .atomic_xor,
+            .atomic_cmp_store,
+            .atomic_iadd,
+            .atomic_imax,
+            .atomic_imin,
+            .atomic_umax,
+            .atomic_umin,
+            .imm_atomic_iadd,
+            .imm_atomic_and,
+            .imm_atomic_or,
+            .imm_atomic_xor,
+            .imm_atomic_exch,
+            .imm_atomic_cmp_exch,
+            .imm_atomic_imax,
+            .imm_atomic_imin,
+            .imm_atomic_umax,
+            .imm_atomic_umin,
+            => {
+                const returns_old = @intFromEnum(inst.opcode) >= @intFromEnum(dxbc.Opcode.imm_atomic_iadd);
+                const dst_op = inst.operands[if (returns_old) @as(usize, 1) else 0];
+                const addr_op = inst.operands[if (returns_old) @as(usize, 2) else 1];
+                const src0_op = inst.operands[if (returns_old) @as(usize, 3) else 2];
+                const has_src1 = inst.operand_count > (if (returns_old) @as(u8, 4) else 3);
+                const ak: AtomicKind = switch (inst.opcode) {
+                    .atomic_and, .imm_atomic_and => .bit_and,
+                    .atomic_or, .imm_atomic_or => .bit_or,
+                    .atomic_xor, .imm_atomic_xor => .bit_xor,
+                    .atomic_cmp_store, .imm_atomic_cmp_exch => .cmp_xchg,
+                    .imm_atomic_exch => .xchg,
+                    .atomic_imax, .imm_atomic_imax => .imax,
+                    .atomic_imin, .imm_atomic_imin => .imin,
+                    .atomic_umax, .imm_atomic_umax => .umax,
+                    .atomic_umin, .imm_atomic_umin => .umin,
+                    else => .iadd,
+                };
+                const addr_v4 = try ctx.readSourceVec4Raw(addr_op);
+                const elem_f = try ir.emit(allocator, ctx.cur_block, Type.f32_ty, .{ .extract = .{ .src = addr_v4, .index = 0 } });
+                const elem_u = try ir.emit(allocator, ctx.cur_block, Type.u32_ty, .{ .bitcast_f32_to_u32 = elem_f });
+                const off_f = try ir.emit(allocator, ctx.cur_block, Type.f32_ty, .{ .extract = .{ .src = addr_v4, .index = 1 } });
+                const off_u = try ir.emit(allocator, ctx.cur_block, Type.u32_ty, .{ .bitcast_f32_to_u32 = off_f });
+                const src0_u = try ctx.readSourceScalarU32(src0_op);
+                const src1_u = if (has_src1)
+                    try ctx.readSourceScalarU32(inst.operands[if (returns_old) @as(usize, 4) else 3])
+                else
+                    try ir.emit(allocator, ctx.cur_block, Type.u32_ty, .{ .const_u32 = 0 });
+
+                if (dst_op.operand_type == .thread_group_shared_memory) {
+                    const tg_idx = try ctx.findOrCreateTgsm(dst_op.indices[0], 64, 4);
+                    const is_struct = ir.tgsm_decls.items[tg_idx].is_structured;
+                    const res_ty = if (returns_old) Type.u32_ty else Type.void_ty;
+                    const r = try ir.emit(allocator, ctx.cur_block, res_ty, .{
+                        .atomic_tgsm = .{
+                            .tgsm_index = tg_idx,
+                            .elem_index = elem_u,
+                            .byte_offset = if (is_struct) off_u else elem_u,
+                            .op = ak,
+                            .src0 = src0_u,
+                            .src1 = src1_u,
+                            .is_structured = is_struct,
+                            .returns_old = returns_old,
+                        },
+                    });
+                    if (returns_old and inst.operands[0].operand_type != .null_reg) {
+                        const rf = try ir.emit(allocator, ctx.cur_block, Type.f32_ty, .{ .bitcast_u32_to_f32 = r });
+                        const rv = try ir.emit(allocator, ctx.cur_block, Type.vec4f, .{ .splat_f32_to_vec4 = rf });
+                        try ctx.writeDest(inst.operands[0], rv, false);
+                    }
+                } else {
+                    const b_idx = try ctx.findUavBinding(dst_op.indices[0]);
+                    const is_typed_buf = ir.bindings.items[b_idx].is_typed_uav_buf;
+                    const is_struct = ir.bindings.items[b_idx].is_structured or is_typed_buf;
+                    const byte_off_val = if (is_typed_buf)
+                        try ir.emit(allocator, ctx.cur_block, Type.u32_ty, .{ .const_u32 = 0 })
+                    else if (is_struct)
+                        off_u
+                    else
+                        elem_u;
+                    const res_ty = if (returns_old) Type.u32_ty else Type.void_ty;
+                    const r = try ir.emit(allocator, ctx.cur_block, res_ty, .{
+                        .atomic_uav = .{
+                            .binding_index = b_idx,
+                            .elem_index = elem_u,
+                            .byte_offset = byte_off_val,
+                            .op = ak,
+                            .src0 = src0_u,
+                            .src1 = src1_u,
+                            .is_structured = is_struct,
+                            .returns_old = returns_old,
+                        },
+                    });
+                    if (returns_old and inst.operands[0].operand_type != .null_reg) {
+                        const rf = try ir.emit(allocator, ctx.cur_block, Type.f32_ty, .{ .bitcast_u32_to_f32 = r });
+                        const rv = try ir.emit(allocator, ctx.cur_block, Type.vec4f, .{ .splat_f32_to_vec4 = rf });
+                        try ctx.writeDest(inst.operands[0], rv, false);
+                    }
+                }
             },
             .discard => {
                 const cond_vec = try ctx.readSourceVec4Raw(inst.operands[0]);
@@ -1808,7 +2737,7 @@ pub fn lowerDxbcToIr(allocator: std.mem.Allocator, mod: *const dxbc.DxbcModule) 
                 ctx.invalidateSsaCache();
             },
             .if_op => {
-                const cond_vec = try ctx.readSourceVec4(inst.operands[0]);
+                const cond_vec = try ctx.readSourceVec4Raw(inst.operands[0]);
                 const cond_scalar = try ir.emit(allocator, ctx.cur_block, Type.f32_ty, .{
                     .extract = .{ .src = cond_vec, .index = 0 },
                 });
@@ -1862,15 +2791,34 @@ pub fn lowerDxbcToIr(allocator: std.mem.Allocator, mod: *const dxbc.DxbcModule) 
                 ctx.block_terminated = false;
                 ctx.invalidateSsaCache();
             },
-            .break_op => {
-                const loop = ctx.findEnclosingLoop() orelse return error.UnbalancedControlFlow;
+            .switch_op => {
+                const sel_u = try ctx.readSourceScalarU32(inst.operands[0]);
                 try ctx.flushDirtyTemps();
-                ir.blocks.items[ctx.cur_block].terminator = .{ .branch = loop.merge_block };
+                const hdr_blk = ctx.cur_block;
+                const first_blk = try ir.addBlock(allocator);
+                const merge_blk = try ir.addBlock(allocator);
+                ir.blocks.items[hdr_blk].merge = .{ .selection = .{ .merge_block = merge_blk } };
+                try ctx.cf_stack.append(allocator, .{ .switch_block = .{
+                    .header_block = hdr_blk,
+                    .merge_block = merge_blk,
+                    .default_block = null,
+                    .selector = sel_u,
+                    .cases = .empty,
+                    .has_cur_body = false,
+                } });
+                ctx.cur_block = first_blk;
+                ctx.block_terminated = false;
+                ctx.invalidateSsaCache();
+            },
+            .break_op => {
+                const merge_blk = ctx.findEnclosingBreakMerge() orelse return error.UnbalancedControlFlow;
+                try ctx.flushDirtyTemps();
+                ir.blocks.items[ctx.cur_block].terminator = .{ .branch = merge_blk };
                 ctx.block_terminated = true;
             },
             .breakc => {
-                const loop = ctx.findEnclosingLoop() orelse return error.UnbalancedControlFlow;
-                const cond_vec = try ctx.readSourceVec4(inst.operands[0]);
+                const merge_blk = ctx.findEnclosingBreakMerge() orelse return error.UnbalancedControlFlow;
+                const cond_vec = try ctx.readSourceVec4Raw(inst.operands[0]);
                 const cond_scalar = try ir.emit(allocator, ctx.cur_block, Type.f32_ty, .{
                     .extract = .{ .src = cond_vec, .index = 0 },
                 });
@@ -1885,7 +2833,7 @@ pub fn lowerDxbcToIr(allocator: std.mem.Allocator, mod: *const dxbc.DxbcModule) 
                 ir.blocks.items[ctx.cur_block].terminator = .{
                     .cond_branch = .{
                         .cond = cond_bool,
-                        .true_block = loop.merge_block,
+                        .true_block = merge_blk,
                         .false_block = cont_after,
                     },
                 };
@@ -1901,7 +2849,7 @@ pub fn lowerDxbcToIr(allocator: std.mem.Allocator, mod: *const dxbc.DxbcModule) 
             },
             .continuec => {
                 const loop = ctx.findEnclosingLoop() orelse return error.UnbalancedControlFlow;
-                const cond_vec = try ctx.readSourceVec4(inst.operands[0]);
+                const cond_vec = try ctx.readSourceVec4Raw(inst.operands[0]);
                 const cond_scalar = try ir.emit(allocator, ctx.cur_block, Type.f32_ty, .{
                     .extract = .{ .src = cond_vec, .index = 0 },
                 });
@@ -1930,7 +2878,7 @@ pub fn lowerDxbcToIr(allocator: std.mem.Allocator, mod: *const dxbc.DxbcModule) 
                 ctx.invalidateSsaCache();
             },
             .retc => {
-                const cond_vec = try ctx.readSourceVec4(inst.operands[0]);
+                const cond_vec = try ctx.readSourceVec4Raw(inst.operands[0]);
                 const cond_scalar = try ir.emit(allocator, ctx.cur_block, Type.f32_ty, .{
                     .extract = .{ .src = cond_vec, .index = 0 },
                 });
@@ -1955,7 +2903,10 @@ pub fn lowerDxbcToIr(allocator: std.mem.Allocator, mod: *const dxbc.DxbcModule) 
                 ctx.block_terminated = false;
                 ctx.invalidateSsaCache();
             },
-            else => return error.UnsupportedOpcode,
+            else => {
+                dxbc.recordDiag(2, @intFromEnum(inst.opcode), 0, 0, inst.operand_count);
+                return error.UnsupportedOpcode;
+            },
         }
     }
 
@@ -1992,7 +2943,21 @@ fn getConstF32(ir: *const IrModule, id: ValueId) ?f32 {
 
 fn isSideEffecting(op: IrOp) bool {
     return switch (op) {
-        .store_output, .store_temp, .store_indexable_temp, .store_structured, .store_raw, .demote => true,
+        .store_output,
+        .store_temp,
+        .store_indexable_temp,
+        .store_structured,
+        .store_raw,
+        .store_uav_typed,
+        .store_tgsm_raw,
+        .store_tgsm_structured,
+        .sync_barrier,
+        .atomic_uav,
+        .atomic_tgsm,
+        .demote,
+        .emit_vertex,
+        .end_primitive,
+        => true,
         else => false,
     };
 }
@@ -2020,8 +2985,11 @@ fn markValueRefs(op: IrOp, worklist: *std.ArrayList(ValueId), live: []bool, allo
         .load_temp,
         .load_cbuffer,
         .demote,
+        .emit_vertex,
+        .end_primitive,
         => {},
 
+        .load_gs_input => |s| try push(s.vertex_index, worklist, live, allocator),
         .store_output => |s| try push(s.value, worklist, live, allocator),
         .store_temp => |s| try push(s.value, worklist, live, allocator),
         .load_cbuffer_dynamic => |s| try push(s.vec4_index, worklist, live, allocator),
@@ -2055,6 +3023,44 @@ fn markValueRefs(op: IrOp, worklist: *std.ArrayList(ValueId), live: []bool, allo
             try push(s.lod, worklist, live, allocator);
         },
         .resinfo_2d => |s| try push(s.mip_level, worklist, live, allocator),
+        .gather4 => |s| try push(s.coord, worklist, live, allocator),
+        .lod_query => |s| try push(s.coord, worklist, live, allocator),
+        .gather4_c => |s| {
+            try push(s.coord, worklist, live, allocator);
+            try push(s.dref, worklist, live, allocator);
+        },
+        .load_uav_typed => |s| try push(s.coord, worklist, live, allocator),
+        .store_uav_typed => |s| {
+            try push(s.coord, worklist, live, allocator);
+            try push(s.value, worklist, live, allocator);
+        },
+        .load_tgsm_raw => |s| try push(s.byte_offset, worklist, live, allocator),
+        .store_tgsm_raw => |s| {
+            try push(s.byte_offset, worklist, live, allocator);
+            try push(s.value, worklist, live, allocator);
+        },
+        .load_tgsm_structured => |s| {
+            try push(s.elem_index, worklist, live, allocator);
+            try push(s.byte_offset, worklist, live, allocator);
+        },
+        .store_tgsm_structured => |s| {
+            try push(s.elem_index, worklist, live, allocator);
+            try push(s.byte_offset, worklist, live, allocator);
+            try push(s.value, worklist, live, allocator);
+        },
+        .sync_barrier => {},
+        .atomic_uav => |s| {
+            try push(s.elem_index, worklist, live, allocator);
+            try push(s.byte_offset, worklist, live, allocator);
+            try push(s.src0, worklist, live, allocator);
+            try push(s.src1, worklist, live, allocator);
+        },
+        .atomic_tgsm => |s| {
+            try push(s.elem_index, worklist, live, allocator);
+            try push(s.byte_offset, worklist, live, allocator);
+            try push(s.src0, worklist, live, allocator);
+            try push(s.src1, worklist, live, allocator);
+        },
         .load_structured => |s| {
             try push(s.elem_index, worklist, live, allocator);
             try push(s.byte_offset, worklist, live, allocator);
@@ -2085,6 +3091,7 @@ fn markValueRefs(op: IrOp, worklist: *std.ArrayList(ValueId), live: []bool, allo
         .bitcast_f32_to_u32,
         .bitcast_u32_to_f32,
         .bitcast_u32_to_i32,
+        .bitcast_i32_to_u32,
         .bitcast_vec4f_to_vec4u,
         .bitcast_vec4f_to_vec4i,
         .bitcast_vec4u_to_vec4f,
@@ -2120,7 +3127,25 @@ fn markValueRefs(op: IrOp, worklist: *std.ArrayList(ValueId), live: []bool, allo
         .iabs,
         .test_nonzero,
         .test_zero,
+        .f32tof16,
+        .f16tof32,
+        .countbits,
+        .firstbit_hi,
+        .firstbit_lo,
+        .firstbit_shi,
+        .bfrev,
         => |v| try push(v, worklist, live, allocator),
+        .ubfe, .ibfe => |b| {
+            try push(b.width, worklist, live, allocator);
+            try push(b.offset, worklist, live, allocator);
+            try push(b.src, worklist, live, allocator);
+        },
+        .bfi => |b| {
+            try push(b.width, worklist, live, allocator);
+            try push(b.offset, worklist, live, allocator);
+            try push(b.insert, worklist, live, allocator);
+            try push(b.base, worklist, live, allocator);
+        },
         .fadd,
         .fmul,
         .fdiv,
@@ -2158,6 +3183,10 @@ fn markValueRefs(op: IrOp, worklist: *std.ArrayList(ValueId), live: []bool, allo
         .imax,
         .umin,
         .umax,
+        .uaddc_sum,
+        .uaddc_carry,
+        .usubb_diff,
+        .usubb_borrow,
         => |b| {
             try push(b.lhs, worklist, live, allocator);
             try push(b.rhs, worklist, live, allocator);
@@ -2380,6 +3409,12 @@ pub fn optimize(allocator: std.mem.Allocator, ir: *IrModule) !OptStats {
                 if (cb.cond < live.len and !live[cb.cond]) {
                     live[cb.cond] = true;
                     try worklist.append(allocator, cb.cond);
+                }
+            },
+            .switch_branch => |sb| {
+                if (sb.selector < live.len and !live[sb.selector]) {
+                    live[sb.selector] = true;
+                    try worklist.append(allocator, sb.selector);
                 }
             },
             else => {},

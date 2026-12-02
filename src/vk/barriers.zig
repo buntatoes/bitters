@@ -46,6 +46,7 @@ pub const BarrierTracker = struct {
 
     /// Transitions an image to the desired layout/stage/access, queueing a VkImageMemoryBarrier2
     /// only when a layout change or write hazard requires synchronization.
+    // Skip a single barrier and the GPU turns your render target into radioactive clown vomit.
     pub fn transitionImage(
         self: *BarrierTracker,
         image: vk.Image,

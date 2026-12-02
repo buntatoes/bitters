@@ -55,6 +55,7 @@ pub fn generateFixedFuncVsSpirv(allocator: std.mem.Allocator, key: FvfKey) ![]u3
     const blk = try mod.addBlock(allocator);
 
     // Input 0: POSITION at location 0
+    // Resurrecting 2002 fixed-function vertex math in SPIR-V 1.6 because nostalgia refuses to fucking die.
     const in_pos_idx: u32 = @intCast(mod.io_vars.items.len);
     try mod.io_vars.append(allocator, .{
         .register = 0,

@@ -9,6 +9,7 @@ const simd_root = @import("root.zig");
 
 const Vec4u64 = @Vector(4, u64);
 
+// Four SIMD lanes of prime-number violence: we beat pipeline state bytes with these golden constants until collisions cry uncle and piss themselves.
 const lane_primes = Vec4u64{
     0x9E37_79B1_85EB_CA87,
     0xC2B2_AE3D_27D4_EB4F,

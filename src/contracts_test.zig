@@ -32,6 +32,7 @@ const d3d9_dev = @import("d3d9/device.zig");
 const d3d9_types = @import("d3d9/types.zig");
 const gpu_pipeline = @import("d3d11/gpu_pipeline.zig");
 const shader_compiler = @import("shader/root.zig");
+const ir = @import("shader/ir.zig");
 const dxbc = @import("shader/dxbc.zig");
 const spirv = @import("shader/spirv.zig");
 const game_fixes = @import("game_fixes.zig");
@@ -164,29 +165,44 @@ test "contract: staged game swapchain and present hooks never bleed into 9 Kings
     try std.testing.expectEqual(@as(u32, 1), k9_present.sync_interval);
 }
 
-test "contract: registered Bitters game and engine profiles preserve frozen flags" {
+test "contract: registered Bitters game and engine profiles preserve layered Core -> Engine -> Game policy" {
     const k9 = game_fixes.games.resolve("2784470", "9Kings.exe");
+    const k9_pol = game_fixes.resolvePolicy(game_fixes.engines.resolve(k9.engine), k9);
     try std.testing.expectEqual(game_fixes.GameStatus.playable, k9.status);
     try std.testing.expectEqual(game_fixes.EngineKind.unity, k9.engine);
-    try std.testing.expect(k9.flags.scale_to_surface_extent);
-    try std.testing.expect(k9.flags.enable_d3d11_queries);
-    try std.testing.expect(!k9.flags.force_strict_sync);
-    try std.testing.expect(k9.flags.direct_dynamic_map);
-    try std.testing.expect(k9.flags.dedup_pass_state);
-    try std.testing.expectEqual(@as(u8, 2), k9.flags.frames_in_flight);
+    try std.testing.expect(k9_pol.scale_to_surface_extent);
+    try std.testing.expect(k9_pol.enable_d3d11_queries);
+    try std.testing.expect(!k9_pol.force_strict_sync);
+    try std.testing.expect(k9_pol.direct_dynamic_map);
+    try std.testing.expect(k9_pol.dedup_pass_state);
+    try std.testing.expectEqual(@as(u8, 2), k9_pol.frames_in_flight);
+    try std.testing.expect(!k9_pol.enable_trace_frame_dump);
 
     const drg = game_fixes.games.resolve("548430", "FSD-Win64-Shipping.exe");
+    const drg_pol = game_fixes.resolvePolicy(game_fixes.engines.resolve(drg.engine), drg);
     try std.testing.expectEqual(game_fixes.EngineKind.ue4, drg.engine);
-    try std.testing.expect(drg.flags.scale_to_surface_extent);
+    try std.testing.expect(drg_pol.scale_to_surface_extent);
+    try std.testing.expect(drg_pol.enable_geometry_shaders);
+    try std.testing.expect(!drg_pol.enable_trace_frame_dump);
 
     const phas = game_fixes.games.resolve("739630", "Phasmophobia.exe");
+    const phas_pol = game_fixes.resolvePolicy(game_fixes.engines.resolve(phas.engine), phas);
     try std.testing.expectEqual(game_fixes.EngineKind.unity, phas.engine);
-    try std.testing.expect(phas.flags.scale_to_surface_extent);
+    try std.testing.expect(phas_pol.scale_to_surface_extent);
+    try std.testing.expect(!phas_pol.enable_trace_frame_dump);
 
     const bal = game_fixes.games.resolve("2379780", "Balatro.exe");
-    try std.testing.expectEqual(game_fixes.GameStatus.in_progress, bal.status);
+    const bal_pol = game_fixes.resolvePolicy(game_fixes.engines.resolve(bal.engine), bal);
+    try std.testing.expectEqual(game_fixes.GameStatus.playable, bal.status);
     try std.testing.expectEqual(game_fixes.EngineKind.sdl_love, bal.engine);
     try std.testing.expectEqualStrings("SDL2 / LOVE2D", game_fixes.engines.resolve(.sdl_love).name);
+    try std.testing.expect(!bal_pol.enable_trace_frame_dump);
+
+    // Unregistered UE4 title inherits UE4 engine policy cleanly without DRG's per-game overrides
+    game_fixes.setActiveProcessWithEngine("1304930", "TOTClient-Win64-Shipping.exe", "ue4");
+    try std.testing.expectEqual(game_fixes.EngineKind.ue4, game_fixes.activeEngine().kind);
+    try std.testing.expect(game_fixes.activePolicy().enable_geometry_shaders);
+    try std.testing.expect(!game_fixes.activePolicy().enable_trace_frame_dump);
 }
 
 test "contract: headless Vulkan D3D11 dynamic WRITE_DISCARD + WRITE_NO_OVERWRITE batching golden-pixel readback" {
@@ -200,8 +216,7 @@ test "contract: headless Vulkan D3D11 dynamic WRITE_DISCARD + WRITE_NO_OVERWRITE
     defer _ = dev.lpVtbl.Release(dev);
     defer _ = ctx.lpVtbl.Release(ctx);
 
-    const gpu_ptr = dev.gpu_dev orelse return error.SkipZigTest;
-    const gpu: *d3d11_exec.GpuDevice = @ptrCast(@alignCast(gpu_ptr));
+    const gpu = dev.ensureGpuDevice() orelse return error.SkipZigTest;
 
     const vs_bc = try gpu_pipeline.buildCubeVertexShaderDxbc(std.testing.allocator);
     defer std.testing.allocator.free(vs_bc);
@@ -653,7 +668,7 @@ test "contract: all registered games (Balatro, Phasmophobia, DRG, 9 Kings) and p
         engine: game_fixes.EngineKind,
         status: game_fixes.GameStatus,
     }{
-        .{ .appid = "2379780", .exe = "Balatro.exe", .engine = .sdl_love, .status = .in_progress },
+        .{ .appid = "2379780", .exe = "Balatro.exe", .engine = .sdl_love, .status = .playable },
         .{ .appid = "739630", .exe = "Phasmophobia.exe", .engine = .unity, .status = .in_progress },
         .{ .appid = "548430", .exe = "FSD-Win64-Shipping.exe", .engine = .ue4, .status = .in_progress },
         .{ .appid = "2784470", .exe = "9Kings.exe", .engine = .unity, .status = .playable },
@@ -750,4 +765,2200 @@ test "contract: all registered games (Balatro, Phasmophobia, DRG, 9 Kings) and p
         const r_unk: *abi.IUnknown = @ptrCast(@alignCast(res_raw.?));
         _ = r_unk.lpVtbl.Release(r_unk);
     }
+}
+
+test "contract: async staging CopyResource defers GPU flush and honors Map(DO_NOT_WAIT)" {
+    game_fixes.setActiveProcess("548430", "FSD-Win64-Shipping.exe");
+
+    var dev_raw: ?*anyopaque = null;
+    var ctx_raw: ?*anyopaque = null;
+    try std.testing.expectEqual(abi.HResult.S_OK, d3d11_dev.createDeviceCommon(0, null, 0, &dev_raw, null, &ctx_raw));
+    const dev: *d3d11_dev.Device = @ptrCast(@alignCast(dev_raw.?));
+    const ctx: *d3d11_dev.Context = @ptrCast(@alignCast(ctx_raw.?));
+    defer _ = dev.lpVtbl.Release(dev);
+    defer _ = ctx.lpVtbl.Release(ctx);
+
+    const gpu = dev.ensureGpuDevice() orelse return error.SkipZigTest;
+
+    const rt_desc = d3d.D3D11_TEXTURE2D_DESC{
+        .Width = 32,
+        .Height = 32,
+        .Format = .R8G8B8A8_UNORM,
+        .BindFlags = d3d.D3D11_BIND_FLAG.RENDER_TARGET | d3d.D3D11_BIND_FLAG.SHADER_RESOURCE,
+    };
+    var rt_raw: ?*anyopaque = null;
+    try std.testing.expectEqual(abi.HResult.S_OK, dev.lpVtbl.CreateTexture2D(dev, &rt_desc, null, &rt_raw));
+    const rt: *d3d11_res.Texture2D = @ptrCast(@alignCast(rt_raw.?));
+    defer _ = rt.lpVtbl.Release(rt);
+
+    var rtv_raw: ?*anyopaque = null;
+    try std.testing.expectEqual(abi.HResult.S_OK, dev.lpVtbl.CreateRenderTargetView(dev, rt, null, &rtv_raw));
+    const rtv: *d3d11_res.View = @ptrCast(@alignCast(rtv_raw.?));
+    defer _ = rtv.lpVtbl.Release(rtv);
+
+    const stg_desc = d3d.D3D11_TEXTURE2D_DESC{
+        .Width = 32,
+        .Height = 32,
+        .Format = .R8G8B8A8_UNORM,
+        .Usage = .STAGING,
+        .CPUAccessFlags = 0x20000,
+    };
+    var stg_raw: ?*anyopaque = null;
+    try std.testing.expectEqual(abi.HResult.S_OK, dev.lpVtbl.CreateTexture2D(dev, &stg_desc, null, &stg_raw));
+    const stg: *d3d11_res.Texture2D = @ptrCast(@alignCast(stg_raw.?));
+    defer _ = stg.lpVtbl.Release(stg);
+
+    const green = [4]f32{ 0.0, 1.0, 0.0, 1.0 };
+    ctx.lpVtbl.ClearRenderTargetView(ctx, rtv, &green);
+
+    // Ensure GPU copy queues async readback without stalling mid-frame via flushFrame().
+    const flushes_before = gpu.total_flushes;
+    ctx.lpVtbl.CopyResource(ctx, stg, rt);
+    try std.testing.expectEqual(flushes_before, gpu.total_flushes);
+    try std.testing.expect(stg.rb_pending);
+
+    // Non-blocking Map(DO_NOT_WAIT) polling loop before Present() must submit asynchronously and converge to S_OK.
+    var map_stg = d3d.D3D11_MAPPED_SUBRESOURCE{};
+    var nb_hr: i32 = abi.HResult.DXGI_ERROR_WAS_STILL_DRAWING;
+    var polls: usize = 0;
+    while (polls < 2000) : (polls += 1) {
+        nb_hr = ctx.lpVtbl.Map(ctx, stg, 0, .READ, 0x100000, &map_stg);
+        if (nb_hr == abi.HResult.S_OK) break;
+        try std.testing.expectEqual(abi.HResult.DXGI_ERROR_WAS_STILL_DRAWING, nb_hr);
+        const ts = std.os.linux.timespec{ .sec = 0, .nsec = 1_000_000 };
+        _ = std.os.linux.nanosleep(&ts, null);
+    }
+    try std.testing.expectEqual(abi.HResult.S_OK, nb_hr);
+    ctx.lpVtbl.Unmap(ctx, stg, 0);
+
+    const pixels: [*]const u8 = @ptrCast(map_stg.pData.?);
+    const off = 16 * @as(usize, map_stg.RowPitch) + 16 * 4;
+    try std.testing.expect(pixels[off + 0] <= 5);
+    try std.testing.expect(pixels[off + 1] >= 250);
+    try std.testing.expect(pixels[off + 2] <= 5);
+    try std.testing.expect(pixels[off + 3] >= 250);
+
+    // Releasing one staging texture sharing a SubAllocator readback chunk must NOT unmap sibling staging textures.
+    var stg_a_raw: ?*anyopaque = null;
+    var stg_b_raw: ?*anyopaque = null;
+    try std.testing.expectEqual(abi.HResult.S_OK, dev.lpVtbl.CreateTexture2D(dev, &stg_desc, null, &stg_a_raw));
+    try std.testing.expectEqual(abi.HResult.S_OK, dev.lpVtbl.CreateTexture2D(dev, &stg_desc, null, &stg_b_raw));
+    const stg_a: *d3d11_res.Texture2D = @ptrCast(@alignCast(stg_a_raw.?));
+    const stg_b: *d3d11_res.Texture2D = @ptrCast(@alignCast(stg_b_raw.?));
+    defer _ = stg_b.lpVtbl.Release(stg_b);
+
+    // Force a real GPU image backing on rt so both staging textures allocate SubAllocator readback buffers.
+    rt.pending_clear = false;
+    rt.gpu_dirty = true;
+    @memset(rt.slice(), 0);
+    var p_i: usize = 0;
+    while (p_i + 4 <= rt.slice().len) : (p_i += 4) rt.slice()[p_i..][0..4].* = .{ 10, 200, 30, 255 };
+    ctx.lpVtbl.ClearRenderTargetView(ctx, rtv, &green);
+    try gpu.ensurePersistentImage(rt, false, true);
+    rt.pending_clear = false;
+    rt.gpu_dirty = true;
+    gpu.flushFrame();
+
+    ctx.lpVtbl.CopyResource(ctx, stg_a, rt);
+    ctx.lpVtbl.CopyResource(ctx, stg_b, rt);
+    var map_a = d3d.D3D11_MAPPED_SUBRESOURCE{};
+    try std.testing.expectEqual(abi.HResult.S_OK, ctx.lpVtbl.Map(ctx, stg_a, 0, .READ, 0, &map_a));
+    ctx.lpVtbl.Unmap(ctx, stg_a, 0);
+    _ = stg_a.lpVtbl.Release(stg_a);
+    gpu.flushFrame(); // Drains retired stg_a readback buffer; stg_b must remain safely mapped!
+
+    var map_b = d3d.D3D11_MAPPED_SUBRESOURCE{};
+    try std.testing.expectEqual(abi.HResult.S_OK, ctx.lpVtbl.Map(ctx, stg_b, 0, .READ, 0, &map_b));
+    defer ctx.lpVtbl.Unmap(ctx, stg_b, 0);
+    try std.testing.expect(map_b.pData != null);
+}
+
+test "contract: headless Vulkan D3D11 Compute Shader Texture2D UAV Dispatch golden-pixel readback" {
+    game_fixes.setActiveProcess("548430", "FSD-Win64-Shipping.exe");
+
+    var dev_raw: ?*anyopaque = null;
+    var ctx_raw: ?*anyopaque = null;
+    try std.testing.expectEqual(abi.HResult.S_OK, d3d11_dev.createDeviceCommon(0, null, 0, &dev_raw, null, &ctx_raw));
+    const dev: *d3d11_dev.Device = @ptrCast(@alignCast(dev_raw.?));
+    const ctx: *d3d11_dev.Context = @ptrCast(@alignCast(ctx_raw.?));
+    defer _ = dev.lpVtbl.Release(dev);
+    defer _ = ctx.lpVtbl.Release(ctx);
+
+    _ = dev.gpu_dev orelse return error.SkipZigTest;
+
+    // Build SM5 Compute Shader: store (0.0, 0.5, 1.0, 1.0) into typed Texture2D UAV u0 at vThreadID.xy.
+    var words: std.ArrayList(u32) = .empty;
+    defer words.deinit(std.testing.allocator);
+    try words.append(std.testing.allocator, dxbc.encodeOpcodeToken(.dcl_thread_group, 4, 0));
+    try words.appendSlice(std.testing.allocator, &.{ 8, 8, 1 });
+    {
+        const s = words.items.len;
+        try words.append(std.testing.allocator, 0);
+        try dxbc.appendSlotOperand(&words, std.testing.allocator, .unordered_access_view, 0);
+        try words.append(std.testing.allocator, 0x5555); // float4 return type
+        words.items[s] = dxbc.encodeOpcodeToken(.dcl_uav_typed, @intCast(words.items.len - s), @intFromEnum(dxbc.ResourceDim.texture2d));
+    }
+    {
+        const s = words.items.len;
+        try words.append(std.testing.allocator, 0);
+        try dxbc.appendDstReg(&words, std.testing.allocator, .unordered_access_view, 0, 0xF);
+        try dxbc.appendSpecialSrc(&words, std.testing.allocator, .input_thread_id, dxbc.SWIZZLE_XYZW);
+        try dxbc.appendImm4f(&words, std.testing.allocator, .{ 0.0, 0.5, 1.0, 1.0 });
+        words.items[s] = dxbc.encodeOpcodeToken(.store_uav_typed, @intCast(words.items.len - s), 0);
+    }
+    try words.append(std.testing.allocator, dxbc.encodeOpcodeToken(.ret, 1, 0));
+
+    const cs_bc = try dxbc.buildTestDxbc(std.testing.allocator, .compute, 5, 0, &.{}, &.{}, words.items);
+    defer std.testing.allocator.free(cs_bc);
+
+    var cs_raw: ?*anyopaque = null;
+    try std.testing.expectEqual(abi.HResult.S_OK, dev.lpVtbl.CreateComputeShader(dev, cs_bc.ptr, cs_bc.len, null, &cs_raw));
+    const cs: *d3d11_res.Shader = @ptrCast(@alignCast(cs_raw.?));
+    defer _ = cs.lpVtbl.Release(cs);
+
+    const tex_desc = d3d.D3D11_TEXTURE2D_DESC{
+        .Width = 16,
+        .Height = 16,
+        .Format = .R8G8B8A8_UNORM,
+        .BindFlags = d3d.D3D11_BIND_FLAG.SHADER_RESOURCE | d3d.D3D11_BIND_FLAG.UNORDERED_ACCESS,
+    };
+    var tex_raw: ?*anyopaque = null;
+    try std.testing.expectEqual(abi.HResult.S_OK, dev.lpVtbl.CreateTexture2D(dev, &tex_desc, null, &tex_raw));
+    const tex: *d3d11_res.Texture2D = @ptrCast(@alignCast(tex_raw.?));
+    defer _ = tex.lpVtbl.Release(tex);
+
+    var uav_raw: ?*anyopaque = null;
+    try std.testing.expectEqual(abi.HResult.S_OK, dev.lpVtbl.CreateUnorderedAccessView(dev, tex, null, &uav_raw));
+    const uav: *d3d11_res.View = @ptrCast(@alignCast(uav_raw.?));
+    defer _ = uav.lpVtbl.Release(uav);
+
+    const stg_desc = d3d.D3D11_TEXTURE2D_DESC{
+        .Width = 16,
+        .Height = 16,
+        .Format = .R8G8B8A8_UNORM,
+        .Usage = .STAGING,
+        .CPUAccessFlags = 0x20000,
+    };
+    var stg_raw: ?*anyopaque = null;
+    try std.testing.expectEqual(abi.HResult.S_OK, dev.lpVtbl.CreateTexture2D(dev, &stg_desc, null, &stg_raw));
+    const stg: *d3d11_res.Texture2D = @ptrCast(@alignCast(stg_raw.?));
+    defer _ = stg.lpVtbl.Release(stg);
+
+    const uavs = [_]?*anyopaque{uav};
+    ctx.lpVtbl.CSSetShader(ctx, cs, null, 0);
+    ctx.lpVtbl.CSSetUnorderedAccessViews(ctx, 0, 1, &uavs, null);
+    ctx.lpVtbl.Dispatch(ctx, 2, 2, 1);
+
+    ctx.lpVtbl.CopyResource(ctx, stg, tex);
+    var map_stg = d3d.D3D11_MAPPED_SUBRESOURCE{};
+    try std.testing.expectEqual(abi.HResult.S_OK, ctx.lpVtbl.Map(ctx, stg, 0, .READ, 0, &map_stg));
+    defer ctx.lpVtbl.Unmap(ctx, stg, 0);
+
+    const pixels: [*]const u8 = @ptrCast(map_stg.pData.?);
+    const off = 8 * @as(usize, map_stg.RowPitch) + 8 * 4;
+    try std.testing.expect(pixels[off + 0] <= 5);
+    try std.testing.expect(pixels[off + 1] >= 122 and pixels[off + 1] <= 133);
+    try std.testing.expect(pixels[off + 2] >= 250);
+    try std.testing.expect(pixels[off + 3] >= 250);
+}
+
+test "contract: D3D11 mip chain, cubemap/array view resolution, Texture3D, and UAV buffer clear" {
+    // 1. Mip chain dimension & count helpers.
+    try std.testing.expectEqual(@as(u32, 1), d3d11_res.computeFullMipLevels(1, 1, 1));
+    try std.testing.expectEqual(@as(u32, 7), d3d11_res.computeFullMipLevels(64, 64, 1));
+    try std.testing.expectEqual(@as(u32, 11), d3d11_res.computeFullMipLevels(1920, 1080, 1));
+    try std.testing.expectEqual(@as(u32, 9), d3d11_res.computeFullMipLevels(256, 128, 64));
+    try std.testing.expectEqual(@as(u32, 4), d3d11_res.mipDim(16, 2));
+    try std.testing.expectEqual(@as(u32, 1), d3d11_res.mipDim(16, 9));
+
+    // 2. Texture2D MipLevels == 0 full mip chain + 12-layer cubemap array + packed initial subresources.
+    const cube_desc = d3d.D3D11_TEXTURE2D_DESC{
+        .Width = 16,
+        .Height = 16,
+        .MipLevels = 0,
+        .ArraySize = 12,
+        .Format = .R8G8B8A8_UNORM,
+        .BindFlags = d3d.D3D11_BIND_FLAG.SHADER_RESOURCE | d3d.D3D11_BIND_FLAG.RENDER_TARGET | d3d.D3D11_BIND_FLAG.UNORDERED_ACCESS,
+        .MiscFlags = 0x4, // D3D11_RESOURCE_MISC_TEXTURECUBE
+    };
+    const mip0_bytes: [16 * 16 * 4]u8 = @splat(0xAB);
+    const mip1_bytes: [8 * 8 * 4]u8 = @splat(0xCD);
+    const mip2_bytes: [4 * 4 * 4]u8 = @splat(0xEF);
+    const mip3_bytes: [2 * 2 * 4]u8 = @splat(0x12);
+    const mip4_bytes: [1 * 1 * 4]u8 = @splat(0x34);
+    var init_subs: [12 * 5]d3d.D3D11_SUBRESOURCE_DATA = undefined;
+    for (0..12) |layer| {
+        const base = layer * 5;
+        init_subs[base + 0] = .{ .pSysMem = &mip0_bytes, .SysMemPitch = 16 * 4 };
+        init_subs[base + 1] = .{ .pSysMem = &mip1_bytes, .SysMemPitch = 8 * 4 };
+        init_subs[base + 2] = .{ .pSysMem = &mip2_bytes, .SysMemPitch = 4 * 4 };
+        init_subs[base + 3] = .{ .pSysMem = &mip3_bytes, .SysMemPitch = 2 * 4 };
+        init_subs[base + 4] = .{ .pSysMem = &mip4_bytes, .SysMemPitch = 1 * 4 };
+    }
+    const tex_cube = d3d11_res.Texture2D.create(cube_desc, &init_subs[0]) orelse return error.OutOfMemory;
+    defer _ = tex_cube.lpVtbl.Release(tex_cube);
+    try std.testing.expectEqual(@as(u32, 5), tex_cube.vk_mip_levels);
+    try std.testing.expectEqual(@as(u32, 12), tex_cube.vk_array_layers);
+    try std.testing.expect(tex_cube.has_all_subresources);
+    try std.testing.expect(tex_cube.has_contents);
+    try std.testing.expectEqual(@as(u8, 0xAB), tex_cube.slice()[0]);
+
+    // 3. View parameter resolution across SRV 2D/2DArray/Cube/CubeArray, RTV mip/array, and UAV mip.
+    const srv_2d = d3d11_res.View.create(.srv, tex_cube) orelse return error.OutOfMemory;
+    defer _ = srv_2d.lpVtbl.Release(srv_2d);
+    srv_2d.srv_desc = .{
+        .Format = .R8G8B8A8_UNORM,
+        .ViewDimension = 4, // TEXTURE2D
+        .u0 = 2, // MostDetailedMip
+        .u1 = 3, // MipLevels
+    };
+    const p_srv2d = d3d11_exec.GpuDevice.resolveTexture2DViewParams(srv_2d, tex_cube, .r8g8b8a8_unorm, true);
+    try std.testing.expectEqual(@as(u32, 1), p_srv2d.view_type);
+    try std.testing.expectEqual(@as(u32, 2), p_srv2d.base_mip);
+    try std.testing.expectEqual(@as(u32, 3), p_srv2d.level_count);
+    try std.testing.expectEqual(@as(u32, 0), p_srv2d.base_layer);
+    try std.testing.expectEqual(@as(u32, 1), p_srv2d.layer_count);
+
+    const srv_arr = d3d11_res.View.create(.srv, tex_cube) orelse return error.OutOfMemory;
+    defer _ = srv_arr.lpVtbl.Release(srv_arr);
+    srv_arr.srv_desc = .{
+        .Format = .R8G8B8A8_UNORM,
+        .ViewDimension = 5, // TEXTURE2DARRAY
+        .u0 = 1,
+        .u1 = 0xFFFF_FFFF,
+        .u2 = 2, // FirstArraySlice
+        .u3 = 4, // ArraySize
+    };
+    const p_srvarr = d3d11_exec.GpuDevice.resolveTexture2DViewParams(srv_arr, tex_cube, .r8g8b8a8_unorm, true);
+    try std.testing.expectEqual(@as(u32, 5), p_srvarr.view_type);
+    try std.testing.expectEqual(@as(u32, 1), p_srvarr.base_mip);
+    try std.testing.expectEqual(@as(u32, 4), p_srvarr.level_count);
+    try std.testing.expectEqual(@as(u32, 2), p_srvarr.base_layer);
+    try std.testing.expectEqual(@as(u32, 4), p_srvarr.layer_count);
+
+    const srv_cube = d3d11_res.View.create(.srv, tex_cube) orelse return error.OutOfMemory;
+    defer _ = srv_cube.lpVtbl.Release(srv_cube);
+    srv_cube.srv_desc = .{
+        .Format = .R8G8B8A8_UNORM,
+        .ViewDimension = 9, // TEXTURECUBE
+        .u0 = 0,
+        .u1 = 0xFFFF_FFFF,
+    };
+    const p_srvcube = d3d11_exec.GpuDevice.resolveTexture2DViewParams(srv_cube, tex_cube, .r8g8b8a8_unorm, true);
+    try std.testing.expectEqual(@as(u32, 3), p_srvcube.view_type);
+    try std.testing.expectEqual(@as(u32, 0), p_srvcube.base_layer);
+    try std.testing.expectEqual(@as(u32, 6), p_srvcube.layer_count);
+
+    const srv_cubearr = d3d11_res.View.create(.srv, tex_cube) orelse return error.OutOfMemory;
+    defer _ = srv_cubearr.lpVtbl.Release(srv_cubearr);
+    srv_cubearr.srv_desc = .{
+        .Format = .R8G8B8A8_UNORM,
+        .ViewDimension = 10, // TEXTURECUBEARRAY
+        .u0 = 0,
+        .u1 = 0xFFFF_FFFF,
+        .u2 = 0,
+        .u3 = 2, // NumCubes
+    };
+    const p_srvcubearr = d3d11_exec.GpuDevice.resolveTexture2DViewParams(srv_cubearr, tex_cube, .r8g8b8a8_unorm, true);
+    try std.testing.expectEqual(@as(u32, 6), p_srvcubearr.view_type);
+    try std.testing.expectEqual(@as(u32, 12), p_srvcubearr.layer_count);
+
+    const rtv_arr = d3d11_res.View.create(.rtv, tex_cube) orelse return error.OutOfMemory;
+    defer _ = rtv_arr.lpVtbl.Release(rtv_arr);
+    rtv_arr.rtv_desc = .{
+        .Format = .R8G8B8A8_UNORM,
+        .ViewDimension = 5, // TEXTURE2DARRAY
+        .u0 = 1, // MipSlice
+        .u1 = 2, // FirstArraySlice
+        .u2 = 3, // ArraySize
+    };
+    const p_rtvarr = d3d11_exec.GpuDevice.resolveTexture2DViewParams(rtv_arr, tex_cube, .r8g8b8a8_unorm, true);
+    try std.testing.expectEqual(@as(u32, 5), p_rtvarr.view_type);
+    try std.testing.expectEqual(@as(u32, 1), p_rtvarr.base_mip);
+    try std.testing.expectEqual(@as(u32, 1), p_rtvarr.level_count);
+    try std.testing.expectEqual(@as(u32, 2), p_rtvarr.base_layer);
+    try std.testing.expectEqual(@as(u32, 3), p_rtvarr.layer_count);
+
+    const uav_mip = d3d11_res.View.create(.uav, tex_cube) orelse return error.OutOfMemory;
+    defer _ = uav_mip.lpVtbl.Release(uav_mip);
+    uav_mip.uav_desc = .{
+        .Format = .R8G8B8A8_UNORM,
+        .ViewDimension = 4, // TEXTURE2D
+        .u0 = 2, // MipSlice
+    };
+    const p_uavmip = d3d11_exec.GpuDevice.resolveTexture2DViewParams(uav_mip, tex_cube, .r8g8b8a8_unorm, true);
+    try std.testing.expectEqual(@as(u32, 2), p_uavmip.base_mip);
+    try std.testing.expectEqual(@as(u32, 1), p_uavmip.level_count);
+
+    // 4. Texture3D MipLevels == 0 + initial contents tracking.
+    const t3_desc = d3d.D3D11_TEXTURE3D_DESC{
+        .Width = 8,
+        .Height = 8,
+        .Depth = 8,
+        .MipLevels = 0,
+        .Format = .R8G8B8A8_UNORM,
+        .BindFlags = d3d.D3D11_BIND_FLAG.SHADER_RESOURCE | d3d.D3D11_BIND_FLAG.RENDER_TARGET,
+    };
+    const vol_bytes: [8 * 8 * 8 * 4]u8 = @splat(0x77);
+    const vol_init = d3d.D3D11_SUBRESOURCE_DATA{ .pSysMem = &vol_bytes, .SysMemPitch = 8 * 4, .SysMemSlicePitch = 8 * 8 * 4 };
+    const t3 = d3d11_res.Texture3D.create(t3_desc, &vol_init) orelse return error.OutOfMemory;
+    defer _ = t3.lpVtbl.Release(t3);
+    try std.testing.expectEqual(@as(u32, 4), t3.vk_mip_levels);
+    try std.testing.expect(t3.has_contents);
+    try std.testing.expect(t3.gpu_dirty);
+
+    // 5. ClearUnorderedAccessViewUint CPU fallback populates buffer backing memory cleanly.
+    var dev_raw: ?*anyopaque = null;
+    var ctx_raw: ?*anyopaque = null;
+    try std.testing.expectEqual(abi.HResult.S_OK, d3d11_dev.createDeviceCommon(0, null, 0, &dev_raw, null, &ctx_raw));
+    const dev: *d3d11_dev.Device = @ptrCast(@alignCast(dev_raw.?));
+    const ctx: *d3d11_dev.Context = @ptrCast(@alignCast(ctx_raw.?));
+    defer _ = dev.lpVtbl.Release(dev);
+    defer _ = ctx.lpVtbl.Release(ctx);
+
+    const uav_buf_desc = d3d.D3D11_BUFFER_DESC{
+        .ByteWidth = 64,
+        .Usage = .DEFAULT,
+        .BindFlags = d3d.D3D11_BIND_FLAG.SHADER_RESOURCE | d3d.D3D11_BIND_FLAG.UNORDERED_ACCESS,
+        .MiscFlags = 0x20, // BUFFER_ALLOW_RAW_VIEWS
+    };
+    var buf_raw: ?*anyopaque = null;
+    try std.testing.expectEqual(abi.HResult.S_OK, dev.lpVtbl.CreateBuffer(dev, &uav_buf_desc, null, &buf_raw));
+    const uav_buf: *d3d11_res.Buffer = @ptrCast(@alignCast(buf_raw.?));
+    defer _ = uav_buf.lpVtbl.Release(uav_buf);
+
+    const uav_desc = d3d.D3D11_UNORDERED_ACCESS_VIEW_DESC{
+        .Format = .R32_TYPELESS,
+        .ViewDimension = 1, // BUFFER
+        .u0 = 0,
+        .u1 = 16,
+        .u2 = 1, // RAW
+    };
+    var buav_raw: ?*anyopaque = null;
+    try std.testing.expectEqual(abi.HResult.S_OK, dev.lpVtbl.CreateUnorderedAccessView(dev, uav_buf, &uav_desc, &buav_raw));
+    const buav: *d3d11_res.View = @ptrCast(@alignCast(buav_raw.?));
+    defer _ = buav.lpVtbl.Release(buav);
+
+    const clear_val = [4]u32{ 0x1234_5678, 0, 0, 0 };
+    ctx.lpVtbl.ClearUnorderedAccessViewUint(ctx, buav, &clear_val);
+    const words = std.mem.bytesAsSlice(u32, uav_buf.slice());
+    for (words) |w| try std.testing.expectEqual(@as(u32, 0x1234_5678), w);
+}
+
+test "contract: headless Vulkan D3D11 GenerateMips, indirect draw, and Texture3D RTV lifecycle" {
+    game_fixes.setActiveProcess("548430", "FSD-Win64-Shipping.exe");
+
+    var dev_raw: ?*anyopaque = null;
+    var ctx_raw: ?*anyopaque = null;
+    try std.testing.expectEqual(abi.HResult.S_OK, d3d11_dev.createDeviceCommon(0, null, 0, &dev_raw, null, &ctx_raw));
+    const dev: *d3d11_dev.Device = @ptrCast(@alignCast(dev_raw.?));
+    const ctx: *d3d11_dev.Context = @ptrCast(@alignCast(ctx_raw.?));
+    defer _ = dev.lpVtbl.Release(dev);
+    defer _ = ctx.lpVtbl.Release(ctx);
+
+    _ = dev.gpu_dev orelse return error.SkipZigTest;
+
+    // 1. Mipmapped RT + ClearRenderTargetView + GenerateMips.
+    const mip_desc = d3d.D3D11_TEXTURE2D_DESC{
+        .Width = 32,
+        .Height = 32,
+        .MipLevels = 0,
+        .Format = .R8G8B8A8_UNORM,
+        .BindFlags = d3d.D3D11_BIND_FLAG.SHADER_RESOURCE | d3d.D3D11_BIND_FLAG.RENDER_TARGET,
+        .MiscFlags = 0x1, // GENERATE_MIPS
+    };
+    var mip_raw: ?*anyopaque = null;
+    try std.testing.expectEqual(abi.HResult.S_OK, dev.lpVtbl.CreateTexture2D(dev, &mip_desc, null, &mip_raw));
+    const mip_tex: *d3d11_res.Texture2D = @ptrCast(@alignCast(mip_raw.?));
+    defer _ = mip_tex.lpVtbl.Release(mip_tex);
+
+    var mip_rtv_raw: ?*anyopaque = null;
+    try std.testing.expectEqual(abi.HResult.S_OK, dev.lpVtbl.CreateRenderTargetView(dev, mip_tex, null, &mip_rtv_raw));
+    const mip_rtv: *d3d11_res.View = @ptrCast(@alignCast(mip_rtv_raw.?));
+    defer _ = mip_rtv.lpVtbl.Release(mip_rtv);
+
+    var mip_srv_raw: ?*anyopaque = null;
+    try std.testing.expectEqual(abi.HResult.S_OK, dev.lpVtbl.CreateShaderResourceView(dev, mip_tex, null, &mip_srv_raw));
+    const mip_srv: *d3d11_res.View = @ptrCast(@alignCast(mip_srv_raw.?));
+    defer _ = mip_srv.lpVtbl.Release(mip_srv);
+
+    const magenta = [4]f32{ 1.0, 0.0, 1.0, 1.0 };
+    ctx.lpVtbl.ClearRenderTargetView(ctx, mip_rtv, &magenta);
+    ctx.lpVtbl.GenerateMips(ctx, mip_srv);
+
+    // 2. Texture3D RTV clear.
+    const t3_desc = d3d.D3D11_TEXTURE3D_DESC{
+        .Width = 8,
+        .Height = 8,
+        .Depth = 4,
+        .MipLevels = 1,
+        .Format = .R8G8B8A8_UNORM,
+        .BindFlags = d3d.D3D11_BIND_FLAG.SHADER_RESOURCE | d3d.D3D11_BIND_FLAG.RENDER_TARGET,
+    };
+    var t3_raw: ?*anyopaque = null;
+    try std.testing.expectEqual(abi.HResult.S_OK, dev.lpVtbl.CreateTexture3D(dev, &t3_desc, null, &t3_raw));
+    const t3: *d3d11_res.Texture3D = @ptrCast(@alignCast(t3_raw.?));
+    defer _ = t3.lpVtbl.Release(t3);
+
+    var t3_rtv_raw: ?*anyopaque = null;
+    try std.testing.expectEqual(abi.HResult.S_OK, dev.lpVtbl.CreateRenderTargetView(dev, t3, null, &t3_rtv_raw));
+    const t3_rtv: *d3d11_res.View = @ptrCast(@alignCast(t3_rtv_raw.?));
+    defer _ = t3_rtv.lpVtbl.Release(t3_rtv);
+
+    ctx.lpVtbl.ClearRenderTargetView(ctx, t3_rtv, &magenta);
+
+    // 3. DrawInstancedIndirect argument buffer creation & dispatch path.
+    const args_data = [4]u32{ 3, 1, 0, 0 };
+    const ind_desc = d3d.D3D11_BUFFER_DESC{
+        .ByteWidth = @sizeOf(@TypeOf(args_data)),
+        .Usage = .DEFAULT,
+        .BindFlags = 0,
+        .MiscFlags = 0x10, // DRAWINDIRECT_ARGS
+    };
+    const ind_init = d3d.D3D11_SUBRESOURCE_DATA{ .pSysMem = &args_data };
+    var ind_raw: ?*anyopaque = null;
+    try std.testing.expectEqual(abi.HResult.S_OK, dev.lpVtbl.CreateBuffer(dev, &ind_desc, &ind_init, &ind_raw));
+    const ind_buf: *d3d11_res.Buffer = @ptrCast(@alignCast(ind_raw.?));
+    defer _ = ind_buf.lpVtbl.Release(ind_buf);
+
+    ctx.lpVtbl.DrawInstancedIndirect(ctx, ind_buf, 0);
+}
+
+test "contract: DXBC Geometry Shader SV_RenderTargetArrayIndex and 32-slot shader descriptor reflection" {
+    const alloc = std.testing.allocator;
+
+    // 1. Pixel shader declaring b0, t20 (slot >= 16), s0 -> exact Vulkan binding reflection + 32-slot Context binding.
+    {
+        var words: std.ArrayList(u32) = .empty;
+        defer words.deinit(alloc);
+        // dcl_constantbuffer cb0[2]
+        {
+            const s = words.items.len;
+            try words.append(alloc, 0);
+            try words.append(alloc, @bitCast(dxbc.OperandToken{
+                .num_components = .four,
+                .selection_mode = .swizzle,
+                .comp_sel = dxbc.SWIZZLE_XYZW,
+                .operand_type = .constant_buffer,
+                .index_dim = 2,
+                .index0_repr = .immediate32,
+                .index1_repr = .immediate32,
+            }));
+            try words.append(alloc, 0);
+            try words.append(alloc, 2);
+            words.items[s] = dxbc.encodeOpcodeToken(.dcl_constantbuffer, @intCast(words.items.len - s), 0);
+        }
+        // dcl_resource_texture2d t20
+        {
+            const s = words.items.len;
+            try words.append(alloc, 0);
+            try dxbc.appendSlotOperand(&words, alloc, .resource, 20);
+            try words.append(alloc, 0x5555);
+            words.items[s] = dxbc.encodeOpcodeToken(.dcl_resource, @intCast(words.items.len - s), @intFromEnum(dxbc.ResourceDim.texture2d));
+        }
+        // dcl_sampler s0
+        {
+            const s = words.items.len;
+            try words.append(alloc, 0);
+            try dxbc.appendSlotOperand(&words, alloc, .sampler, 0);
+            words.items[s] = dxbc.encodeOpcodeToken(.dcl_sampler, @intCast(words.items.len - s), 0);
+        }
+        // sample o0, v0.xyxx, t20.xyzw, s0
+        {
+            const s = words.items.len;
+            try words.append(alloc, 0);
+            try dxbc.appendDstReg(&words, alloc, .output, 0, 0xF);
+            try dxbc.appendSrcReg(&words, alloc, .input, 0, dxbc.SWIZZLE_XYZW, false, false);
+            try dxbc.appendSrcReg(&words, alloc, .resource, 20, dxbc.SWIZZLE_XYZW, false, false);
+            try dxbc.appendSlotOperand(&words, alloc, .sampler, 0);
+            words.items[s] = dxbc.encodeOpcodeToken(.sample, @intCast(words.items.len - s), 0);
+        }
+        try words.append(alloc, dxbc.encodeOpcodeToken(.ret, 1, 0));
+
+        const ps_ins = [_]dxbc.TestSigSpec{
+            .{ .semantic_name = "TEXCOORD", .semantic_index = 0, .system_value_type = .undefined, .component_type = .float32, .register = 0, .mask = 0xF, .read_write_mask = 0xF },
+        };
+        const ps_outs = [_]dxbc.TestSigSpec{
+            .{ .semantic_name = "SV_Target", .semantic_index = 0, .system_value_type = .target, .component_type = .float32, .register = 0, .mask = 0xF, .read_write_mask = 0xF },
+        };
+        const ps_bc = try dxbc.buildTestDxbc(alloc, .pixel, 5, 0, &ps_ins, &ps_outs, words.items);
+        defer alloc.free(ps_bc);
+
+        const compiled = try shader_compiler.compileDxbcWithReflection(alloc, ps_bc, .{});
+        defer alloc.free(compiled.words);
+        defer alloc.free(compiled.bindings);
+        try std.testing.expectEqual(@as(usize, 3), compiled.bindings.len);
+        var saw_t20 = false;
+        for (compiled.bindings) |b| {
+            if (b.d3d_slot == 20 and b.binding == 256 + 16 + 20) saw_t20 = true;
+        }
+        try std.testing.expect(saw_t20);
+
+        // Verify Context tracks SRV slot 20 cleanly in its 32-bit ps_srv_mask.
+        var dev_raw: ?*anyopaque = null;
+        var ctx_raw: ?*anyopaque = null;
+        try std.testing.expectEqual(abi.HResult.S_OK, d3d11_dev.createDeviceCommon(0, null, 0, &dev_raw, null, &ctx_raw));
+        const dev: *d3d11_dev.Device = @ptrCast(@alignCast(dev_raw.?));
+        const ctx: *d3d11_dev.Context = @ptrCast(@alignCast(ctx_raw.?));
+        defer _ = dev.lpVtbl.Release(dev);
+        defer _ = ctx.lpVtbl.Release(ctx);
+
+        const tex = d3d11_res.Texture2D.create(.{ .Width = 4, .Height = 4, .Format = .R8G8B8A8_UNORM, .BindFlags = d3d.D3D11_BIND_FLAG.SHADER_RESOURCE }, null) orelse return error.OutOfMemory;
+        defer _ = tex.lpVtbl.Release(tex);
+        const srv = d3d11_res.View.create(.srv, tex) orelse return error.OutOfMemory;
+        defer _ = srv.lpVtbl.Release(srv);
+        const srvs = [_]?*anyopaque{srv};
+        ctx.lpVtbl.PSSetShaderResources(ctx, 20, 1, &srvs);
+        try std.testing.expect((ctx.ps_srv_mask & (@as(u32, 1) << 20)) != 0);
+        try std.testing.expectEqual(@as(?*d3d11_res.View, srv), ctx.bound_ps_srvs[20]);
+    }
+
+    // 2. Geometry Shader (gs_5_0) emitting a triangle with SV_RenderTargetArrayIndex (BuiltIn Layer).
+    {
+        var words: std.ArrayList(u32) = .empty;
+        defer words.deinit(alloc);
+        // dcl_gs_input_primitive triangle (3)
+        try words.append(alloc, dxbc.encodeOpcodeToken(.dcl_gs_input_primitive, 1, 3));
+        // dcl_gs_output_primitive_topology trianglestrip (5)
+        try words.append(alloc, dxbc.encodeOpcodeToken(.dcl_gs_output_primitive_topology, 1, 5));
+        // dcl_max_output_vertex_count 3
+        try words.append(alloc, dxbc.encodeOpcodeToken(.dcl_max_output_vertex_count, 2, 0));
+        try words.append(alloc, 3);
+
+        for (0..3) |vtx| {
+            // mov o0, v[vtx][0]
+            {
+                const s = words.items.len;
+                try words.append(alloc, 0);
+                try dxbc.appendDstReg(&words, alloc, .output, 0, 0xF);
+                try words.append(alloc, @bitCast(dxbc.OperandToken{
+                    .num_components = .four,
+                    .selection_mode = .swizzle,
+                    .comp_sel = dxbc.SWIZZLE_XYZW,
+                    .operand_type = .input,
+                    .index_dim = 2,
+                    .index0_repr = .immediate32,
+                    .index1_repr = .immediate32,
+                }));
+                try words.append(alloc, @intCast(vtx));
+                try words.append(alloc, 0);
+                words.items[s] = dxbc.encodeOpcodeToken(.mov, @intCast(words.items.len - s), 0);
+            }
+            // mov o1.x, v[vtx][1].x (SV_RenderTargetArrayIndex)
+            {
+                const s = words.items.len;
+                try words.append(alloc, 0);
+                try dxbc.appendDstReg(&words, alloc, .output, 1, 0x1);
+                try words.append(alloc, @bitCast(dxbc.OperandToken{
+                    .num_components = .four,
+                    .selection_mode = .swizzle,
+                    .comp_sel = dxbc.packSwizzle(0, 0, 0, 0),
+                    .operand_type = .input,
+                    .index_dim = 2,
+                    .index0_repr = .immediate32,
+                    .index1_repr = .immediate32,
+                }));
+                try words.append(alloc, @intCast(vtx));
+                try words.append(alloc, 1);
+                words.items[s] = dxbc.encodeOpcodeToken(.mov, @intCast(words.items.len - s), 0);
+            }
+            try words.append(alloc, dxbc.encodeOpcodeToken(.emit, 1, 0));
+        }
+        try words.append(alloc, dxbc.encodeOpcodeToken(.cut, 1, 0));
+        try words.append(alloc, dxbc.encodeOpcodeToken(.ret, 1, 0));
+
+        const gs_ins = [_]dxbc.TestSigSpec{
+            .{ .semantic_name = "SV_Position", .semantic_index = 0, .system_value_type = .position, .component_type = .float32, .register = 0, .mask = 0xF, .read_write_mask = 0xF },
+            .{ .semantic_name = "TEXCOORD", .semantic_index = 0, .system_value_type = .undefined, .component_type = .uint32, .register = 1, .mask = 0x1, .read_write_mask = 0x1 },
+        };
+        const gs_outs = [_]dxbc.TestSigSpec{
+            .{ .semantic_name = "SV_Position", .semantic_index = 0, .system_value_type = .position, .component_type = .float32, .register = 0, .mask = 0xF, .read_write_mask = 0xF },
+            .{ .semantic_name = "SV_RenderTargetArrayIndex", .semantic_index = 0, .system_value_type = .render_target_array_index, .component_type = .uint32, .register = 1, .mask = 0x1, .read_write_mask = 0x1 },
+        };
+        const gs_bc = try dxbc.buildTestDxbc(alloc, .geometry, 5, 0, &gs_ins, &gs_outs, words.items);
+        defer alloc.free(gs_bc);
+
+        const compiled = try shader_compiler.compileDxbcWithReflection(alloc, gs_bc, .{});
+        defer alloc.free(compiled.words);
+        defer alloc.free(compiled.bindings);
+        try std.testing.expect(compiled.words.len > 20);
+        try std.testing.expectEqual(@as(u32, 0x07230203), compiled.words[0]);
+
+        var saw_cap_geom = false;
+        var saw_entry_geom = false;
+        var saw_layer_builtin = false;
+        var emit_count: usize = 0;
+        var cut_count: usize = 0;
+        var pc: usize = 5;
+        while (pc < compiled.words.len) {
+            const wc: usize = compiled.words[pc] >> 16;
+            const op: u32 = compiled.words[pc] & 0xFFFF;
+            if (wc == 0 or pc + wc > compiled.words.len) break;
+            if (op == @intFromEnum(spirv.SpvOp.capability) and wc >= 2 and compiled.words[pc + 1] == spirv.Capability.geometry) saw_cap_geom = true;
+            if (op == @intFromEnum(spirv.SpvOp.entry_point) and wc >= 2 and compiled.words[pc + 1] == spirv.ExecutionModel.geometry) saw_entry_geom = true;
+            if (op == @intFromEnum(spirv.SpvOp.decorate) and wc >= 4 and compiled.words[pc + 2] == spirv.Decoration.built_in and compiled.words[pc + 3] == spirv.BuiltIn.layer) saw_layer_builtin = true;
+            if (op == @intFromEnum(spirv.SpvOp.emit_vertex)) emit_count += 1;
+            if (op == @intFromEnum(spirv.SpvOp.end_primitive)) cut_count += 1;
+            pc += wc;
+        }
+        try std.testing.expect(saw_cap_geom);
+        try std.testing.expect(saw_entry_geom);
+        try std.testing.expect(saw_layer_builtin);
+        try std.testing.expectEqual(@as(usize, 3), emit_count);
+        try std.testing.expectEqual(@as(usize, 1), cut_count);
+    }
+}
+
+test "contract: D3D11 CheckFeatureSupport populates structs and ClearView routes DSV depth clears" {
+    var dev_raw: ?*anyopaque = null;
+    var ctx_raw: ?*anyopaque = null;
+    try std.testing.expectEqual(abi.HResult.S_OK, d3d11_dev.createDeviceCommon(0, null, 0, &dev_raw, null, &ctx_raw));
+    const dev: *d3d11_dev.Device = @ptrCast(@alignCast(dev_raw.?));
+    const ctx: *d3d11_dev.Context = @ptrCast(@alignCast(ctx_raw.?));
+    defer _ = dev.lpVtbl.Release(dev);
+    defer _ = ctx.lpVtbl.Release(ctx);
+
+    // 1. CheckFeatureSupport must overwrite poisoned stack bytes cleanly.
+    var threading: [8]u8 = @splat(0xAA);
+    try std.testing.expectEqual(abi.HResult.S_OK, dev.lpVtbl.CheckFeatureSupport(dev, 0, &threading, threading.len));
+    try std.testing.expectEqual(@as(u32, 1), std.mem.readInt(u32, threading[0..4], .little));
+    try std.testing.expectEqual(@as(u32, 0), std.mem.readInt(u32, threading[4..8], .little));
+
+    var opts: [56]u8 = @splat(0xFF);
+    try std.testing.expectEqual(abi.HResult.S_OK, dev.lpVtbl.CheckFeatureSupport(dev, 5, &opts, opts.len));
+    try std.testing.expectEqual(@as(u32, 0), std.mem.readInt(u32, opts[0..4], .little)); // OutputMergerLogicOp = FALSE
+    try std.testing.expectEqual(@as(u32, 1), std.mem.readInt(u32, opts[16..20], .little)); // ClearView = TRUE
+    try std.testing.expectEqual(@as(u32, 1), std.mem.readInt(u32, opts[28..32], .little)); // ConstantBufferOffsetting = TRUE
+
+    var fmt_sup: [8]u8 = @splat(0xCC);
+    std.mem.writeInt(u32, fmt_sup[0..4], @intFromEnum(dxgi.DXGI_FORMAT.R8G8B8A8_UNORM), .little);
+    try std.testing.expectEqual(abi.HResult.S_OK, dev.lpVtbl.CheckFeatureSupport(dev, 2, &fmt_sup, fmt_sup.len));
+    try std.testing.expect(std.mem.readInt(u32, fmt_sup[4..8], .little) != 0);
+
+    // 2. ID3D11DeviceContext1::ClearView on a DSV must clear depth to color[0] (reversed-Z = 0.0), not leave clear_depth at 1.0.
+    const d_desc = d3d.D3D11_TEXTURE2D_DESC{
+        .Width = 128,
+        .Height = 128,
+        .Format = .R32G8X24_TYPELESS,
+        .BindFlags = d3d.D3D11_BIND_FLAG.DEPTH_STENCIL | d3d.D3D11_BIND_FLAG.SHADER_RESOURCE,
+    };
+    var d_tex_raw: ?*anyopaque = null;
+    try std.testing.expectEqual(abi.HResult.S_OK, dev.lpVtbl.CreateTexture2D(dev, &d_desc, null, &d_tex_raw));
+    const d_tex: *d3d11_res.Texture2D = @ptrCast(@alignCast(d_tex_raw.?));
+    defer _ = d_tex.lpVtbl.Release(d_tex);
+
+    var dsv_raw: ?*anyopaque = null;
+    try std.testing.expectEqual(abi.HResult.S_OK, dev.lpVtbl.CreateDepthStencilView(dev, d_tex_raw, null, &dsv_raw));
+    const dsv: *d3d11_res.View = @ptrCast(@alignCast(dsv_raw.?));
+    defer _ = dsv.lpVtbl.Release(dsv);
+
+    const zero_depth = [4]f32{ 0.0, 0.0, 0.0, 0.0 };
+    ctx.lpVtbl.ClearView(ctx, dsv_raw, &zero_depth, null, 0);
+    try std.testing.expect(d_tex.pending_clear);
+    try std.testing.expectEqual(@as(f32, 0.0), d_tex.clear_depth);
+
+    // Full-surface single rect ClearView on DSV must also set clear_depth cleanly.
+    const half_depth = [4]f32{ 0.25, 0.0, 0.0, 0.0 };
+    const full_rect = [_]d3d.D3D11_RECT{.{ .left = 0, .top = 0, .right = 128, .bottom = 128 }};
+    ctx.lpVtbl.ClearView(ctx, dsv_raw, &half_depth, &full_rect, 1);
+    try std.testing.expect(d_tex.pending_clear);
+    try std.testing.expectEqual(@as(f32, 0.25), d_tex.clear_depth);
+}
+
+test "contract: D3D11 OMGetRenderTargets + RSGetViewports + RSGetScissorRects return AddRef'd state for engine MRT clear" {
+    var dev_raw: ?*anyopaque = null;
+    var ctx_raw: ?*anyopaque = null;
+    try std.testing.expectEqual(abi.HResult.S_OK, d3d11_dev.createDeviceCommon(0, null, 0, &dev_raw, null, &ctx_raw));
+    const dev: *d3d11_dev.Device = @ptrCast(@alignCast(dev_raw.?));
+    const ctx: *d3d11_dev.Context = @ptrCast(@alignCast(ctx_raw.?));
+    defer _ = dev.lpVtbl.Release(dev);
+    defer _ = ctx.lpVtbl.Release(ctx);
+
+    const rt_desc = d3d.D3D11_TEXTURE2D_DESC{
+        .Width = 256,
+        .Height = 144,
+        .Format = .R8G8B8A8_UNORM,
+        .BindFlags = d3d.D3D11_BIND_FLAG.RENDER_TARGET,
+    };
+    var rt_raw: ?*anyopaque = null;
+    try std.testing.expectEqual(abi.HResult.S_OK, dev.lpVtbl.CreateTexture2D(dev, &rt_desc, null, &rt_raw));
+    const rt: *d3d11_res.Texture2D = @ptrCast(@alignCast(rt_raw.?));
+    defer _ = rt.lpVtbl.Release(rt);
+    var rtv_raw: ?*anyopaque = null;
+    try std.testing.expectEqual(abi.HResult.S_OK, dev.lpVtbl.CreateRenderTargetView(dev, rt_raw, null, &rtv_raw));
+    const rtv: *d3d11_res.View = @ptrCast(@alignCast(rtv_raw.?));
+    defer _ = rtv.lpVtbl.Release(rtv);
+
+    const d_desc = d3d.D3D11_TEXTURE2D_DESC{
+        .Width = 256,
+        .Height = 144,
+        .Format = .R32G8X24_TYPELESS,
+        .BindFlags = d3d.D3D11_BIND_FLAG.DEPTH_STENCIL,
+    };
+    var dt_raw: ?*anyopaque = null;
+    try std.testing.expectEqual(abi.HResult.S_OK, dev.lpVtbl.CreateTexture2D(dev, &d_desc, null, &dt_raw));
+    const dt: *d3d11_res.Texture2D = @ptrCast(@alignCast(dt_raw.?));
+    defer _ = dt.lpVtbl.Release(dt);
+    var dsv_raw: ?*anyopaque = null;
+    try std.testing.expectEqual(abi.HResult.S_OK, dev.lpVtbl.CreateDepthStencilView(dev, dt_raw, null, &dsv_raw));
+    const dsv: *d3d11_res.View = @ptrCast(@alignCast(dsv_raw.?));
+    defer _ = dsv.lpVtbl.Release(dsv);
+
+    const bind_rtvs = [_]?*anyopaque{rtv_raw};
+    ctx.lpVtbl.OMSetRenderTargets(ctx, 1, &bind_rtvs, dsv_raw);
+    const vp_in = [_]d3d.D3D11_VIEWPORT{.{ .TopLeftX = 0, .TopLeftY = 0, .Width = 256, .Height = 144, .MinDepth = 0, .MaxDepth = 1 }};
+    ctx.lpVtbl.RSSetViewports(ctx, 1, &vp_in);
+    const sc_in = [_]d3d.D3D11_RECT{.{ .left = 0, .top = 0, .right = 256, .bottom = 144 }};
+    ctx.lpVtbl.RSSetScissorRects(ctx, 1, &sc_in);
+
+    // Query back via OMGetRenderTargets (exactly like deferred-engine RHIClearMRT) and clear depth to 0.0 (reversed-Z).
+    var got_rtvs: [4]?*anyopaque = @splat(null);
+    var got_dsv: ?*anyopaque = null;
+    ctx.lpVtbl.OMGetRenderTargets(ctx, 4, &got_rtvs, &got_dsv);
+    try std.testing.expectEqual(rtv_raw, got_rtvs[0]);
+    try std.testing.expect(got_rtvs[1] == null);
+    try std.testing.expectEqual(dsv_raw, got_dsv);
+    ctx.lpVtbl.ClearDepthStencilView(ctx, got_dsv, 3, 0.0, 0);
+    try std.testing.expect(dt.pending_clear);
+    try std.testing.expectEqual(@as(f32, 0.0), dt.clear_depth);
+    // Caller must Release the AddRef'd views without destroying the originals.
+    try std.testing.expectEqual(@as(u32, 1), rtv.lpVtbl.Release(got_rtvs[0].?));
+    try std.testing.expectEqual(@as(u32, 1), dsv.lpVtbl.Release(got_dsv.?));
+
+    var n_vp: u32 = 4;
+    var got_vps: [4]d3d.D3D11_VIEWPORT = undefined;
+    ctx.lpVtbl.RSGetViewports(ctx, &n_vp, &got_vps);
+    try std.testing.expectEqual(@as(u32, 1), n_vp);
+    try std.testing.expectEqual(@as(f32, 256.0), got_vps[0].Width);
+
+    var n_sc: u32 = 4;
+    var got_scs: [4]d3d.D3D11_RECT = undefined;
+    ctx.lpVtbl.RSGetScissorRects(ctx, &n_sc, &got_scs);
+    try std.testing.expectEqual(@as(u32, 1), n_sc);
+    try std.testing.expectEqual(@as(i32, 144), got_scs[0].bottom);
+}
+
+test "contract: headless Vulkan Texture3D layered VS+GS(SV_RenderTargetArrayIndex)+PS golden-pixel readback" {
+    const alloc = std.testing.allocator;
+    var dev_raw: ?*anyopaque = null;
+    var ctx_raw: ?*anyopaque = null;
+    try std.testing.expectEqual(abi.HResult.S_OK, d3d11_dev.createDeviceCommon(0, null, 0, &dev_raw, null, &ctx_raw));
+    const dev: *d3d11_dev.Device = @ptrCast(@alignCast(dev_raw.?));
+    const ctx: *d3d11_dev.Context = @ptrCast(@alignCast(ctx_raw.?));
+    defer _ = dev.lpVtbl.Release(dev);
+    defer _ = ctx.lpVtbl.Release(ctx);
+
+    const gpu = dev.ensureGpuDevice() orelse return error.SkipZigTest;
+
+    // VS: passes v0 (POSITION) -> o0 (SV_Position), v1 (SV_InstanceID) -> o1.x (TEXCOORD0 uint)
+    var vs_words: std.ArrayList(u32) = .empty;
+    defer vs_words.deinit(alloc);
+    {
+        const s = vs_words.items.len;
+        try vs_words.append(alloc, 0);
+        try dxbc.appendDstReg(&vs_words, alloc, .output, 0, 0xF);
+        try dxbc.appendSrcReg(&vs_words, alloc, .input, 0, dxbc.SWIZZLE_XYZW, false, false);
+        vs_words.items[s] = dxbc.encodeOpcodeToken(.mov, @intCast(vs_words.items.len - s), 0);
+    }
+    {
+        const s = vs_words.items.len;
+        try vs_words.append(alloc, 0);
+        try dxbc.appendDstReg(&vs_words, alloc, .output, 1, 0x1);
+        try dxbc.appendSrcReg(&vs_words, alloc, .input, 1, dxbc.packSwizzle(0, 0, 0, 0), false, false);
+        vs_words.items[s] = dxbc.encodeOpcodeToken(.mov, @intCast(vs_words.items.len - s), 0);
+    }
+    try vs_words.append(alloc, dxbc.encodeOpcodeToken(.ret, 1, 0));
+    const vs_bc = try dxbc.buildTestDxbc(
+        alloc,
+        .vertex,
+        5,
+        0,
+        &.{
+            .{ .semantic_name = "POSITION", .semantic_index = 0, .system_value_type = .undefined, .component_type = .float32, .register = 0, .mask = 0xF, .read_write_mask = 0xF },
+            .{ .semantic_name = "SV_InstanceID", .semantic_index = 0, .system_value_type = .instance_id, .component_type = .uint32, .register = 1, .mask = 0x1, .read_write_mask = 0x1 },
+        },
+        &.{
+            .{ .semantic_name = "SV_Position", .semantic_index = 0, .system_value_type = .position, .component_type = .float32, .register = 0, .mask = 0xF, .read_write_mask = 0xF },
+            .{ .semantic_name = "TEXCOORD", .semantic_index = 0, .system_value_type = .undefined, .component_type = .uint32, .register = 1, .mask = 0x1, .read_write_mask = 0x1 },
+        },
+        vs_words.items,
+    );
+    defer alloc.free(vs_bc);
+
+    // GS: triangle -> trianglestrip (max 3), forwards SV_Position + SV_RenderTargetArrayIndex = v[vtx][1].x
+    var gs_words: std.ArrayList(u32) = .empty;
+    defer gs_words.deinit(alloc);
+    try gs_words.append(alloc, dxbc.encodeOpcodeToken(.dcl_gs_input_primitive, 1, 3));
+    try gs_words.append(alloc, dxbc.encodeOpcodeToken(.dcl_gs_output_primitive_topology, 1, 5));
+    try gs_words.append(alloc, dxbc.encodeOpcodeToken(.dcl_max_output_vertex_count, 2, 0));
+    try gs_words.append(alloc, 3);
+    for (0..3) |vtx| {
+        {
+            const s = gs_words.items.len;
+            try gs_words.append(alloc, 0);
+            try dxbc.appendDstReg(&gs_words, alloc, .output, 0, 0xF);
+            try gs_words.append(alloc, @bitCast(dxbc.OperandToken{
+                .num_components = .four,
+                .selection_mode = .swizzle,
+                .comp_sel = dxbc.SWIZZLE_XYZW,
+                .operand_type = .input,
+                .index_dim = 2,
+                .index0_repr = .immediate32,
+                .index1_repr = .immediate32,
+            }));
+            try gs_words.append(alloc, @intCast(vtx));
+            try gs_words.append(alloc, 0);
+            gs_words.items[s] = dxbc.encodeOpcodeToken(.mov, @intCast(gs_words.items.len - s), 0);
+        }
+        {
+            const s = gs_words.items.len;
+            try gs_words.append(alloc, 0);
+            try dxbc.appendDstReg(&gs_words, alloc, .output, 1, 0x1);
+            try gs_words.append(alloc, @bitCast(dxbc.OperandToken{
+                .num_components = .four,
+                .selection_mode = .swizzle,
+                .comp_sel = dxbc.packSwizzle(0, 0, 0, 0),
+                .operand_type = .input,
+                .index_dim = 2,
+                .index0_repr = .immediate32,
+                .index1_repr = .immediate32,
+            }));
+            try gs_words.append(alloc, @intCast(vtx));
+            try gs_words.append(alloc, 1);
+            gs_words.items[s] = dxbc.encodeOpcodeToken(.mov, @intCast(gs_words.items.len - s), 0);
+        }
+        try gs_words.append(alloc, dxbc.encodeOpcodeToken(.emit, 1, 0));
+    }
+    try gs_words.append(alloc, dxbc.encodeOpcodeToken(.cut, 1, 0));
+    try gs_words.append(alloc, dxbc.encodeOpcodeToken(.ret, 1, 0));
+    const gs_bc = try dxbc.buildTestDxbc(
+        alloc,
+        .geometry,
+        5,
+        0,
+        &.{
+            .{ .semantic_name = "SV_Position", .semantic_index = 0, .system_value_type = .position, .component_type = .float32, .register = 0, .mask = 0xF, .read_write_mask = 0xF },
+            .{ .semantic_name = "TEXCOORD", .semantic_index = 0, .system_value_type = .undefined, .component_type = .uint32, .register = 1, .mask = 0x1, .read_write_mask = 0x1 },
+        },
+        &.{
+            .{ .semantic_name = "SV_Position", .semantic_index = 0, .system_value_type = .position, .component_type = .float32, .register = 0, .mask = 0xF, .read_write_mask = 0xF },
+            .{ .semantic_name = "SV_RenderTargetArrayIndex", .semantic_index = 0, .system_value_type = .render_target_array_index, .component_type = .uint32, .register = 1, .mask = 0x1, .read_write_mask = 0x1 },
+        },
+        gs_words.items,
+    );
+    defer alloc.free(gs_bc);
+
+    // PS: writes constant orange (1.0, 0.5, 0.25, 1.0) to SV_Target0
+    var ps_words: std.ArrayList(u32) = .empty;
+    defer ps_words.deinit(alloc);
+    {
+        const s = ps_words.items.len;
+        try ps_words.append(alloc, 0);
+        try dxbc.appendDstReg(&ps_words, alloc, .output, 0, 0xF);
+        try dxbc.appendImm4f(&ps_words, alloc, .{ 1.0, 0.5, 0.25, 1.0 });
+        ps_words.items[s] = dxbc.encodeOpcodeToken(.mov, @intCast(ps_words.items.len - s), 0);
+    }
+    try ps_words.append(alloc, dxbc.encodeOpcodeToken(.ret, 1, 0));
+    const ps_bc = try dxbc.buildTestDxbc(
+        alloc,
+        .pixel,
+        5,
+        0,
+        &.{.{ .semantic_name = "SV_Position", .semantic_index = 0, .system_value_type = .position, .component_type = .float32, .register = 0, .mask = 0xF, .read_write_mask = 0xF }},
+        &.{.{ .semantic_name = "SV_Target", .semantic_index = 0, .system_value_type = .target, .component_type = .float32, .register = 0, .mask = 0xF, .read_write_mask = 0xF }},
+        ps_words.items,
+    );
+    defer alloc.free(ps_bc);
+
+    var vs_raw: ?*anyopaque = null;
+    var gs_raw: ?*anyopaque = null;
+    var ps_raw: ?*anyopaque = null;
+    try std.testing.expectEqual(abi.HResult.S_OK, dev.lpVtbl.CreateVertexShader(dev, vs_bc.ptr, vs_bc.len, null, &vs_raw));
+    try std.testing.expectEqual(abi.HResult.S_OK, dev.lpVtbl.CreateGeometryShader(dev, gs_bc.ptr, gs_bc.len, null, &gs_raw));
+    try std.testing.expectEqual(abi.HResult.S_OK, dev.lpVtbl.CreatePixelShader(dev, ps_bc.ptr, ps_bc.len, null, &ps_raw));
+    defer _ = @as(*d3d11_res.Shader, @ptrCast(@alignCast(vs_raw.?))).lpVtbl.Release(vs_raw.?);
+    defer _ = @as(*d3d11_res.Shader, @ptrCast(@alignCast(gs_raw.?))).lpVtbl.Release(gs_raw.?);
+    defer _ = @as(*d3d11_res.Shader, @ptrCast(@alignCast(ps_raw.?))).lpVtbl.Release(ps_raw.?);
+
+    const elems = [_]d3d.D3D11_INPUT_ELEMENT_DESC{
+        .{ .SemanticName = "POSITION", .SemanticIndex = 0, .Format = .R32G32B32A32_FLOAT, .InputSlot = 0, .AlignedByteOffset = 0, .InputSlotClass = 0, .InstanceDataStepRate = 0 },
+    };
+    var il_raw: ?*anyopaque = null;
+    try std.testing.expectEqual(abi.HResult.S_OK, dev.lpVtbl.CreateInputLayout(dev, &elems, elems.len, vs_bc.ptr, vs_bc.len, &il_raw));
+    defer _ = @as(*d3d11_res.StateObject, @ptrCast(@alignCast(il_raw.?))).lpVtbl.Release(il_raw.?);
+
+    const quad = [_][4]f32{
+        .{ -1.0, -1.0, 0.0, 1.0 },
+        .{ 1.0, -1.0, 0.0, 1.0 },
+        .{ -1.0, 1.0, 0.0, 1.0 },
+        .{ 1.0, 1.0, 0.0, 1.0 },
+    };
+    const vb_desc = d3d.D3D11_BUFFER_DESC{ .ByteWidth = @sizeOf(@TypeOf(quad)), .Usage = .DEFAULT, .BindFlags = d3d.D3D11_BIND_FLAG.VERTEX_BUFFER };
+    const vb_init = d3d.D3D11_SUBRESOURCE_DATA{ .pSysMem = &quad };
+    var vb_raw: ?*anyopaque = null;
+    try std.testing.expectEqual(abi.HResult.S_OK, dev.lpVtbl.CreateBuffer(dev, &vb_desc, &vb_init, &vb_raw));
+    defer _ = @as(*d3d11_res.Buffer, @ptrCast(@alignCast(vb_raw.?))).lpVtbl.Release(vb_raw.?);
+
+    const t3_desc = d3d.D3D11_TEXTURE3D_DESC{
+        .Width = 32,
+        .Height = 32,
+        .Depth = 32,
+        .MipLevels = 1,
+        .Format = .R10G10B10A2_UNORM,
+        .BindFlags = d3d.D3D11_BIND_FLAG.RENDER_TARGET | d3d.D3D11_BIND_FLAG.SHADER_RESOURCE,
+    };
+    var t3_raw: ?*anyopaque = null;
+    try std.testing.expectEqual(abi.HResult.S_OK, dev.lpVtbl.CreateTexture3D(dev, &t3_desc, null, &t3_raw));
+    const t3: *d3d11_res.Texture3D = @ptrCast(@alignCast(t3_raw.?));
+    defer _ = t3.lpVtbl.Release(t3);
+
+    const rtv_desc = d3d.D3D11_RENDER_TARGET_VIEW_DESC{ .Format = .R10G10B10A2_UNORM, .ViewDimension = 8, .u0 = 0, .u1 = 0, .u2 = 32 };
+    var rtv_raw: ?*anyopaque = null;
+    try std.testing.expectEqual(abi.HResult.S_OK, dev.lpVtbl.CreateRenderTargetView(dev, t3_raw, &rtv_desc, &rtv_raw));
+    defer _ = @as(*d3d11_res.View, @ptrCast(@alignCast(rtv_raw.?))).lpVtbl.Release(rtv_raw.?);
+
+    const rtvs = [_]?*anyopaque{rtv_raw};
+    ctx.lpVtbl.OMSetRenderTargets(ctx, 1, &rtvs, null);
+    const vp = [_]d3d.D3D11_VIEWPORT{.{ .TopLeftX = 0, .TopLeftY = 0, .Width = 32, .Height = 32, .MinDepth = 0, .MaxDepth = 0 }};
+    ctx.lpVtbl.RSSetViewports(ctx, 1, &vp);
+    const vbs = [_]?*anyopaque{vb_raw};
+    const strides = [_]u32{16};
+    const offs = [_]u32{0};
+    ctx.lpVtbl.IASetInputLayout(ctx, il_raw);
+    ctx.lpVtbl.IASetVertexBuffers(ctx, 0, 1, &vbs, &strides, &offs);
+    ctx.lpVtbl.IASetPrimitiveTopology(ctx, .TRIANGLESTRIP);
+    ctx.lpVtbl.VSSetShader(ctx, vs_raw, null, 0);
+    ctx.lpVtbl.GSSetShader(ctx, gs_raw, null, 0);
+    ctx.lpVtbl.PSSetShader(ctx, ps_raw, null, 0);
+    ctx.lpVtbl.DrawInstanced(ctx, 4, 32, 0, 0);
+
+    gpu.readbackTexture3DToCpu(t3);
+    const data = t3.slice();
+    const z0 = std.mem.readInt(u32, data[0 * t3.depth_pitch + 16 * t3.row_pitch + 16 * 4 ..][0..4], .little);
+    const z16 = std.mem.readInt(u32, data[16 * t3.depth_pitch + 16 * t3.row_pitch + 16 * 4 ..][0..4], .little);
+    const z31 = std.mem.readInt(u32, data[31 * t3.depth_pitch + 16 * t3.row_pitch + 16 * 4 ..][0..4], .little);
+    // R=1023 (0x3ff), G~512, B~256, A=3 -> must be non-zero RGB on slices 0, 16, and 31!
+    try std.testing.expect((z0 & 0x3FF) > 900);
+    try std.testing.expect((z16 & 0x3FF) > 900);
+    try std.testing.expect((z31 & 0x3FF) > 900);
+}
+
+test "contract: DXBC OSG5 multi-stream signature parsing and fragment BuiltIn Layer emits Geometry+Flat" {
+    const alloc = std.testing.allocator;
+
+    // 1. Verify 28-byte OSG5 chunk parses stream, semantic, SV_POSITION, and SV_RenderTargetArrayIndex.
+    var osg5: std.ArrayList(u8) = .empty;
+    defer osg5.deinit(alloc);
+    const header = [_]u32{ 2, 8 };
+    for (header) |w| {
+        var b: [4]u8 = undefined;
+        std.mem.writeInt(u32, &b, w, .little);
+        try osg5.appendSlice(alloc, &b);
+    }
+    const str_base: u32 = 8 + 2 * 28;
+    const s0 = "SV_POSITION\x00";
+    const s1 = "SV_RenderTargetArrayIndex\x00";
+    const entries = [_][7]u32{
+        .{ 0, str_base, 0, @intFromEnum(dxbc.SystemValueType.position), @intFromEnum(dxbc.RegisterComponentType.float32), 1, 0x000F },
+        .{ 0, str_base + @as(u32, s0.len), 0, @intFromEnum(dxbc.SystemValueType.render_target_array_index), @intFromEnum(dxbc.RegisterComponentType.uint32), 2, 0x0E01 },
+    };
+    for (entries) |e| {
+        for (e) |w| {
+            var b: [4]u8 = undefined;
+            std.mem.writeInt(u32, &b, w, .little);
+            try osg5.appendSlice(alloc, &b);
+        }
+    }
+    try osg5.appendSlice(alloc, s0);
+    try osg5.appendSlice(alloc, s1);
+
+    const parsed = try dxbc.parseSignatureChunk(alloc, .{ .fourcc = dxbc.FourCC.OSG5, .data = osg5.items });
+    defer alloc.free(parsed);
+    try std.testing.expectEqual(@as(usize, 2), parsed.len);
+    try std.testing.expectEqualStrings("SV_POSITION", parsed[0].semantic_name);
+    try std.testing.expectEqual(dxbc.SystemValueType.position, parsed[0].system_value_type);
+    try std.testing.expectEqual(@as(u32, 1), parsed[0].register);
+    try std.testing.expectEqualStrings("SV_RenderTargetArrayIndex", parsed[1].semantic_name);
+    try std.testing.expectEqual(dxbc.SystemValueType.render_target_array_index, parsed[1].system_value_type);
+    try std.testing.expectEqual(@as(u32, 2), parsed[1].register);
+
+    // 2. Verify a Fragment Shader reading SV_RenderTargetArrayIndex emits OpCapability Geometry + BuiltIn Layer + Flat.
+    var ps_words: std.ArrayList(u32) = .empty;
+    defer ps_words.deinit(alloc);
+    {
+        const s = ps_words.items.len;
+        try ps_words.append(alloc, 0);
+        try dxbc.appendDstReg(&ps_words, alloc, .output, 0, 0xF);
+        try dxbc.appendSrcReg(&ps_words, alloc, .input, 1, dxbc.packSwizzle(0, 0, 0, 0), false, false);
+        ps_words.items[s] = dxbc.encodeOpcodeToken(.mov, @intCast(ps_words.items.len - s), 0);
+    }
+    try ps_words.append(alloc, dxbc.encodeOpcodeToken(.ret, 1, 0));
+    const ps_bc = try dxbc.buildTestDxbc(
+        alloc,
+        .pixel,
+        5,
+        0,
+        &.{
+            .{ .semantic_name = "SV_Position", .semantic_index = 0, .system_value_type = .position, .component_type = .float32, .register = 0, .mask = 0xF, .read_write_mask = 0xF },
+            .{ .semantic_name = "SV_RenderTargetArrayIndex", .semantic_index = 0, .system_value_type = .render_target_array_index, .component_type = .uint32, .register = 1, .mask = 0x1, .read_write_mask = 0x1 },
+        },
+        &.{.{ .semantic_name = "SV_Target", .semantic_index = 0, .system_value_type = .target, .component_type = .float32, .register = 0, .mask = 0xF, .read_write_mask = 0xF }},
+        ps_words.items,
+    );
+    defer alloc.free(ps_bc);
+
+    const compiled = try shader_compiler.compileDxbcWithReflection(alloc, ps_bc, .{});
+    defer alloc.free(compiled.words);
+    defer alloc.free(compiled.bindings);
+    var saw_geom_cap = false;
+    var saw_layer = false;
+    var saw_flat = false;
+    var pc: usize = 5;
+    while (pc < compiled.words.len) {
+        const wc: usize = compiled.words[pc] >> 16;
+        const op: u32 = compiled.words[pc] & 0xFFFF;
+        if (wc == 0 or pc + wc > compiled.words.len) break;
+        if (op == @intFromEnum(spirv.SpvOp.capability) and wc >= 2 and compiled.words[pc + 1] == spirv.Capability.geometry) saw_geom_cap = true;
+        if (op == @intFromEnum(spirv.SpvOp.decorate) and wc >= 4 and compiled.words[pc + 2] == spirv.Decoration.built_in and compiled.words[pc + 3] == spirv.BuiltIn.layer) saw_layer = true;
+        if (op == @intFromEnum(spirv.SpvOp.decorate) and wc >= 3 and compiled.words[pc + 2] == spirv.Decoration.flat) saw_flat = true;
+        pc += wc;
+    }
+    try std.testing.expect(saw_geom_cap);
+    try std.testing.expect(saw_layer);
+    try std.testing.expect(saw_flat);
+}
+
+test "contract: D3D11 backface culling and FrontCounterClockwise winding match spec on real GPU" {
+    const loader = vk_loader.Loader.loadSystem() orelse return error.SkipZigTest;
+    _ = loader;
+
+    var dev_raw: ?*anyopaque = null;
+    var ctx_raw: ?*anyopaque = null;
+    try std.testing.expectEqual(abi.HResult.S_OK, d3d11_dev.createDeviceCommon(0, null, 0, &dev_raw, null, &ctx_raw));
+    const dev: *d3d11_dev.Device = @ptrCast(@alignCast(dev_raw.?));
+    const ctx: *d3d11_dev.Context = @ptrCast(@alignCast(ctx_raw.?));
+    defer _ = dev.lpVtbl.Release(dev);
+    defer _ = ctx.lpVtbl.Release(ctx);
+    const gpu = dev.ensureGpuDevice() orelse return error.SkipZigTest;
+
+    const alloc = std.testing.allocator;
+    // VS: pass through POSITION float4
+    var vs_words: std.ArrayList(u32) = .empty;
+    defer vs_words.deinit(alloc);
+    {
+        const s = vs_words.items.len;
+        try vs_words.append(alloc, 0);
+        try dxbc.appendDstReg(&vs_words, alloc, .output, 0, 0xF);
+        try dxbc.appendSrcReg(&vs_words, alloc, .input, 0, dxbc.packSwizzle(0, 1, 2, 3), false, false);
+        vs_words.items[s] = dxbc.encodeOpcodeToken(.mov, @intCast(vs_words.items.len - s), 0);
+    }
+    try vs_words.append(alloc, dxbc.encodeOpcodeToken(.ret, 1, 0));
+    const vs_bc = try dxbc.buildTestDxbc(
+        alloc,
+        .vertex,
+        5,
+        0,
+        &.{.{ .semantic_name = "POSITION", .semantic_index = 0, .system_value_type = .undefined, .component_type = .float32, .register = 0, .mask = 0xF, .read_write_mask = 0xF }},
+        &.{.{ .semantic_name = "SV_Position", .semantic_index = 0, .system_value_type = .position, .component_type = .float32, .register = 0, .mask = 0xF, .read_write_mask = 0xF }},
+        vs_words.items,
+    );
+    defer alloc.free(vs_bc);
+
+    // PS: output solid green (0, 1, 0, 1)
+    var ps_words: std.ArrayList(u32) = .empty;
+    defer ps_words.deinit(alloc);
+    {
+        const s = ps_words.items.len;
+        try ps_words.append(alloc, 0);
+        try dxbc.appendDstReg(&ps_words, alloc, .output, 0, 0xF);
+        try dxbc.appendImm4f(&ps_words, alloc, .{ 0.0, 1.0, 0.0, 1.0 });
+        ps_words.items[s] = dxbc.encodeOpcodeToken(.mov, @intCast(ps_words.items.len - s), 0);
+    }
+    try ps_words.append(alloc, dxbc.encodeOpcodeToken(.ret, 1, 0));
+    const ps_bc = try dxbc.buildTestDxbc(
+        alloc,
+        .pixel,
+        5,
+        0,
+        &.{.{ .semantic_name = "SV_Position", .semantic_index = 0, .system_value_type = .position, .component_type = .float32, .register = 0, .mask = 0xF, .read_write_mask = 0xF }},
+        &.{.{ .semantic_name = "SV_Target", .semantic_index = 0, .system_value_type = .target, .component_type = .float32, .register = 0, .mask = 0xF, .read_write_mask = 0xF }},
+        ps_words.items,
+    );
+    defer alloc.free(ps_bc);
+
+    var vs_obj: ?*anyopaque = null;
+    var ps_obj: ?*anyopaque = null;
+    var il_obj: ?*anyopaque = null;
+    try std.testing.expectEqual(abi.HResult.S_OK, dev.lpVtbl.CreateVertexShader(dev, vs_bc.ptr, vs_bc.len, null, &vs_obj));
+    try std.testing.expectEqual(abi.HResult.S_OK, dev.lpVtbl.CreatePixelShader(dev, ps_bc.ptr, ps_bc.len, null, &ps_obj));
+    const ie = [_]d3d.D3D11_INPUT_ELEMENT_DESC{.{ .SemanticName = "POSITION", .Format = .R32G32B32A32_FLOAT }};
+    try std.testing.expectEqual(abi.HResult.S_OK, dev.lpVtbl.CreateInputLayout(dev, &ie, 1, vs_bc.ptr, vs_bc.len, &il_obj));
+    defer _ = @as(*d3d11_res.Shader, @ptrCast(@alignCast(vs_obj.?))).lpVtbl.Release(vs_obj.?);
+    defer _ = @as(*d3d11_res.Shader, @ptrCast(@alignCast(ps_obj.?))).lpVtbl.Release(ps_obj.?);
+    defer _ = @as(*d3d11_res.StateObject, @ptrCast(@alignCast(il_obj.?))).lpVtbl.Release(il_obj.?);
+
+    // D3D11 clip-space CLOCKWISE triangle: Top(0,+0.8) -> BottomRight(+0.8,-0.8) -> BottomLeft(-0.8,-0.8)
+    const cw_verts = [_][4]f32{
+        .{ 0.0, 0.8, 0.5, 1.0 },
+        .{ 0.8, -0.8, 0.5, 1.0 },
+        .{ -0.8, -0.8, 0.5, 1.0 },
+    };
+    const vb_desc = d3d.D3D11_BUFFER_DESC{ .ByteWidth = @sizeOf(@TypeOf(cw_verts)), .Usage = .DEFAULT, .BindFlags = 0x1 };
+    const vb_init = d3d.D3D11_SUBRESOURCE_DATA{ .pSysMem = &cw_verts };
+    var vb_obj: ?*anyopaque = null;
+    try std.testing.expectEqual(abi.HResult.S_OK, dev.lpVtbl.CreateBuffer(dev, &vb_desc, &vb_init, &vb_obj));
+    defer _ = @as(*d3d11_res.Buffer, @ptrCast(@alignCast(vb_obj.?))).lpVtbl.Release(vb_obj.?);
+
+    const rt_desc = d3d.D3D11_TEXTURE2D_DESC{ .Width = 16, .Height = 16, .MipLevels = 1, .ArraySize = 1, .Format = .R8G8B8A8_UNORM, .BindFlags = 0x20 };
+    var rt_obj: ?*anyopaque = null;
+    var rtv_obj: ?*anyopaque = null;
+    try std.testing.expectEqual(abi.HResult.S_OK, dev.lpVtbl.CreateTexture2D(dev, &rt_desc, null, &rt_obj));
+    try std.testing.expectEqual(abi.HResult.S_OK, dev.lpVtbl.CreateRenderTargetView(dev, rt_obj, null, &rtv_obj));
+    const rt: *d3d11_res.Texture2D = @ptrCast(@alignCast(rt_obj.?));
+    defer _ = rt.lpVtbl.Release(rt);
+    defer _ = @as(*d3d11_res.View, @ptrCast(@alignCast(rtv_obj.?))).lpVtbl.Release(rtv_obj.?);
+
+    const rs_cw_desc = d3d.D3D11_RASTERIZER_DESC{ .FillMode = 3, .CullMode = 3, .FrontCounterClockwise = 0 };
+    const rs_ccw_desc = d3d.D3D11_RASTERIZER_DESC{ .FillMode = 3, .CullMode = 3, .FrontCounterClockwise = 1 };
+    var rs_cw: ?*anyopaque = null;
+    var rs_ccw: ?*anyopaque = null;
+    try std.testing.expectEqual(abi.HResult.S_OK, dev.lpVtbl.CreateRasterizerState(dev, &rs_cw_desc, &rs_cw));
+    try std.testing.expectEqual(abi.HResult.S_OK, dev.lpVtbl.CreateRasterizerState(dev, &rs_ccw_desc, &rs_ccw));
+    defer _ = @as(*d3d11_res.StateObject, @ptrCast(@alignCast(rs_cw.?))).lpVtbl.Release(rs_cw.?);
+    defer _ = @as(*d3d11_res.StateObject, @ptrCast(@alignCast(rs_ccw.?))).lpVtbl.Release(rs_ccw.?);
+
+    const vp = [_]d3d.D3D11_VIEWPORT{.{ .Width = 16, .Height = 16, .MinDepth = 0, .MaxDepth = 1 }};
+    const rtvs = [_]?*anyopaque{rtv_obj};
+    const vbs = [_]?*anyopaque{vb_obj};
+    const strides = [_]u32{16};
+    const offsets = [_]u32{0};
+    const black = [4]f32{ 0, 0, 0, 1 };
+
+    ctx.lpVtbl.OMSetRenderTargets(ctx, 1, &rtvs, null);
+    ctx.lpVtbl.RSSetViewports(ctx, 1, &vp);
+    ctx.lpVtbl.IASetInputLayout(ctx, il_obj);
+    ctx.lpVtbl.IASetPrimitiveTopology(ctx, .TRIANGLELIST);
+    ctx.lpVtbl.IASetVertexBuffers(ctx, 0, 1, &vbs, &strides, &offsets);
+    ctx.lpVtbl.VSSetShader(ctx, vs_obj, null, 0);
+    ctx.lpVtbl.PSSetShader(ctx, ps_obj, null, 0);
+
+    // 1. CW triangle with CullMode=BACK + FrontCounterClockwise=FALSE -> MUST DRAW (green)
+    ctx.lpVtbl.ClearRenderTargetView(ctx, rtv_obj, &black);
+    ctx.lpVtbl.RSSetState(ctx, rs_cw);
+    ctx.lpVtbl.Draw(ctx, 3, 0);
+    gpu.readbackTextureToCpu(rt);
+    const px_cw = rt.slice()[8 * rt.row_pitch + 8 * 4 ..][0..4];
+    try std.testing.expect(px_cw[1] > 200);
+
+    // 2. CW triangle with CullMode=BACK + FrontCounterClockwise=TRUE -> MUST BE CULLED (black)
+    ctx.lpVtbl.ClearRenderTargetView(ctx, rtv_obj, &black);
+    ctx.lpVtbl.RSSetState(ctx, rs_ccw);
+    ctx.lpVtbl.Draw(ctx, 3, 0);
+    gpu.readbackTextureToCpu(rt);
+    const px_ccw = rt.slice()[8 * rt.row_pitch + 8 * 4 ..][0..4];
+    try std.testing.expectEqual(@as(u8, 0), px_ccw[1]);
+}
+
+test "contract: structured buffer and TGSM 4-byte stride preserved across ld_structured and sample_c sets depth-compare reflection bit" {
+    const alloc = std.testing.allocator;
+
+    // 1. Compute shader declaring StructuredBuffer<uint> (stride=4) + groupshared uint[4] (stride=4) + RWStructuredBuffer<uint> (stride=4)
+    var cs_words: std.ArrayList(u32) = .empty;
+    defer cs_words.deinit(alloc);
+    try cs_words.append(alloc, dxbc.encodeOpcodeToken(.dcl_thread_group, 4, 0));
+    try cs_words.appendSlice(alloc, &.{ 1, 1, 1 });
+    try cs_words.append(alloc, dxbc.encodeOpcodeToken(.dcl_temps, 2, 0));
+    try cs_words.append(alloc, 1);
+    {
+        const s = cs_words.items.len;
+        try cs_words.append(alloc, 0);
+        try dxbc.appendSlotOperand(&cs_words, alloc, .resource, 0);
+        try cs_words.append(alloc, 4); // stride = 4 bytes
+        cs_words.items[s] = dxbc.encodeOpcodeToken(.dcl_resource_structured, @intCast(cs_words.items.len - s), 0);
+    }
+    {
+        const s = cs_words.items.len;
+        try cs_words.append(alloc, 0);
+        try dxbc.appendSlotOperand(&cs_words, alloc, .unordered_access_view, 0);
+        try cs_words.append(alloc, 4); // stride = 4 bytes
+        cs_words.items[s] = dxbc.encodeOpcodeToken(.dcl_uav_structured, @intCast(cs_words.items.len - s), 0);
+    }
+    {
+        const s = cs_words.items.len;
+        try cs_words.append(alloc, 0);
+        try dxbc.appendSlotOperand(&cs_words, alloc, .thread_group_shared_memory, 0);
+        try cs_words.appendSlice(alloc, &.{ 4, 4 }); // stride=4, count=4
+        cs_words.items[s] = dxbc.encodeOpcodeToken(.dcl_tgsm_structured, @intCast(cs_words.items.len - s), 0);
+    }
+    // ld_structured r0.x, l(1), l(0), t0.xxxx
+    {
+        const s = cs_words.items.len;
+        try cs_words.append(alloc, 0);
+        try dxbc.appendDstReg(&cs_words, alloc, .temp, 0, 0x1);
+        try dxbc.appendImm1u(&cs_words, alloc, 1);
+        try dxbc.appendImm1u(&cs_words, alloc, 0);
+        try dxbc.appendSrcReg(&cs_words, alloc, .resource, 0, dxbc.packSwizzle(0, 0, 0, 0), false, false);
+        cs_words.items[s] = dxbc.encodeOpcodeToken(.ld_structured, @intCast(cs_words.items.len - s), 0);
+    }
+    // store_structured g0.x, l(1), l(0), r0.x
+    {
+        const s = cs_words.items.len;
+        try cs_words.append(alloc, 0);
+        try dxbc.appendDstReg(&cs_words, alloc, .thread_group_shared_memory, 0, 0x1);
+        try dxbc.appendImm1u(&cs_words, alloc, 1);
+        try dxbc.appendImm1u(&cs_words, alloc, 0);
+        try dxbc.appendSrcReg(&cs_words, alloc, .temp, 0, dxbc.packSwizzle(0, 0, 0, 0), false, false);
+        cs_words.items[s] = dxbc.encodeOpcodeToken(.store_structured, @intCast(cs_words.items.len - s), 0);
+    }
+    // store_structured u0.x, l(1), l(0), r0.x
+    {
+        const s = cs_words.items.len;
+        try cs_words.append(alloc, 0);
+        try dxbc.appendDstReg(&cs_words, alloc, .unordered_access_view, 0, 0x1);
+        try dxbc.appendImm1u(&cs_words, alloc, 1);
+        try dxbc.appendImm1u(&cs_words, alloc, 0);
+        try dxbc.appendSrcReg(&cs_words, alloc, .temp, 0, dxbc.packSwizzle(0, 0, 0, 0), false, false);
+        cs_words.items[s] = dxbc.encodeOpcodeToken(.store_structured, @intCast(cs_words.items.len - s), 0);
+    }
+    // atomic_iadd g0, l(3, 0, 0, 0), l(1) — must preserve structured addressing on 4-byte TGSM!
+    {
+        const s = cs_words.items.len;
+        try cs_words.append(alloc, 0);
+        try dxbc.appendDstReg(&cs_words, alloc, .thread_group_shared_memory, 0, 0x1);
+        try dxbc.appendImm4u(&cs_words, alloc, .{ 3, 0, 0, 0 });
+        try dxbc.appendImm1u(&cs_words, alloc, 1);
+        cs_words.items[s] = dxbc.encodeOpcodeToken(.atomic_iadd, @intCast(cs_words.items.len - s), 0);
+    }
+    // imm_atomic_iadd r0.x, u0, l(3, 0, 0, 0), l(1) — must preserve structured addressing on 4-byte UAV!
+    {
+        const s = cs_words.items.len;
+        try cs_words.append(alloc, 0);
+        try dxbc.appendDstReg(&cs_words, alloc, .temp, 0, 0x1);
+        try dxbc.appendDstReg(&cs_words, alloc, .unordered_access_view, 0, 0x1);
+        try dxbc.appendImm4u(&cs_words, alloc, .{ 3, 0, 0, 0 });
+        try dxbc.appendImm1u(&cs_words, alloc, 1);
+        cs_words.items[s] = dxbc.encodeOpcodeToken(.imm_atomic_iadd, @intCast(cs_words.items.len - s), 0);
+    }
+    try cs_words.append(alloc, dxbc.encodeOpcodeToken(.ret, 1, 0));
+
+    const cs_bc = try dxbc.buildTestDxbc(alloc, .compute, 5, 0, &.{}, &.{}, cs_words.items);
+    defer alloc.free(cs_bc);
+
+    var dec = try dxbc.decodeModule(alloc, cs_bc);
+    defer dec.deinit(alloc);
+    var ir_mod = try ir.lowerDxbcToIr(alloc, &dec);
+    defer ir_mod.deinit(alloc);
+
+    var found_srv = false;
+    var found_uav = false;
+    for (ir_mod.bindings.items) |b| {
+        if (b.kind == .storage_buffer_ro and b.d3d_slot == 0) {
+            try std.testing.expectEqual(@as(u32, 4), b.stride_bytes);
+            try std.testing.expect(b.is_structured);
+            found_srv = true;
+        }
+        if (b.kind == .storage_buffer_rw and b.d3d_slot == 0) {
+            try std.testing.expectEqual(@as(u32, 4), b.stride_bytes);
+            try std.testing.expect(b.is_structured);
+            found_uav = true;
+        }
+    }
+    try std.testing.expect(found_srv and found_uav);
+    try std.testing.expectEqual(@as(usize, 1), ir_mod.tgsm_decls.items.len);
+    try std.testing.expectEqual(@as(u32, 4), ir_mod.tgsm_decls.items[0].stride_bytes);
+    try std.testing.expect(ir_mod.tgsm_decls.items[0].is_structured);
+
+    var saw_tgsm_atomic = false;
+    var saw_uav_atomic = false;
+    for (ir_mod.values.items) |inst| {
+        switch (inst.op) {
+            .atomic_tgsm => |at| {
+                try std.testing.expect(at.is_structured);
+                saw_tgsm_atomic = true;
+            },
+            .atomic_uav => |au| {
+                try std.testing.expect(au.is_structured);
+                saw_uav_atomic = true;
+            },
+            else => {},
+        }
+    }
+    try std.testing.expect(saw_tgsm_atomic and saw_uav_atomic);
+    const cs_compiled = try shader_compiler.compileDxbcWithReflection(alloc, cs_bc, .{});
+    defer alloc.free(cs_compiled.words);
+    defer alloc.free(cs_compiled.bindings);
+    try std.testing.expect(cs_compiled.words.len > 16);
+
+    // 2. Pixel shader using sample_c_lz sets RET_TYPE_DEPTH_COMPARE bit in BindingReflection.ret_type
+    var ps_words: std.ArrayList(u32) = .empty;
+    defer ps_words.deinit(alloc);
+    try ps_words.append(alloc, dxbc.encodeOpcodeToken(.dcl_temps, 2, 0));
+    try ps_words.append(alloc, 1);
+    {
+        const s = ps_words.items.len;
+        try ps_words.append(alloc, 0);
+        try dxbc.appendSlotOperand(&ps_words, alloc, .resource, 1);
+        try ps_words.append(alloc, 0x5555);
+        ps_words.items[s] = dxbc.encodeOpcodeToken(.dcl_resource, @intCast(ps_words.items.len - s), @intFromEnum(dxbc.ResourceDim.texture2d));
+    }
+    {
+        const s = ps_words.items.len;
+        try ps_words.append(alloc, 0);
+        try dxbc.appendSlotOperand(&ps_words, alloc, .sampler, 0);
+        ps_words.items[s] = dxbc.encodeOpcodeToken(.dcl_sampler, @intCast(ps_words.items.len - s), 1);
+    }
+    {
+        const s = ps_words.items.len;
+        try ps_words.append(alloc, 0);
+        try dxbc.appendDstReg(&ps_words, alloc, .output, 0, 0xF);
+        try dxbc.appendImm4f(&ps_words, alloc, .{ 0.5, 0.5, 0.0, 0.0 });
+        try dxbc.appendSrcReg(&ps_words, alloc, .resource, 1, dxbc.SWIZZLE_XYZW, false, false);
+        try dxbc.appendSrcReg(&ps_words, alloc, .sampler, 0, dxbc.SWIZZLE_XYZW, false, false);
+        try dxbc.appendImm1f(&ps_words, alloc, 0.5);
+        ps_words.items[s] = dxbc.encodeOpcodeToken(.sample_c_lz, @intCast(ps_words.items.len - s), 0);
+    }
+    try ps_words.append(alloc, dxbc.encodeOpcodeToken(.ret, 1, 0));
+
+    const ps_bc = try dxbc.buildTestDxbc(
+        alloc,
+        .pixel,
+        5,
+        0,
+        &.{.{ .semantic_name = "SV_Position", .semantic_index = 0, .system_value_type = .position, .component_type = .float32, .register = 0, .mask = 0xF, .read_write_mask = 0xF }},
+        &.{.{ .semantic_name = "SV_Target", .semantic_index = 0, .system_value_type = .target, .component_type = .float32, .register = 0, .mask = 0xF, .read_write_mask = 0xF }},
+        ps_words.items,
+    );
+    defer alloc.free(ps_bc);
+
+    const compiled = try shader_compiler.compileDxbcWithReflection(alloc, ps_bc, .{});
+    defer alloc.free(compiled.words);
+    defer alloc.free(compiled.bindings);
+
+    var saw_dref = false;
+    for (compiled.bindings) |b| {
+        if (b.d3d_slot == 1 and b.kind == @intFromEnum(ir.DescriptorKind.sampled_image_2d)) {
+            try std.testing.expect((b.ret_type & shader_compiler.RET_TYPE_DEPTH_COMPARE) != 0);
+            try std.testing.expectEqual(@as(u8, @intFromEnum(ir.ResourceReturnType.float)), b.ret_type & shader_compiler.RET_TYPE_MASK);
+            saw_dref = true;
+        }
+    }
+    try std.testing.expect(saw_dref);
+}
+
+test "contract: headless Vulkan GPU-ordered buffer CopyResource, CopySubresourceRegion, and UpdateSubresource preserve UAV writes" {
+    var dev_raw: ?*anyopaque = null;
+    var ctx_raw: ?*anyopaque = null;
+    try std.testing.expectEqual(abi.HResult.S_OK, d3d11_dev.createDeviceCommon(0, null, 0, &dev_raw, null, &ctx_raw));
+    const dev: *d3d11_dev.Device = @ptrCast(@alignCast(dev_raw.?));
+    const ctx: *d3d11_dev.Context = @ptrCast(@alignCast(ctx_raw.?));
+    defer _ = dev.lpVtbl.Release(dev);
+    defer _ = ctx.lpVtbl.Release(ctx);
+    if (dev.ensureGpuDevice() == null) return error.SkipZigTest;
+
+    // Create 4-element u32 GPU buffer (16 bytes), fill on GPU via ClearUnorderedAccessViewUint with 0x11223344
+    const buf_desc = d3d.D3D11_BUFFER_DESC{
+        .ByteWidth = 16,
+        .Usage = .DEFAULT,
+        .BindFlags = d3d.D3D11_BIND_FLAG.SHADER_RESOURCE | d3d.D3D11_BIND_FLAG.UNORDERED_ACCESS,
+        .MiscFlags = 0x40, // RESOURCE_MISC_BUFFER_STRUCTURED
+        .StructureByteStride = 4,
+    };
+    var src_raw: ?*anyopaque = null;
+    var dst_raw: ?*anyopaque = null;
+    try std.testing.expectEqual(abi.HResult.S_OK, dev.lpVtbl.CreateBuffer(dev, &buf_desc, null, &src_raw));
+    try std.testing.expectEqual(abi.HResult.S_OK, dev.lpVtbl.CreateBuffer(dev, &buf_desc, null, &dst_raw));
+    const src_buf: *d3d11_res.Buffer = @ptrCast(@alignCast(src_raw.?));
+    const dst_buf: *d3d11_res.Buffer = @ptrCast(@alignCast(dst_raw.?));
+    defer _ = src_buf.lpVtbl.Release(src_buf);
+    defer _ = dst_buf.lpVtbl.Release(dst_buf);
+
+    var uav_raw: ?*anyopaque = null;
+    const uav_desc = d3d.D3D11_UNORDERED_ACCESS_VIEW_DESC{
+        .Format = .UNKNOWN,
+        .ViewDimension = 1, // D3D11_UAV_DIMENSION_BUFFER
+        .u0 = 0, // FirstElement
+        .u1 = 4, // NumElements
+        .u2 = 0, // Flags
+    };
+    try std.testing.expectEqual(abi.HResult.S_OK, dev.lpVtbl.CreateUnorderedAccessView(dev, src_buf, &uav_desc, &uav_raw));
+    const uav: *d3d11_res.View = @ptrCast(@alignCast(uav_raw.?));
+    defer _ = uav.lpVtbl.Release(uav);
+
+    const fill_val = [4]u32{ 0x11223344, 0, 0, 0 };
+    ctx.lpVtbl.ClearUnorderedAccessViewUint(ctx, uav, &fill_val);
+
+    // CopyResource on GPU must preserve GPU-written 0x11223344 even though CPU mirror of src_buf is still zero!
+    ctx.lpVtbl.CopyResource(ctx, dst_buf, src_buf);
+
+    // Partial GPU-ordered UpdateSubresource overwrites word[2] only (bytes 8..12) with 0xAABBCCDD
+    const patch = [_]u32{0xAABBCCDD};
+    const box = d3d.D3D11_BOX{ .left = 8, .top = 0, .front = 0, .right = 12, .bottom = 1, .back = 1 };
+    ctx.lpVtbl.UpdateSubresource(ctx, dst_buf, 0, &box, &patch, 4, 4);
+
+    // Read back via STAGING buffer using CopySubresourceRegion
+    const stg_desc = d3d.D3D11_BUFFER_DESC{ .ByteWidth = 16, .Usage = .STAGING, .CPUAccessFlags = 0x20000 };
+    var stg_raw: ?*anyopaque = null;
+    try std.testing.expectEqual(abi.HResult.S_OK, dev.lpVtbl.CreateBuffer(dev, &stg_desc, null, &stg_raw));
+    const stg_buf: *d3d11_res.Buffer = @ptrCast(@alignCast(stg_raw.?));
+    defer _ = stg_buf.lpVtbl.Release(stg_buf);
+
+    const gpu = dev.ensureGpuDevice() orelse return error.SkipZigTest;
+    const flushes_before = gpu.total_flushes;
+    const full_box = d3d.D3D11_BOX{ .left = 0, .top = 0, .front = 0, .right = 16, .bottom = 1, .back = 1 };
+    ctx.lpVtbl.CopySubresourceRegion(ctx, stg_buf, 0, 0, 0, 0, dst_buf, 0, &full_box);
+    // Async staging buffer readback must queue the GPU copy without forcing a synchronous mid-frame flush.
+    try std.testing.expect(stg_buf.rb_pending);
+    try std.testing.expectEqual(flushes_before, gpu.total_flushes);
+
+    var mapped = d3d.D3D11_MAPPED_SUBRESOURCE{};
+    try std.testing.expectEqual(abi.HResult.S_OK, ctx.lpVtbl.Map(ctx, stg_buf, 0, .READ, 0, &mapped));
+    try std.testing.expect(!stg_buf.rb_pending);
+    defer ctx.lpVtbl.Unmap(ctx, stg_buf, 0);
+    const out_u32: [*]const u32 = @ptrCast(@alignCast(mapped.pData.?));
+    try std.testing.expectEqual(@as(u32, 0x11223344), out_u32[0]);
+    try std.testing.expectEqual(@as(u32, 0x11223344), out_u32[1]);
+    try std.testing.expectEqual(@as(u32, 0xAABBCCDD), out_u32[2]);
+    try std.testing.expectEqual(@as(u32, 0x11223344), out_u32[3]);
+}
+
+test "contract: D3D11 sampler border color maps white, opaque black, and transparent black for shadow/LUT sampling" {
+    try std.testing.expectEqual(@as(u32, 4), d3d11_exec.d3dBorderColorToVk(.{ 1.0, 1.0, 1.0, 1.0 }));
+    try std.testing.expectEqual(@as(u32, 4), d3d11_exec.d3dBorderColorToVk(.{ 1.0, 0.0, 0.0, 0.0 }));
+    try std.testing.expectEqual(@as(u32, 2), d3d11_exec.d3dBorderColorToVk(.{ 0.0, 0.0, 0.0, 1.0 }));
+    try std.testing.expectEqual(@as(u32, 0), d3d11_exec.d3dBorderColorToVk(.{ 0.0, 0.0, 0.0, 0.0 }));
+}
+
+test "contract: DXBC _aoffimmi texel offset emits SPIR-V ConstOffset and firstbit_hi/shi invert MSB index" {
+    const alloc = std.testing.allocator;
+    var ps_words: std.ArrayList(u32) = .empty;
+    defer ps_words.deinit(alloc);
+
+    try ps_words.append(alloc, dxbc.encodeOpcodeToken(.dcl_temps, 2, 0));
+    try ps_words.append(alloc, 2);
+    // dcl_resource_texture2d t0
+    {
+        const s = ps_words.items.len;
+        try ps_words.append(alloc, 0);
+        try dxbc.appendSlotOperand(&ps_words, alloc, .resource, 0);
+        try ps_words.append(alloc, 0x5555);
+        ps_words.items[s] = dxbc.encodeOpcodeToken(.dcl_resource, @intCast(ps_words.items.len - s), @intFromEnum(dxbc.ResourceDim.texture2d));
+    }
+    // dcl_sampler s0
+    {
+        const s = ps_words.items.len;
+        try ps_words.append(alloc, 0);
+        try dxbc.appendSlotOperand(&ps_words, alloc, .sampler, 0);
+        ps_words.items[s] = dxbc.encodeOpcodeToken(.dcl_sampler, @intCast(ps_words.items.len - s), 0);
+    }
+    // sample_aoffimmi(-1, 2, 0) r0, l(0.5, 0.5, 0, 0), t0, s0
+    {
+        const s = ps_words.items.len;
+        try ps_words.append(alloc, 0);
+        // Extended opcode token: ext_type=1 (sample controls), u=-1 (0xF @ bit 9), v=2 (0x2 @ bit 13), w=0 (@ bit 17)
+        const ext_tok: u32 = 1 | (@as(u32, 0xF) << 9) | (@as(u32, 0x2) << 13);
+        try ps_words.append(alloc, ext_tok);
+        try dxbc.appendDstReg(&ps_words, alloc, .temp, 0, 0xF);
+        try dxbc.appendImm4f(&ps_words, alloc, .{ 0.5, 0.5, 0.0, 0.0 });
+        try dxbc.appendSrcReg(&ps_words, alloc, .resource, 0, dxbc.SWIZZLE_XYZW, false, false);
+        try dxbc.appendSrcReg(&ps_words, alloc, .sampler, 0, dxbc.SWIZZLE_XYZW, false, false);
+        // Set extended bit (bit 31) on opcode token
+        ps_words.items[s] = dxbc.encodeOpcodeToken(.sample, @intCast(ps_words.items.len - s), 0) | (@as(u32, 1) << 31);
+    }
+    // firstbit_hi r1.x, l(1, 1, 1, 1)
+    {
+        const s = ps_words.items.len;
+        try ps_words.append(alloc, 0);
+        try dxbc.appendDstReg(&ps_words, alloc, .temp, 1, 0x1);
+        try dxbc.appendImm4u(&ps_words, alloc, .{ 1, 1, 1, 1 });
+        ps_words.items[s] = dxbc.encodeOpcodeToken(.firstbit_hi, @intCast(ps_words.items.len - s), 0);
+    }
+    // firstbit_shi r1.y, l(1, 1, 1, 1)
+    {
+        const s = ps_words.items.len;
+        try ps_words.append(alloc, 0);
+        try dxbc.appendDstReg(&ps_words, alloc, .temp, 1, 0x2);
+        try dxbc.appendImm4u(&ps_words, alloc, .{ 1, 1, 1, 1 });
+        ps_words.items[s] = dxbc.encodeOpcodeToken(.firstbit_shi, @intCast(ps_words.items.len - s), 0);
+    }
+    // add o0, r0, r1 (keeps firstbit_hi and firstbit_shi live past DCE)
+    {
+        const s = ps_words.items.len;
+        try ps_words.append(alloc, 0);
+        try dxbc.appendDstReg(&ps_words, alloc, .output, 0, 0xF);
+        try dxbc.appendSrcReg(&ps_words, alloc, .temp, 0, dxbc.SWIZZLE_XYZW, false, false);
+        try dxbc.appendSrcReg(&ps_words, alloc, .temp, 1, dxbc.SWIZZLE_XYZW, false, false);
+        ps_words.items[s] = dxbc.encodeOpcodeToken(.add, @intCast(ps_words.items.len - s), 0);
+    }
+    try ps_words.append(alloc, dxbc.encodeOpcodeToken(.ret, 1, 0));
+
+    const ps_bc = try dxbc.buildTestDxbc(
+        alloc,
+        .pixel,
+        5,
+        0,
+        &.{.{ .semantic_name = "SV_Position", .semantic_index = 0, .system_value_type = .position, .component_type = .float32, .register = 0, .mask = 0xF, .read_write_mask = 0xF }},
+        &.{.{ .semantic_name = "SV_Target", .semantic_index = 0, .system_value_type = .target, .component_type = .float32, .register = 0, .mask = 0xF, .read_write_mask = 0xF }},
+        ps_words.items,
+    );
+    defer alloc.free(ps_bc);
+
+    // 1. Verify DXBC decoder extracts signed 4-bit _aoffimmi(-1, 2, 0).
+    var dec = try dxbc.decodeModule(alloc, ps_bc);
+    defer dec.deinit(alloc);
+    var saw_offset = false;
+    for (dec.instructions) |inst| {
+        if (inst.opcode == .sample) {
+            try std.testing.expectEqual(@as(?[3]i8, .{ -1, 2, 0 }), inst.texel_offset);
+            saw_offset = true;
+        }
+    }
+    try std.testing.expect(saw_offset);
+
+    // 2. Verify SPIR-V emits ImageOperands.const_offset on sample and OpISub inversion for firstbit_hi/firstbit_shi.
+    const compiled = try shader_compiler.compileDxbcWithReflection(alloc, ps_bc, .{});
+    defer alloc.free(compiled.words);
+    defer alloc.free(compiled.bindings);
+
+    var saw_const_offset_sample = false;
+    var saw_isub_count: usize = 0;
+    var pc: usize = 5;
+    while (pc < compiled.words.len) {
+        const wc: usize = compiled.words[pc] >> 16;
+        const op: u32 = compiled.words[pc] & 0xFFFF;
+        if (wc == 0 or pc + wc > compiled.words.len) break;
+        if (op == @intFromEnum(spirv.SpvOp.image_sample_implicit_lod) and wc >= 7) {
+            if ((compiled.words[pc + 5] & spirv.ImageOperands.const_offset) != 0) {
+                saw_const_offset_sample = true;
+            }
+        }
+        if (op == @intFromEnum(spirv.SpvOp.i_sub)) {
+            saw_isub_count += 1;
+        }
+        pc += wc;
+    }
+    try std.testing.expect(saw_const_offset_sample);
+    try std.testing.expect(saw_isub_count >= 2);
+}
+
+test "contract: sRGB format classification, dual-source blend, swapchain sRGB fallback, and default SRV cube/array inference" {
+    // 1. sRGB format classification
+    try std.testing.expect(d3d11_exec.isSrgbVkFormat(.b8g8r8a8_srgb));
+    try std.testing.expect(d3d11_exec.isSrgbVkFormat(.r8g8b8a8_srgb));
+    try std.testing.expect(d3d11_exec.isSrgbVkFormat(.bc7_srgb_block));
+    try std.testing.expect(!d3d11_exec.isSrgbVkFormat(.b8g8r8a8_unorm));
+    try std.testing.expect(!d3d11_exec.isSrgbVkFormat(.r16g16b16a16_sfloat));
+
+    // 2. Dual-source blend factors (D3D11_BLEND_SRC1_COLOR..INV_SRC1_ALPHA -> VK_BLEND_FACTOR 15..18)
+    try std.testing.expectEqual(@as(u32, 15), d3d11_exec.d3dBlendFactorToVk(16));
+    try std.testing.expectEqual(@as(u32, 16), d3d11_exec.d3dBlendFactorToVk(17));
+    try std.testing.expectEqual(@as(u32, 17), d3d11_exec.d3dBlendFactorToVk(18));
+    try std.testing.expectEqual(@as(u32, 18), d3d11_exec.d3dBlendFactorToVk(19));
+
+    // 3. SwapChain fallback preserves sRGB vs UNORM matching (never crushes sRGB -> UNORM if an sRGB surface exists)
+    const caps = vk.SurfaceCapabilitiesKHR{
+        .minImageCount = 2,
+        .maxImageCount = 4,
+        .currentExtent = .{ .width = 1920, .height = 1080 },
+        .minImageExtent = .{ .width = 64, .height = 64 },
+        .maxImageExtent = .{ .width = 3840, .height = 2160 },
+        .supportedTransforms = 1,
+        .currentTransform = 1,
+        .supportedCompositeAlpha = 1,
+        .supportedUsageFlags = 0x1F,
+    };
+    const fmts = [_]vk.SurfaceFormatKHR{
+        .{ .format = .b8g8r8a8_unorm, .colorSpace = .srgb_nonlinear_khr },
+        .{ .format = .b8g8r8a8_srgb, .colorSpace = .srgb_nonlinear_khr },
+    };
+    const modes = [_]vk.PresentModeKHR{.fifo_khr};
+    const cfg_srgb = swapchain_mod.resolveSwapchainConfig(caps, &fmts, &modes, 3, .r8g8b8a8_srgb, 0, 3, 1920, 1080, false, 1, false);
+    try std.testing.expectEqual(vk.Format.b8g8r8a8_srgb, cfg_srgb.image_format);
+    const cfg_unorm = swapchain_mod.resolveSwapchainConfig(caps, &fmts, &modes, 3, .r8g8b8a8_unorm, 0, 3, 1920, 1080, false, 1, false);
+    try std.testing.expectEqual(vk.Format.b8g8r8a8_unorm, cfg_unorm.image_format);
+
+    // 4. Default SRV (ViewDimension == 0) infers Cube, CubeArray, and 2DArray from texture desc
+    var tex_cube = d3d11_res.Texture2D{
+        .desc = .{ .Width = 64, .Height = 64, .MipLevels = 1, .ArraySize = 6, .Format = .R16G16B16A16_FLOAT, .MiscFlags = 0x4 },
+        .vk_mip_levels = 1,
+        .vk_array_layers = 6,
+    };
+    var srv_default = d3d11_res.View{
+        .kind = .srv,
+        .srv_desc = .{ .Format = .UNKNOWN, .ViewDimension = 0 },
+    };
+    const p_cube = d3d11_exec.GpuDevice.resolveTexture2DViewParams(&srv_default, &tex_cube, .r16g16b16a16_sfloat, true);
+    try std.testing.expectEqual(@as(u32, 3), p_cube.view_type); // CUBE
+    try std.testing.expectEqual(@as(u32, 6), p_cube.layer_count);
+
+    tex_cube.desc.ArraySize = 12;
+    tex_cube.vk_array_layers = 12;
+    const p_cubearr = d3d11_exec.GpuDevice.resolveTexture2DViewParams(&srv_default, &tex_cube, .r16g16b16a16_sfloat, true);
+    try std.testing.expectEqual(@as(u32, 6), p_cubearr.view_type); // CUBE_ARRAY
+    try std.testing.expectEqual(@as(u32, 12), p_cubearr.layer_count);
+
+    tex_cube.desc.MiscFlags = 0;
+    const p_2darr = d3d11_exec.GpuDevice.resolveTexture2DViewParams(&srv_default, &tex_cube, .r16g16b16a16_sfloat, true);
+    try std.testing.expectEqual(@as(u32, 5), p_2darr.view_type); // 2D_ARRAY
+    try std.testing.expectEqual(@as(u32, 12), p_2darr.layer_count);
+}
+
+test "contract: headless Vulkan sRGB RTV on TYPELESS+UAV texture with coalesced UpdateSubresource CB and WRITE_DISCARD ring VB" {
+    const loader = vk_loader.Loader.loadSystem() orelse return error.SkipZigTest;
+    _ = loader;
+
+    var dev_raw: ?*anyopaque = null;
+    var ctx_raw: ?*anyopaque = null;
+    try std.testing.expectEqual(abi.HResult.S_OK, d3d11_dev.createDeviceCommon(0, null, 0, &dev_raw, null, &ctx_raw));
+    const dev: *d3d11_dev.Device = @ptrCast(@alignCast(dev_raw.?));
+    const ctx: *d3d11_dev.Context = @ptrCast(@alignCast(ctx_raw.?));
+    defer _ = dev.lpVtbl.Release(dev);
+    defer _ = ctx.lpVtbl.Release(ctx);
+    const gpu = dev.ensureGpuDevice() orelse return error.SkipZigTest;
+
+    const alloc = std.testing.allocator;
+    // VS: pass through POSITION float4
+    var vs_words: std.ArrayList(u32) = .empty;
+    defer vs_words.deinit(alloc);
+    {
+        const s = vs_words.items.len;
+        try vs_words.append(alloc, 0);
+        try dxbc.appendDstReg(&vs_words, alloc, .output, 0, 0xF);
+        try dxbc.appendSrcReg(&vs_words, alloc, .input, 0, dxbc.packSwizzle(0, 1, 2, 3), false, false);
+        vs_words.items[s] = dxbc.encodeOpcodeToken(.mov, @intCast(vs_words.items.len - s), 0);
+    }
+    try vs_words.append(alloc, dxbc.encodeOpcodeToken(.ret, 1, 0));
+    const vs_bc = try dxbc.buildTestDxbc(
+        alloc,
+        .vertex,
+        5,
+        0,
+        &.{.{ .semantic_name = "POSITION", .semantic_index = 0, .system_value_type = .undefined, .component_type = .float32, .register = 0, .mask = 0xF, .read_write_mask = 0xF }},
+        &.{.{ .semantic_name = "SV_Position", .semantic_index = 0, .system_value_type = .position, .component_type = .float32, .register = 0, .mask = 0xF, .read_write_mask = 0xF }},
+        vs_words.items,
+    );
+    defer alloc.free(vs_bc);
+
+    // PS: output cb0[0] directly
+    var ps_words: std.ArrayList(u32) = .empty;
+    defer ps_words.deinit(alloc);
+    {
+        const s = ps_words.items.len;
+        try ps_words.append(alloc, 0);
+        try ps_words.append(alloc, @bitCast(dxbc.OperandToken{
+            .num_components = .four,
+            .selection_mode = .swizzle,
+            .comp_sel = dxbc.SWIZZLE_XYZW,
+            .operand_type = .constant_buffer,
+            .index_dim = 2,
+            .index0_repr = .immediate32,
+            .index1_repr = .immediate32,
+        }));
+        try ps_words.append(alloc, 0);
+        try ps_words.append(alloc, 1);
+        ps_words.items[s] = dxbc.encodeOpcodeToken(.dcl_constantbuffer, @intCast(ps_words.items.len - s), 0);
+    }
+    {
+        const s = ps_words.items.len;
+        try ps_words.append(alloc, 0);
+        try dxbc.appendDstReg(&ps_words, alloc, .output, 0, 0xF);
+        try ps_words.append(alloc, @bitCast(dxbc.OperandToken{
+            .num_components = .four,
+            .selection_mode = .swizzle,
+            .comp_sel = dxbc.SWIZZLE_XYZW,
+            .operand_type = .constant_buffer,
+            .index_dim = 2,
+            .index0_repr = .immediate32,
+            .index1_repr = .immediate32,
+        }));
+        try ps_words.append(alloc, 0);
+        try ps_words.append(alloc, 0);
+        ps_words.items[s] = dxbc.encodeOpcodeToken(.mov, @intCast(ps_words.items.len - s), 0);
+    }
+    try ps_words.append(alloc, dxbc.encodeOpcodeToken(.ret, 1, 0));
+    const ps_bc = try dxbc.buildTestDxbc(
+        alloc,
+        .pixel,
+        5,
+        0,
+        &.{.{ .semantic_name = "SV_Position", .semantic_index = 0, .system_value_type = .position, .component_type = .float32, .register = 0, .mask = 0xF, .read_write_mask = 0xF }},
+        &.{.{ .semantic_name = "SV_Target", .semantic_index = 0, .system_value_type = .target, .component_type = .float32, .register = 0, .mask = 0xF, .read_write_mask = 0xF }},
+        ps_words.items,
+    );
+    defer alloc.free(ps_bc);
+
+    var vs_obj: ?*anyopaque = null;
+    var ps_obj: ?*anyopaque = null;
+    var il_obj: ?*anyopaque = null;
+    try std.testing.expectEqual(abi.HResult.S_OK, dev.lpVtbl.CreateVertexShader(dev, vs_bc.ptr, vs_bc.len, null, &vs_obj));
+    try std.testing.expectEqual(abi.HResult.S_OK, dev.lpVtbl.CreatePixelShader(dev, ps_bc.ptr, ps_bc.len, null, &ps_obj));
+    const ie = [_]d3d.D3D11_INPUT_ELEMENT_DESC{.{ .SemanticName = "POSITION", .Format = .R32G32B32A32_FLOAT }};
+    try std.testing.expectEqual(abi.HResult.S_OK, dev.lpVtbl.CreateInputLayout(dev, &ie, 1, vs_bc.ptr, vs_bc.len, &il_obj));
+    defer _ = @as(*d3d11_res.Shader, @ptrCast(@alignCast(vs_obj.?))).lpVtbl.Release(vs_obj.?);
+    defer _ = @as(*d3d11_res.Shader, @ptrCast(@alignCast(ps_obj.?))).lpVtbl.Release(ps_obj.?);
+    defer _ = @as(*d3d11_res.StateObject, @ptrCast(@alignCast(il_obj.?))).lpVtbl.Release(il_obj.?);
+
+    // B8G8R8A8_TYPELESS + SHADER_RESOURCE | RENDER_TARGET | UNORDERED_ACCESS (UE4 GBuffer/PostProcess pattern)
+    const rt_desc = d3d.D3D11_TEXTURE2D_DESC{
+        .Width = 16,
+        .Height = 16,
+        .MipLevels = 1,
+        .ArraySize = 1,
+        .Format = .B8G8R8A8_TYPELESS,
+        .BindFlags = d3d.D3D11_BIND_FLAG.SHADER_RESOURCE | d3d.D3D11_BIND_FLAG.RENDER_TARGET | d3d.D3D11_BIND_FLAG.UNORDERED_ACCESS,
+    };
+    var rt_obj: ?*anyopaque = null;
+    try std.testing.expectEqual(abi.HResult.S_OK, dev.lpVtbl.CreateTexture2D(dev, &rt_desc, null, &rt_obj));
+    const rt: *d3d11_res.Texture2D = @ptrCast(@alignCast(rt_obj.?));
+    defer _ = rt.lpVtbl.Release(rt);
+
+    const rtv_desc = d3d.D3D11_RENDER_TARGET_VIEW_DESC{ .Format = .B8G8R8A8_UNORM_SRGB, .ViewDimension = 4 };
+    var rtv_obj: ?*anyopaque = null;
+    try std.testing.expectEqual(abi.HResult.S_OK, dev.lpVtbl.CreateRenderTargetView(dev, rt_obj, &rtv_desc, &rtv_obj));
+    defer _ = @as(*d3d11_res.View, @ptrCast(@alignCast(rtv_obj.?))).lpVtbl.Release(rtv_obj.?);
+
+    // DEFAULT constant buffer updated via full-buffer UpdateSubresource (must coalesce without breaking dynamic rendering)
+    const cb_desc = d3d.D3D11_BUFFER_DESC{ .ByteWidth = 16, .Usage = .DEFAULT, .BindFlags = d3d.D3D11_BIND_FLAG.CONSTANT_BUFFER };
+    var cb_obj: ?*anyopaque = null;
+    try std.testing.expectEqual(abi.HResult.S_OK, dev.lpVtbl.CreateBuffer(dev, &cb_desc, null, &cb_obj));
+    defer _ = @as(*d3d11_res.Buffer, @ptrCast(@alignCast(cb_obj.?))).lpVtbl.Release(cb_obj.?);
+
+    // DYNAMIC vertex buffer updated twice via WRITE_DISCARD in one frame (direct ring sub-allocation)
+    const vb_desc = d3d.D3D11_BUFFER_DESC{ .ByteWidth = 6 * 16, .Usage = .DYNAMIC, .BindFlags = d3d.D3D11_BIND_FLAG.VERTEX_BUFFER, .CPUAccessFlags = 0x10000 };
+    var vb_obj: ?*anyopaque = null;
+    try std.testing.expectEqual(abi.HResult.S_OK, dev.lpVtbl.CreateBuffer(dev, &vb_desc, null, &vb_obj));
+    defer _ = @as(*d3d11_res.Buffer, @ptrCast(@alignCast(vb_obj.?))).lpVtbl.Release(vb_obj.?);
+
+    const rs_desc = d3d.D3D11_RASTERIZER_DESC{ .FillMode = 3, .CullMode = 1, .FrontCounterClockwise = 0 };
+    var rs_obj: ?*anyopaque = null;
+    try std.testing.expectEqual(abi.HResult.S_OK, dev.lpVtbl.CreateRasterizerState(dev, &rs_desc, &rs_obj));
+    defer _ = @as(*d3d11_res.StateObject, @ptrCast(@alignCast(rs_obj.?))).lpVtbl.Release(rs_obj.?);
+
+    const vp = [_]d3d.D3D11_VIEWPORT{.{ .Width = 16, .Height = 16, .MinDepth = 0, .MaxDepth = 1 }};
+    const rtvs = [_]?*anyopaque{rtv_obj};
+    const cbs = [_]?*anyopaque{cb_obj};
+    const vbs = [_]?*anyopaque{vb_obj};
+    const strides = [_]u32{16};
+    const offsets = [_]u32{0};
+    const black = [4]f32{ 0, 0, 0, 1 };
+
+    ctx.lpVtbl.OMSetRenderTargets(ctx, 1, &rtvs, null);
+    ctx.lpVtbl.RSSetViewports(ctx, 1, &vp);
+    ctx.lpVtbl.RSSetState(ctx, rs_obj);
+    ctx.lpVtbl.IASetInputLayout(ctx, il_obj);
+    ctx.lpVtbl.IASetPrimitiveTopology(ctx, .TRIANGLELIST);
+    ctx.lpVtbl.IASetVertexBuffers(ctx, 0, 1, &vbs, &strides, &offsets);
+    ctx.lpVtbl.VSSetShader(ctx, vs_obj, null, 0);
+    ctx.lpVtbl.PSSetShader(ctx, ps_obj, null, 0);
+    ctx.lpVtbl.PSSetConstantBuffers(ctx, 0, 1, &cbs);
+    ctx.lpVtbl.ClearRenderTargetView(ctx, rtv_obj, &black);
+
+    // Draw 1: left half of RT with linear 0.214 -> sRGB ~0.50 (byte ~127, NOT linear 54!)
+    const left_quad = [_][4]f32{
+        .{ -1.0, 1.0, 0.5, 1.0 }, .{ 0.0, 1.0, 0.5, 1.0 }, .{ -1.0, -1.0, 0.5, 1.0 },
+        .{ 0.0, 1.0, 0.5, 1.0 },  .{ 0.0, -1.0, 0.5, 1.0 }, .{ -1.0, -1.0, 0.5, 1.0 },
+    };
+    var mapped = d3d.D3D11_MAPPED_SUBRESOURCE{};
+    try std.testing.expectEqual(abi.HResult.S_OK, ctx.lpVtbl.Map(ctx, vb_obj, 0, .WRITE_DISCARD, 0, &mapped));
+    @memcpy(@as([*]u8, @ptrCast(mapped.pData.?))[0..@sizeOf(@TypeOf(left_quad))], std.mem.asBytes(&left_quad));
+    ctx.lpVtbl.Unmap(ctx, vb_obj, 0);
+    const color_left = [4]f32{ 0.214, 0.214, 0.214, 1.0 };
+    ctx.lpVtbl.UpdateSubresource(ctx, cb_obj, 0, null, &color_left, 16, 16);
+    ctx.lpVtbl.Draw(ctx, 6, 0);
+
+    // Draw 2: right half of RT with linear (0.5, 0, 0, 1) -> sRGB R ~0.735 (byte ~187)
+    const right_quad = [_][4]f32{
+        .{ 0.0, 1.0, 0.5, 1.0 }, .{ 1.0, 1.0, 0.5, 1.0 }, .{ 0.0, -1.0, 0.5, 1.0 },
+        .{ 1.0, 1.0, 0.5, 1.0 }, .{ 1.0, -1.0, 0.5, 1.0 }, .{ 0.0, -1.0, 0.5, 1.0 },
+    };
+    try std.testing.expectEqual(abi.HResult.S_OK, ctx.lpVtbl.Map(ctx, vb_obj, 0, .WRITE_DISCARD, 0, &mapped));
+    @memcpy(@as([*]u8, @ptrCast(mapped.pData.?))[0..@sizeOf(@TypeOf(right_quad))], std.mem.asBytes(&right_quad));
+    ctx.lpVtbl.Unmap(ctx, vb_obj, 0);
+    const color_right = [4]f32{ 0.5, 0.0, 0.0, 1.0 };
+    ctx.lpVtbl.UpdateSubresource(ctx, cb_obj, 0, null, &color_right, 16, 16);
+    ctx.lpVtbl.Draw(ctx, 6, 0);
+
+    gpu.readbackTextureToCpu(rt);
+    // BGRA layout: [0]=B, [1]=G, [2]=R, [3]=A
+    const px_left = rt.slice()[8 * rt.row_pitch + 4 * 4 ..][0..4];
+    try std.testing.expect(px_left[0] >= 115 and px_left[0] <= 140);
+    try std.testing.expect(px_left[1] >= 115 and px_left[1] <= 140);
+    try std.testing.expect(px_left[2] >= 115 and px_left[2] <= 140);
+
+    const px_right = rt.slice()[8 * rt.row_pitch + 12 * 4 ..][0..4];
+    try std.testing.expect(px_right[2] >= 175 and px_right[2] <= 200);
+    try std.testing.expectEqual(@as(u8, 0), px_right[0]);
+    try std.testing.expectEqual(@as(u8, 0), px_right[1]);
+}
+
+test "contract: headless Vulkan dynamic WRITE_DISCARD and WRITE_NO_OVERWRITE buffers persist across Present/flushFrame boundaries and >16 discards" {
+    const loader = vk_loader.Loader.loadSystem() orelse return error.SkipZigTest;
+    _ = loader;
+
+    var dev_raw: ?*anyopaque = null;
+    var ctx_raw: ?*anyopaque = null;
+    try std.testing.expectEqual(abi.HResult.S_OK, d3d11_dev.createDeviceCommon(0, null, 0, &dev_raw, null, &ctx_raw));
+    const dev: *d3d11_dev.Device = @ptrCast(@alignCast(dev_raw.?));
+    const ctx: *d3d11_dev.Context = @ptrCast(@alignCast(ctx_raw.?));
+    defer _ = dev.lpVtbl.Release(dev);
+    defer _ = ctx.lpVtbl.Release(ctx);
+    const gpu = dev.ensureGpuDevice() orelse return error.SkipZigTest;
+
+    const alloc = std.testing.allocator;
+    // VS: pass through POSITION float4
+    var vs_words: std.ArrayList(u32) = .empty;
+    defer vs_words.deinit(alloc);
+    {
+        const s = vs_words.items.len;
+        try vs_words.append(alloc, 0);
+        try dxbc.appendDstReg(&vs_words, alloc, .output, 0, 0xF);
+        try dxbc.appendSrcReg(&vs_words, alloc, .input, 0, dxbc.packSwizzle(0, 1, 2, 3), false, false);
+        vs_words.items[s] = dxbc.encodeOpcodeToken(.mov, @intCast(vs_words.items.len - s), 0);
+    }
+    try vs_words.append(alloc, dxbc.encodeOpcodeToken(.ret, 1, 0));
+    const vs_bc = try dxbc.buildTestDxbc(
+        alloc,
+        .vertex,
+        5,
+        0,
+        &.{.{ .semantic_name = "POSITION", .semantic_index = 0, .system_value_type = .undefined, .component_type = .float32, .register = 0, .mask = 0xF, .read_write_mask = 0xF }},
+        &.{.{ .semantic_name = "SV_Position", .semantic_index = 0, .system_value_type = .position, .component_type = .float32, .register = 0, .mask = 0xF, .read_write_mask = 0xF }},
+        vs_words.items,
+    );
+    defer alloc.free(vs_bc);
+
+    // PS: output cb0[0]
+    var ps_words: std.ArrayList(u32) = .empty;
+    defer ps_words.deinit(alloc);
+    {
+        const s = ps_words.items.len;
+        try ps_words.append(alloc, 0);
+        try ps_words.append(alloc, @bitCast(dxbc.OperandToken{
+            .num_components = .four,
+            .selection_mode = .swizzle,
+            .comp_sel = dxbc.SWIZZLE_XYZW,
+            .operand_type = .constant_buffer,
+            .index_dim = 2,
+            .index0_repr = .immediate32,
+            .index1_repr = .immediate32,
+        }));
+        try ps_words.append(alloc, 0);
+        try ps_words.append(alloc, 1);
+        ps_words.items[s] = dxbc.encodeOpcodeToken(.dcl_constantbuffer, @intCast(ps_words.items.len - s), 0);
+    }
+    {
+        const s = ps_words.items.len;
+        try ps_words.append(alloc, 0);
+        try dxbc.appendDstReg(&ps_words, alloc, .output, 0, 0xF);
+        try ps_words.append(alloc, @bitCast(dxbc.OperandToken{
+            .num_components = .four,
+            .selection_mode = .swizzle,
+            .comp_sel = dxbc.SWIZZLE_XYZW,
+            .operand_type = .constant_buffer,
+            .index_dim = 2,
+            .index0_repr = .immediate32,
+            .index1_repr = .immediate32,
+        }));
+        try ps_words.append(alloc, 0);
+        try ps_words.append(alloc, 0);
+        ps_words.items[s] = dxbc.encodeOpcodeToken(.mov, @intCast(ps_words.items.len - s), 0);
+    }
+    try ps_words.append(alloc, dxbc.encodeOpcodeToken(.ret, 1, 0));
+    const ps_bc = try dxbc.buildTestDxbc(
+        alloc,
+        .pixel,
+        5,
+        0,
+        &.{.{ .semantic_name = "SV_Position", .semantic_index = 0, .system_value_type = .position, .component_type = .float32, .register = 0, .mask = 0xF, .read_write_mask = 0xF }},
+        &.{.{ .semantic_name = "SV_Target", .semantic_index = 0, .system_value_type = .target, .component_type = .float32, .register = 0, .mask = 0xF, .read_write_mask = 0xF }},
+        ps_words.items,
+    );
+    defer alloc.free(ps_bc);
+
+    var vs_obj: ?*anyopaque = null;
+    var ps_obj: ?*anyopaque = null;
+    var il_obj: ?*anyopaque = null;
+    try std.testing.expectEqual(abi.HResult.S_OK, dev.lpVtbl.CreateVertexShader(dev, vs_bc.ptr, vs_bc.len, null, &vs_obj));
+    try std.testing.expectEqual(abi.HResult.S_OK, dev.lpVtbl.CreatePixelShader(dev, ps_bc.ptr, ps_bc.len, null, &ps_obj));
+    const ie = [_]d3d.D3D11_INPUT_ELEMENT_DESC{.{ .SemanticName = "POSITION", .Format = .R32G32B32A32_FLOAT }};
+    try std.testing.expectEqual(abi.HResult.S_OK, dev.lpVtbl.CreateInputLayout(dev, &ie, 1, vs_bc.ptr, vs_bc.len, &il_obj));
+    defer _ = @as(*d3d11_res.Shader, @ptrCast(@alignCast(vs_obj.?))).lpVtbl.Release(vs_obj.?);
+    defer _ = @as(*d3d11_res.Shader, @ptrCast(@alignCast(ps_obj.?))).lpVtbl.Release(ps_obj.?);
+    defer _ = @as(*d3d11_res.StateObject, @ptrCast(@alignCast(il_obj.?))).lpVtbl.Release(il_obj.?);
+
+    const rt_desc = d3d.D3D11_TEXTURE2D_DESC{ .Width = 16, .Height = 16, .MipLevels = 1, .ArraySize = 1, .Format = .R8G8B8A8_UNORM, .BindFlags = 0x20 };
+    var rt_obj: ?*anyopaque = null;
+    var rtv_obj: ?*anyopaque = null;
+    try std.testing.expectEqual(abi.HResult.S_OK, dev.lpVtbl.CreateTexture2D(dev, &rt_desc, null, &rt_obj));
+    try std.testing.expectEqual(abi.HResult.S_OK, dev.lpVtbl.CreateRenderTargetView(dev, rt_obj, null, &rtv_obj));
+    const rt: *d3d11_res.Texture2D = @ptrCast(@alignCast(rt_obj.?));
+    defer _ = rt.lpVtbl.Release(rt);
+    defer _ = @as(*d3d11_res.View, @ptrCast(@alignCast(rtv_obj.?))).lpVtbl.Release(rtv_obj.?);
+
+    // DYNAMIC CB and DYNAMIC VB (Unity / UE4 pattern)
+    const cb_desc = d3d.D3D11_BUFFER_DESC{ .ByteWidth = 16, .Usage = .DYNAMIC, .BindFlags = d3d.D3D11_BIND_FLAG.CONSTANT_BUFFER, .CPUAccessFlags = 0x10000 };
+    const vb_desc = d3d.D3D11_BUFFER_DESC{ .ByteWidth = 12 * 16, .Usage = .DYNAMIC, .BindFlags = d3d.D3D11_BIND_FLAG.VERTEX_BUFFER, .CPUAccessFlags = 0x10000 };
+    var cb_obj: ?*anyopaque = null;
+    var vb_obj: ?*anyopaque = null;
+    try std.testing.expectEqual(abi.HResult.S_OK, dev.lpVtbl.CreateBuffer(dev, &cb_desc, null, &cb_obj));
+    try std.testing.expectEqual(abi.HResult.S_OK, dev.lpVtbl.CreateBuffer(dev, &vb_desc, null, &vb_obj));
+    defer _ = @as(*d3d11_res.Buffer, @ptrCast(@alignCast(cb_obj.?))).lpVtbl.Release(cb_obj.?);
+    defer _ = @as(*d3d11_res.Buffer, @ptrCast(@alignCast(vb_obj.?))).lpVtbl.Release(vb_obj.?);
+
+    const rs_desc = d3d.D3D11_RASTERIZER_DESC{ .FillMode = 3, .CullMode = 1, .FrontCounterClockwise = 0 };
+    var rs_obj: ?*anyopaque = null;
+    try std.testing.expectEqual(abi.HResult.S_OK, dev.lpVtbl.CreateRasterizerState(dev, &rs_desc, &rs_obj));
+    defer _ = @as(*d3d11_res.StateObject, @ptrCast(@alignCast(rs_obj.?))).lpVtbl.Release(rs_obj.?);
+
+    const vp = [_]d3d.D3D11_VIEWPORT{.{ .Width = 16, .Height = 16, .MinDepth = 0, .MaxDepth = 1 }};
+    const rtvs = [_]?*anyopaque{rtv_obj};
+    const cbs = [_]?*anyopaque{cb_obj};
+    const vbs = [_]?*anyopaque{vb_obj};
+    const strides = [_]u32{16};
+    const offsets = [_]u32{0};
+    const black = [4]f32{ 0, 0, 0, 1 };
+
+    ctx.lpVtbl.OMSetRenderTargets(ctx, 1, &rtvs, null);
+    ctx.lpVtbl.RSSetViewports(ctx, 1, &vp);
+    ctx.lpVtbl.RSSetState(ctx, rs_obj);
+    ctx.lpVtbl.IASetInputLayout(ctx, il_obj);
+    ctx.lpVtbl.IASetPrimitiveTopology(ctx, .TRIANGLELIST);
+    ctx.lpVtbl.IASetVertexBuffers(ctx, 0, 1, &vbs, &strides, &offsets);
+    ctx.lpVtbl.VSSetShader(ctx, vs_obj, null, 0);
+    ctx.lpVtbl.PSSetShader(ctx, ps_obj, null, 0);
+    ctx.lpVtbl.PSSetConstantBuffers(ctx, 0, 1, &cbs);
+
+    // Frame 1: activate frame, then Map(WRITE_DISCARD) VB (left quad) + Map(WRITE_NO_OVERWRITE) VB (right quad),
+    // and Map(WRITE_DISCARD) CB 20 times (exceeding MAX_BUFFER_BACKINGS=16), ending with bright cyan (0, 1, 1, 1).
+    ctx.lpVtbl.ClearRenderTargetView(ctx, rtv_obj, &black);
+    const left_quad = [_][4]f32{
+        .{ -1.0, 1.0, 0.5, 1.0 }, .{ 0.0, 1.0, 0.5, 1.0 }, .{ -1.0, -1.0, 0.5, 1.0 },
+        .{ 0.0, 1.0, 0.5, 1.0 },  .{ 0.0, -1.0, 0.5, 1.0 }, .{ -1.0, -1.0, 0.5, 1.0 },
+    };
+    const right_quad = [_][4]f32{
+        .{ 0.0, 1.0, 0.5, 1.0 }, .{ 1.0, 1.0, 0.5, 1.0 }, .{ 0.0, -1.0, 0.5, 1.0 },
+        .{ 1.0, 1.0, 0.5, 1.0 }, .{ 1.0, -1.0, 0.5, 1.0 }, .{ 0.0, -1.0, 0.5, 1.0 },
+    };
+    var mapped = d3d.D3D11_MAPPED_SUBRESOURCE{};
+    try std.testing.expectEqual(abi.HResult.S_OK, ctx.lpVtbl.Map(ctx, vb_obj, 0, .WRITE_DISCARD, 0, &mapped));
+    @memcpy(@as([*]u8, @ptrCast(mapped.pData.?))[0..@sizeOf(@TypeOf(left_quad))], std.mem.asBytes(&left_quad));
+    ctx.lpVtbl.Unmap(ctx, vb_obj, 0);
+    try std.testing.expectEqual(abi.HResult.S_OK, ctx.lpVtbl.Map(ctx, vb_obj, 0, .WRITE_NO_OVERWRITE, 0, &mapped));
+    @memcpy(@as([*]u8, @ptrCast(mapped.pData.?))[@sizeOf(@TypeOf(left_quad))..][0..@sizeOf(@TypeOf(right_quad))], std.mem.asBytes(&right_quad));
+    ctx.lpVtbl.Unmap(ctx, vb_obj, 0);
+
+    var iter: usize = 0;
+    while (iter < 20) : (iter += 1) {
+        try std.testing.expectEqual(abi.HResult.S_OK, ctx.lpVtbl.Map(ctx, cb_obj, 0, .WRITE_DISCARD, 0, &mapped));
+        const col = if (iter == 19) [4]f32{ 0.0, 1.0, 1.0, 1.0 } else [4]f32{ 1.0, 0.0, 0.0, 1.0 };
+        @memcpy(@as([*]u8, @ptrCast(mapped.pData.?))[0..16], std.mem.asBytes(&col));
+        ctx.lpVtbl.Unmap(ctx, cb_obj, 0);
+        ctx.lpVtbl.Draw(ctx, 6, 0);
+    }
+
+    // End Frame 1 (advances submit_epoch just like Present()).
+    gpu.flushFrame();
+
+    // Frame 2: clear RT to black and draw BOTH quads (vertices 0..12) WITHOUT re-mapping CB or VB!
+    // Cross-frame persistence MUST preserve both the WRITE_DISCARD + WRITE_NO_OVERWRITE VB and the 20th CB value (cyan)!
+    ctx.lpVtbl.ClearRenderTargetView(ctx, rtv_obj, &black);
+    ctx.lpVtbl.Draw(ctx, 12, 0);
+    gpu.readbackTextureToCpu(rt);
+
+    const px_left = rt.slice()[8 * rt.row_pitch + 4 * 4 ..][0..4];
+    const px_right = rt.slice()[8 * rt.row_pitch + 12 * 4 ..][0..4];
+    try std.testing.expectEqual(@as(u8, 0), px_left[0]);
+    try std.testing.expect(px_left[1] > 240);
+    try std.testing.expect(px_left[2] > 240);
+    try std.testing.expectEqual(@as(u8, 0), px_right[0]);
+    try std.testing.expect(px_right[1] > 240);
+    try std.testing.expect(px_right[2] > 240);
+}
+
+test "contract: Tier-1 BackbufferProbeStats distinguishes black, dark, and bright multi-color frames" {
+    var black_buf: [16 * 16 * 4]u8 = @splat(0);
+    const st_black = d3d11_exec.GpuDevice.analyzeBackbufferPixels(&black_buf, 16, 16, 16 * 4, .rgba8);
+    try std.testing.expectEqual(@as(u32, 0), st_black.mean_luma);
+    try std.testing.expectEqual(@as(u32, 0), st_black.nonblack_pct);
+    try std.testing.expectEqual(@as(u32, 1), st_black.color_buckets);
+
+    var rich_buf: [16 * 16 * 4]u8 = undefined;
+    for (0..16) |y| {
+        for (0..16) |x| {
+            const off = (y * 16 + x) * 4;
+            // BGRA gradient covering many distinct color buckets
+            rich_buf[off + 0] = @intCast((x * 16) & 0xFF);
+            rich_buf[off + 1] = @intCast((y * 16) & 0xFF);
+            rich_buf[off + 2] = @intCast(((x + y) * 8) & 0xFF);
+            rich_buf[off + 3] = 255;
+        }
+    }
+    const st_rich = d3d11_exec.GpuDevice.analyzeBackbufferPixels(&rich_buf, 16, 16, 16 * 4, .bgra8);
+    try std.testing.expect(st_rich.mean_luma >= 90);
+    try std.testing.expect(st_rich.nonblack_pct >= 95);
+    try std.testing.expect(st_rich.bright_pct >= 80);
+    try std.testing.expect(st_rich.color_buckets >= 20);
+
+    // R10G10B10A2_UNORM decoding check (white = 1023,1023,1023 -> 255,255,255)
+    var r10_buf: [16 * 16 * 4]u8 = undefined;
+    for (0..16 * 16) |pi| {
+        const packed_px: u32 = (1023) | (512 << 10) | (256 << 20) | (3 << 30);
+        std.mem.writeInt(u32, r10_buf[pi * 4 ..][0..4], packed_px, .little);
+    }
+    const st_r10 = d3d11_exec.GpuDevice.analyzeBackbufferPixels(&r10_buf, 16, 16, 16 * 4, .r10g10b10a2);
+    try std.testing.expect(st_r10.mean_luma >= 145 and st_r10.mean_luma <= 170);
+    try std.testing.expectEqual(@as(u32, 100), st_r10.nonblack_pct);
+}
+
+test "contract: headless Vulkan D3D11_QUERY_OCCLUSION reports >0 for visible geometry and 0 for depth-occluded geometry" {
+    const loader = vk_loader.Loader.loadSystem() orelse return error.SkipZigTest;
+    _ = loader;
+
+    var dev_raw: ?*anyopaque = null;
+    var ctx_raw: ?*anyopaque = null;
+    try std.testing.expectEqual(abi.HResult.S_OK, d3d11_dev.createDeviceCommon(0, null, 0, &dev_raw, null, &ctx_raw));
+    const dev: *d3d11_dev.Device = @ptrCast(@alignCast(dev_raw.?));
+    const ctx: *d3d11_dev.Context = @ptrCast(@alignCast(ctx_raw.?));
+    defer _ = dev.lpVtbl.Release(dev);
+    defer _ = ctx.lpVtbl.Release(ctx);
+    const gpu = dev.ensureGpuDevice() orelse return error.SkipZigTest;
+
+    const alloc = std.testing.allocator;
+    var vs_words: std.ArrayList(u32) = .empty;
+    defer vs_words.deinit(alloc);
+    {
+        const s = vs_words.items.len;
+        try vs_words.append(alloc, 0);
+        try dxbc.appendDstReg(&vs_words, alloc, .output, 0, 0xF);
+        try dxbc.appendSrcReg(&vs_words, alloc, .input, 0, dxbc.packSwizzle(0, 1, 2, 3), false, false);
+        vs_words.items[s] = dxbc.encodeOpcodeToken(.mov, @intCast(vs_words.items.len - s), 0);
+    }
+    try vs_words.append(alloc, dxbc.encodeOpcodeToken(.ret, 1, 0));
+    const vs_bc = try dxbc.buildTestDxbc(
+        alloc,
+        .vertex,
+        5,
+        0,
+        &.{.{ .semantic_name = "POSITION", .semantic_index = 0, .system_value_type = .undefined, .component_type = .float32, .register = 0, .mask = 0xF, .read_write_mask = 0xF }},
+        &.{.{ .semantic_name = "SV_Position", .semantic_index = 0, .system_value_type = .position, .component_type = .float32, .register = 0, .mask = 0xF, .read_write_mask = 0xF }},
+        vs_words.items,
+    );
+    defer alloc.free(vs_bc);
+
+    var ps_words: std.ArrayList(u32) = .empty;
+    defer ps_words.deinit(alloc);
+    {
+        const s = ps_words.items.len;
+        try ps_words.append(alloc, 0);
+        try dxbc.appendDstReg(&ps_words, alloc, .output, 0, 0xF);
+        try dxbc.appendImm4f(&ps_words, alloc, .{ 1.0, 1.0, 1.0, 1.0 });
+        ps_words.items[s] = dxbc.encodeOpcodeToken(.mov, @intCast(ps_words.items.len - s), 0);
+    }
+    try ps_words.append(alloc, dxbc.encodeOpcodeToken(.ret, 1, 0));
+    const ps_bc = try dxbc.buildTestDxbc(
+        alloc,
+        .pixel,
+        5,
+        0,
+        &.{.{ .semantic_name = "SV_Position", .semantic_index = 0, .system_value_type = .position, .component_type = .float32, .register = 0, .mask = 0xF, .read_write_mask = 0xF }},
+        &.{.{ .semantic_name = "SV_Target", .semantic_index = 0, .system_value_type = .target, .component_type = .float32, .register = 0, .mask = 0xF, .read_write_mask = 0xF }},
+        ps_words.items,
+    );
+    defer alloc.free(ps_bc);
+
+    var vs_obj: ?*anyopaque = null;
+    var ps_obj: ?*anyopaque = null;
+    var il_obj: ?*anyopaque = null;
+    try std.testing.expectEqual(abi.HResult.S_OK, dev.lpVtbl.CreateVertexShader(dev, vs_bc.ptr, vs_bc.len, null, &vs_obj));
+    try std.testing.expectEqual(abi.HResult.S_OK, dev.lpVtbl.CreatePixelShader(dev, ps_bc.ptr, ps_bc.len, null, &ps_obj));
+    const ie = [_]d3d.D3D11_INPUT_ELEMENT_DESC{.{ .SemanticName = "POSITION", .Format = .R32G32B32A32_FLOAT }};
+    try std.testing.expectEqual(abi.HResult.S_OK, dev.lpVtbl.CreateInputLayout(dev, &ie, 1, vs_bc.ptr, vs_bc.len, &il_obj));
+    defer _ = @as(*d3d11_res.Shader, @ptrCast(@alignCast(vs_obj.?))).lpVtbl.Release(vs_obj.?);
+    defer _ = @as(*d3d11_res.Shader, @ptrCast(@alignCast(ps_obj.?))).lpVtbl.Release(ps_obj.?);
+    defer _ = @as(*d3d11_res.StateObject, @ptrCast(@alignCast(il_obj.?))).lpVtbl.Release(il_obj.?);
+
+    const rt_desc = d3d.D3D11_TEXTURE2D_DESC{ .Width = 16, .Height = 16, .MipLevels = 1, .ArraySize = 1, .Format = .R8G8B8A8_UNORM, .BindFlags = 0x20 };
+    const ds_desc = d3d.D3D11_TEXTURE2D_DESC{ .Width = 16, .Height = 16, .MipLevels = 1, .ArraySize = 1, .Format = .D32_FLOAT, .BindFlags = 0x40 };
+    var rt_obj: ?*anyopaque = null;
+    var rtv_obj: ?*anyopaque = null;
+    var ds_obj: ?*anyopaque = null;
+    var dsv_obj: ?*anyopaque = null;
+    try std.testing.expectEqual(abi.HResult.S_OK, dev.lpVtbl.CreateTexture2D(dev, &rt_desc, null, &rt_obj));
+    try std.testing.expectEqual(abi.HResult.S_OK, dev.lpVtbl.CreateRenderTargetView(dev, rt_obj, null, &rtv_obj));
+    try std.testing.expectEqual(abi.HResult.S_OK, dev.lpVtbl.CreateTexture2D(dev, &ds_desc, null, &ds_obj));
+    try std.testing.expectEqual(abi.HResult.S_OK, dev.lpVtbl.CreateDepthStencilView(dev, ds_obj, null, &dsv_obj));
+    defer _ = @as(*d3d11_res.Texture2D, @ptrCast(@alignCast(rt_obj.?))).lpVtbl.Release(rt_obj.?);
+    defer _ = @as(*d3d11_res.View, @ptrCast(@alignCast(rtv_obj.?))).lpVtbl.Release(rtv_obj.?);
+    defer _ = @as(*d3d11_res.Texture2D, @ptrCast(@alignCast(ds_obj.?))).lpVtbl.Release(ds_obj.?);
+    defer _ = @as(*d3d11_res.View, @ptrCast(@alignCast(dsv_obj.?))).lpVtbl.Release(dsv_obj.?);
+
+    // Near fullscreen quad at z=0.2 (verts 0..6), far quad behind it at z=0.8 (verts 6..12)
+    const verts = [_][4]f32{
+        .{ -1.0, 1.0, 0.2, 1.0 },  .{ 1.0, 1.0, 0.2, 1.0 },  .{ -1.0, -1.0, 0.2, 1.0 },
+        .{ 1.0, 1.0, 0.2, 1.0 },   .{ 1.0, -1.0, 0.2, 1.0 }, .{ -1.0, -1.0, 0.2, 1.0 },
+        .{ -0.5, 0.5, 0.8, 1.0 },  .{ 0.5, 0.5, 0.8, 1.0 },  .{ -0.5, -0.5, 0.8, 1.0 },
+        .{ 0.5, 0.5, 0.8, 1.0 },   .{ 0.5, -0.5, 0.8, 1.0 }, .{ -0.5, -0.5, 0.8, 1.0 },
+    };
+    const vb_desc = d3d.D3D11_BUFFER_DESC{ .ByteWidth = @sizeOf(@TypeOf(verts)), .Usage = .DEFAULT, .BindFlags = 0x1 };
+    const vb_init = d3d.D3D11_SUBRESOURCE_DATA{ .pSysMem = &verts };
+    var vb_obj: ?*anyopaque = null;
+    try std.testing.expectEqual(abi.HResult.S_OK, dev.lpVtbl.CreateBuffer(dev, &vb_desc, &vb_init, &vb_obj));
+    defer _ = @as(*d3d11_res.Buffer, @ptrCast(@alignCast(vb_obj.?))).lpVtbl.Release(vb_obj.?);
+
+    const rs_desc = d3d.D3D11_RASTERIZER_DESC{ .FillMode = 3, .CullMode = 1 };
+    const dss_desc = d3d.D3D11_DEPTH_STENCIL_DESC{ .DepthEnable = 1, .DepthWriteMask = 1, .DepthFunc = 2 }; // LESS
+    var rs_obj: ?*anyopaque = null;
+    var dss_obj: ?*anyopaque = null;
+    try std.testing.expectEqual(abi.HResult.S_OK, dev.lpVtbl.CreateRasterizerState(dev, &rs_desc, &rs_obj));
+    try std.testing.expectEqual(abi.HResult.S_OK, dev.lpVtbl.CreateDepthStencilState(dev, &dss_desc, &dss_obj));
+    defer _ = @as(*d3d11_res.StateObject, @ptrCast(@alignCast(rs_obj.?))).lpVtbl.Release(rs_obj.?);
+    defer _ = @as(*d3d11_res.StateObject, @ptrCast(@alignCast(dss_obj.?))).lpVtbl.Release(dss_obj.?);
+
+    const q_desc = d3d11_res.D3D11_QUERY_DESC{ .Query = 1 }; // D3D11_QUERY_OCCLUSION
+    var q_vis: ?*anyopaque = null;
+    var q_occ: ?*anyopaque = null;
+    try std.testing.expectEqual(abi.HResult.S_OK, dev.lpVtbl.CreateQuery(dev, &q_desc, &q_vis));
+    try std.testing.expectEqual(abi.HResult.S_OK, dev.lpVtbl.CreateQuery(dev, &q_desc, &q_occ));
+    defer _ = d3d11_res.QueryObject.release(q_vis.?);
+    defer _ = d3d11_res.QueryObject.release(q_occ.?);
+
+    const vp = [_]d3d.D3D11_VIEWPORT{.{ .Width = 16, .Height = 16, .MinDepth = 0, .MaxDepth = 1 }};
+    const rtvs = [_]?*anyopaque{rtv_obj};
+    const vbs = [_]?*anyopaque{vb_obj};
+    const strides = [_]u32{16};
+    const offsets = [_]u32{0};
+    const black = [4]f32{ 0, 0, 0, 1 };
+
+    ctx.lpVtbl.OMSetRenderTargets(ctx, 1, &rtvs, dsv_obj);
+    ctx.lpVtbl.RSSetViewports(ctx, 1, &vp);
+    ctx.lpVtbl.RSSetState(ctx, rs_obj);
+    ctx.lpVtbl.OMSetDepthStencilState(ctx, dss_obj, 0);
+    ctx.lpVtbl.IASetInputLayout(ctx, il_obj);
+    ctx.lpVtbl.IASetPrimitiveTopology(ctx, .TRIANGLELIST);
+    ctx.lpVtbl.IASetVertexBuffers(ctx, 0, 1, &vbs, &strides, &offsets);
+    ctx.lpVtbl.VSSetShader(ctx, vs_obj, null, 0);
+    ctx.lpVtbl.PSSetShader(ctx, ps_obj, null, 0);
+    ctx.lpVtbl.ClearRenderTargetView(ctx, rtv_obj, &black);
+    ctx.lpVtbl.ClearDepthStencilView(ctx, dsv_obj, 1, 1.0, 0);
+
+    // Query 1: visible near quad (z=0.2 < 1.0) -> must pass > 100 samples!
+    ctx.lpVtbl.Begin(ctx, @intFromPtr(q_vis.?));
+    ctx.lpVtbl.Draw(ctx, 6, 0);
+    ctx.lpVtbl.End(ctx, @intFromPtr(q_vis.?));
+
+    // Query 2: far quad behind near quad (z=0.8 > 0.2) -> must pass 0 samples!
+    ctx.lpVtbl.Begin(ctx, @intFromPtr(q_occ.?));
+    ctx.lpVtbl.Draw(ctx, 6, 6);
+    ctx.lpVtbl.End(ctx, @intFromPtr(q_occ.?));
+
+    // Non-blocking DONOTFLUSH poll before flush must return S_FALSE
+    var vis_samples: u64 = 999;
+    var occ_samples: u64 = 999;
+    try std.testing.expectEqual(abi.HResult.S_FALSE, ctx.lpVtbl.GetData(ctx, q_vis, &vis_samples, 8, 1));
+
+    // After flushFrame(), both queries must report exact GPU hardware results
+    gpu.flushFrame();
+    try std.testing.expectEqual(abi.HResult.S_OK, ctx.lpVtbl.GetData(ctx, q_vis, &vis_samples, 8, 0));
+    try std.testing.expectEqual(abi.HResult.S_OK, ctx.lpVtbl.GetData(ctx, q_occ, &occ_samples, 8, 0));
+    try std.testing.expect(vis_samples >= 200);
+    try std.testing.expectEqual(@as(u64, 0), occ_samples);
 }

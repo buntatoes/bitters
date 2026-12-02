@@ -6,12 +6,14 @@
 const std = @import("std");
 
 /// Direct3D bytecode container magic ("DXBC").
+// Parsing DXBC chunks is like performing a blind colonoscopy on a haunted vending machine from 2006 — if the FourCC table smells like bullshit, bail immediately before it shits all over the allocator.
 pub const DXBC_MAGIC: [4]u8 = .{ 'D', 'X', 'B', 'C' };
 
 /// Known DXBC chunk FourCC tags.
 pub const FourCC = struct {
     pub const ISGN: [4]u8 = .{ 'I', 'S', 'G', 'N' };
     pub const OSGN: [4]u8 = .{ 'O', 'S', 'G', 'N' };
+    pub const OSG5: [4]u8 = .{ 'O', 'S', 'G', '5' };
     pub const ISG1: [4]u8 = .{ 'I', 'S', 'G', '1' };
     pub const OSG1: [4]u8 = .{ 'O', 'S', 'G', '1' };
     pub const RDEF: [4]u8 = .{ 'R', 'D', 'E', 'F' };
@@ -36,6 +38,27 @@ pub const ParseError = error{
     TooManyOperands,
     OutOfMemory,
 };
+
+// Parsing DXBC operand bitfields feels like defusing a pipe bomb built by a drunk wizard in 2009.
+pub const DiagInfo = struct {
+    stage: u8 = 0, // 0=none, 1=dxbc, 2=ir, 3=spirv
+    opcode: u32 = 0,
+    operand_type: u32 = 0,
+    index_repr: u32 = 0,
+    num_components: u32 = 0,
+};
+
+pub threadlocal var last_diag: DiagInfo = .{};
+
+pub fn recordDiag(stage: u8, opcode: u32, operand_type: u32, index_repr: u32, num_components: u32) void {
+    last_diag = .{
+        .stage = stage,
+        .opcode = opcode,
+        .operand_type = operand_type,
+        .index_repr = index_repr,
+        .num_components = num_components,
+    };
+}
 
 /// Zero-copy view of a single DXBC chunk.
 pub const ChunkView = struct {
@@ -128,9 +151,9 @@ pub const DxbcContainer = struct {
         return self.findChunk(FourCC.ISG1) orelse self.findChunk(FourCC.ISGN);
     }
 
-    /// Returns the output signature chunk (`OSG1` preferred over `OSGN`).
+    /// Returns the output signature chunk (`OSG1` > `OSG5` > `OSGN`).
     pub fn outputSignatureChunk(self: DxbcContainer) ?ChunkView {
-        return self.findChunk(FourCC.OSG1) orelse self.findChunk(FourCC.OSGN);
+        return self.findChunk(FourCC.OSG1) orelse self.findChunk(FourCC.OSG5) orelse self.findChunk(FourCC.OSGN);
     }
 };
 
@@ -191,7 +214,8 @@ pub fn parseSignatureChunk(allocator: std.mem.Allocator, chunk: ChunkView) Parse
     if (data.len < 8) return error.InvalidSignatureChunk;
 
     const is_v1 = chunk.is(FourCC.ISG1) or chunk.is(FourCC.OSG1);
-    const elem_size: usize = if (is_v1) 32 else 24;
+    const is_osg5 = chunk.is(FourCC.OSG5);
+    const elem_size: usize = if (is_v1) 32 else if (is_osg5) 28 else 24;
     const elem_count = std.mem.readInt(u32, data[0..4], .little);
     const table_bytes = std.math.mul(usize, elem_count, elem_size) catch return error.InvalidSignatureChunk;
     if (8 + table_bytes > data.len) return error.InvalidSignatureChunk;
@@ -202,7 +226,7 @@ pub fn parseSignatureChunk(allocator: std.mem.Allocator, chunk: ChunkView) Parse
     var i: u32 = 0;
     while (i < elem_count) : (i += 1) {
         const base = 8 + @as(usize, i) * elem_size;
-        if (is_v1) {
+        if (is_v1 or is_osg5) {
             const stream = std.mem.readInt(u32, data[base + 0 ..][0..4], .little);
             const name_off = std.mem.readInt(u32, data[base + 4 ..][0..4], .little);
             const sem_idx = std.mem.readInt(u32, data[base + 8 ..][0..4], .little);
@@ -210,7 +234,7 @@ pub fn parseSignatureChunk(allocator: std.mem.Allocator, chunk: ChunkView) Parse
             const comp_raw = std.mem.readInt(u32, data[base + 16 ..][0..4], .little);
             const reg = std.mem.readInt(u32, data[base + 20 ..][0..4], .little);
             const masks = std.mem.readInt(u32, data[base + 24 ..][0..4], .little);
-            const min_prec = std.mem.readInt(u32, data[base + 28 ..][0..4], .little);
+            const min_prec: u32 = if (is_v1) std.mem.readInt(u32, data[base + 28 ..][0..4], .little) else 0;
             out[i] = .{
                 .semantic_name = try readCString(data, name_off),
                 .semantic_index = sem_idx,
@@ -294,8 +318,13 @@ pub const Opcode = enum(u11) {
     and_op = 1,
     break_op = 2,
     breakc = 3,
+    call = 4,
+    callc = 5,
+    case_op = 6,
     continue_op = 7,
     continuec = 8,
+    cut = 9,
+    default_op = 10,
     deriv_rtx = 11,
     deriv_rty = 12,
     discard = 13,
@@ -304,8 +333,11 @@ pub const Opcode = enum(u11) {
     dp3 = 16,
     dp4 = 17,
     else_op = 18,
+    emit = 19,
+    emitthencut = 20,
     endif = 21,
     endloop = 22,
+    endswitch = 23,
     eq = 24,
     exp = 25,
     frc = 26,
@@ -326,7 +358,9 @@ pub const Opcode = enum(u11) {
     ishl = 41,
     ishr = 42,
     itof = 43,
+    label = 44,
     ld = 45,
+    ld_ms = 46,
     log = 47,
     loop = 48,
     lt = 49,
@@ -356,6 +390,7 @@ pub const Opcode = enum(u11) {
     sample_d = 73,
     sample_b = 74,
     sqrt = 75,
+    switch_op = 76,
     sincos = 77,
     udiv = 78,
     ult = 79,
@@ -370,6 +405,10 @@ pub const Opcode = enum(u11) {
     dcl_resource = 88,
     dcl_constantbuffer = 89,
     dcl_sampler = 90,
+    dcl_indexrange = 91,
+    dcl_gs_output_primitive_topology = 92,
+    dcl_gs_input_primitive = 93,
+    dcl_max_output_vertex_count = 94,
     dcl_input = 95,
     dcl_input_sgv = 96,
     dcl_input_siv = 97,
@@ -382,21 +421,94 @@ pub const Opcode = enum(u11) {
     dcl_temps = 104,
     dcl_indexable_temp = 105,
     dcl_global_flags = 106,
+    lod = 108,
+    gather4 = 109,
+    sample_pos = 110,
+    sample_info = 111,
+    hs_decls = 113,
+    hs_control_point_phase = 114,
+    hs_fork_phase = 115,
+    hs_join_phase = 116,
+    emit_stream = 117,
+    cut_stream = 118,
+    emitthencut_stream = 119,
+    interface_call = 120,
+    bufinfo = 121,
     deriv_rtx_coarse = 122,
     deriv_rtx_fine = 123,
     deriv_rty_coarse = 124,
     deriv_rty_fine = 125,
+    gather4_c = 126,
+    gather4_po = 127,
+    gather4_po_c = 128,
     rcp = 129,
+    f32tof16 = 130,
+    f16tof32 = 131,
+    uaddc = 132,
+    usubb = 133,
+    countbits = 134,
+    firstbit_hi = 135,
+    firstbit_lo = 136,
+    firstbit_shi = 137,
+    ubfe = 138,
+    ibfe = 139,
+    bfi = 140,
+    bfrev = 141,
+    swapc = 142,
+    dcl_stream = 143,
+    dcl_function_body = 144,
+    dcl_function_table = 145,
+    dcl_interface = 146,
+    dcl_input_control_point_count = 147,
+    dcl_output_control_point_count = 148,
+    dcl_tess_domain = 149,
+    dcl_tess_partitioning = 150,
+    dcl_tess_output_primitive = 151,
+    dcl_hs_max_tessfactor = 152,
+    dcl_hs_fork_phase_instance_count = 153,
+    dcl_hs_join_phase_instance_count = 154,
     dcl_thread_group = 155,
     dcl_uav_typed = 156,
     dcl_uav_raw = 157,
     dcl_uav_structured = 158,
+    dcl_tgsm_raw = 159,
+    dcl_tgsm_structured = 160,
     dcl_resource_raw = 161,
     dcl_resource_structured = 162,
+    ld_uav_typed = 163,
+    store_uav_typed = 164,
     ld_raw = 165,
     store_raw = 166,
     ld_structured = 167,
     store_structured = 168,
+    atomic_and = 169,
+    atomic_or = 170,
+    atomic_xor = 171,
+    atomic_cmp_store = 172,
+    atomic_iadd = 173,
+    atomic_imax = 174,
+    atomic_imin = 175,
+    atomic_umax = 176,
+    atomic_umin = 177,
+    imm_atomic_alloc = 178,
+    imm_atomic_consume = 179,
+    imm_atomic_iadd = 180,
+    imm_atomic_and = 181,
+    imm_atomic_or = 182,
+    imm_atomic_xor = 183,
+    imm_atomic_exch = 184,
+    imm_atomic_cmp_exch = 185,
+    imm_atomic_imax = 186,
+    imm_atomic_imin = 187,
+    imm_atomic_umax = 188,
+    imm_atomic_umin = 189,
+    sync = 190,
+    eval_snapped = 203,
+    eval_sample_index = 204,
+    eval_centroid = 205,
+    dcl_gs_instance_count = 206,
+    abort_op = 207,
+    debug_break = 208,
     _,
 };
 
@@ -508,14 +620,21 @@ pub const OperandType = enum(u8) {
     input_primitive_id = 11,
     output_depth = 12,
     null_reg = 13,
+    stream = 14,
     input_coverage_mask = 15,
+    function_table = 16,
+    interface_reg = 17,
     unordered_access_view = 30, // u#
+    thread_group_shared_memory = 31, // g#
     input_thread_id = 32, // vThreadID (SV_DispatchThreadID)
     input_thread_group_id = 33, // vThreadGroupID
     input_thread_id_in_group = 34, // vThreadIDInGroup
+    inner_coverage = 35,
     input_thread_id_in_group_flattened = 36,
+    input_gs_instance_id = 37,
     output_depth_greater_equal = 38,
     output_depth_less_equal = 39,
+    cycle_counter = 40,
     _,
 };
 
@@ -603,16 +722,23 @@ pub const Instruction = struct {
     opcode: Opcode,
     saturate: bool = false,
     test_nonzero: bool = false,
+    sync_flags: u4 = 0,
     resource_dim: ResourceDim = .unknown,
     resinfo_return_type: ResinfoReturnType = .float,
     resource_return_type: [4]u4 = .{ 0, 0, 0, 0 },
     cb_dynamic_indexed: bool = false,
+    texel_offset: ?[3]i8 = null,
     temp_count: u32 = 0,
     indexable_temp_reg: u32 = 0,
     indexable_temp_count: u32 = 0,
     indexable_temp_components: u32 = 4,
     thread_group_size: [3]u32 = .{ 1, 1, 1 },
     structured_stride: u32 = 0,
+    tgsm_count: u32 = 0,
+    gs_primitive: u32 = 0,
+    gs_topology: u32 = 0,
+    gs_max_vertices: u32 = 0,
+    gs_instance_count: u32 = 1,
     sys_val_name: SystemValueType = .undefined,
     operand_count: u8 = 0,
     operands: [8]Operand = @splat(.{}),
@@ -680,7 +806,10 @@ fn decodeRelIndex(data: []const u8, cursor: *usize, end_dword: usize) ParseError
                 cursor.* += 2;
                 break :blk v;
             },
-            else => return error.UnsupportedOperand,
+            else => {
+                recordDiag(1, 0, @intFromEnum(sub_tok.operand_type), @intFromEnum(sub_tok.indexRepr(dim)), @intFromEnum(sub_tok.num_components));
+                return error.UnsupportedOperand;
+            },
         };
         if (dim == 0) rel.reg = val else if (dim == 1) rel.sub_index = val;
     }
@@ -718,7 +847,10 @@ fn decodeOperand(data: []const u8, cursor: *usize, end_dword: usize) ParseError!
         const count: usize = switch (tok.num_components) {
             .one => 1,
             .four => 4,
-            else => return error.UnsupportedOperand,
+            else => {
+                recordDiag(1, 0, @intFromEnum(tok.operand_type), 0, @intFromEnum(tok.num_components));
+                return error.UnsupportedOperand;
+            },
         };
         var lane: usize = 0;
         while (lane < count) : (lane += 1) {
@@ -732,6 +864,20 @@ fn decodeOperand(data: []const u8, cursor: *usize, end_dword: usize) ParseError!
             op.imm32[2] = op.imm32[0];
             op.imm32[3] = op.imm32[0];
         }
+        return op;
+    }
+
+    if (tok.operand_type == .immediate64) {
+        const count: usize = switch (tok.num_components) {
+            .one => 2,
+            .four => 8,
+            else => {
+                recordDiag(1, 0, @intFromEnum(tok.operand_type), 0, @intFromEnum(tok.num_components));
+                return error.UnsupportedOperand;
+            },
+        };
+        if (cursor.* + count > end_dword) return error.UnexpectedEndOfStream;
+        cursor.* += count;
         return op;
     }
 
@@ -764,7 +910,10 @@ fn decodeOperand(data: []const u8, cursor: *usize, end_dword: usize) ParseError!
                 cursor.* += 2;
                 op.rel_indices[dim] = try decodeRelIndex(data, cursor, end_dword);
             },
-            else => return error.UnsupportedOperand,
+            else => {
+                recordDiag(1, 0, @intFromEnum(tok.operand_type), @intFromEnum(tok.indexRepr(dim)), @intFromEnum(tok.num_components));
+                return error.UnsupportedOperand;
+            },
         }
     }
 
@@ -830,11 +979,21 @@ pub fn decodeModule(allocator: std.mem.Allocator, bytes: []const u8) ParseError!
         const inst_end = pc + inst_len;
         var cursor = pc + 1;
 
+        var texel_offset: ?[3]i8 = null;
         var ext = op_tok.extended;
         while (ext) {
             if (cursor >= inst_end) return error.UnexpectedEndOfStream;
-            const ext_tok: ExtendedOpcodeToken = @bitCast(try readDword(shader_chunk.data, cursor));
+            const ext_raw = try readDword(shader_chunk.data, cursor);
+            const ext_tok: ExtendedOpcodeToken = @bitCast(ext_raw);
             cursor += 1;
+            if (ext_tok.ext_type == 1) { // D3D10_SB_EXTENDED_OPCODE_SAMPLE_CONTROLS (_aoffimmi)
+                const ou: i4 = @bitCast(@as(u4, @truncate(ext_raw >> 9)));
+                const ov: i4 = @bitCast(@as(u4, @truncate(ext_raw >> 13)));
+                const ow: i4 = @bitCast(@as(u4, @truncate(ext_raw >> 17)));
+                if (ou != 0 or ov != 0 or ow != 0) {
+                    texel_offset = .{ @as(i8, ou), @as(i8, ov), @as(i8, ow) };
+                }
+            }
             ext = ext_tok.extended;
         }
 
@@ -845,6 +1004,7 @@ pub fn decodeModule(allocator: std.mem.Allocator, bytes: []const u8) ParseError!
             .resource_dim = op_tok.resourceDim(),
             .resinfo_return_type = op_tok.resinfoReturnType(),
             .cb_dynamic_indexed = op_tok.cbDynamicIndexed(),
+            .texel_offset = texel_offset,
         };
 
         switch (op_tok.opcode) {
@@ -872,7 +1032,7 @@ pub fn decodeModule(allocator: std.mem.Allocator, bytes: []const u8) ParseError!
                 };
                 cursor += 3;
             },
-            .dcl_resource => {
+            .dcl_resource, .dcl_uav_typed => {
                 inst.operands[0] = try decodeOperand(shader_chunk.data, &cursor, inst_end);
                 inst.operand_count = 1;
                 if (cursor < inst_end) {
@@ -886,12 +1046,79 @@ pub fn decodeModule(allocator: std.mem.Allocator, bytes: []const u8) ParseError!
                     };
                 }
             },
+            .dcl_resource_raw, .dcl_uav_raw => {
+                inst.operands[0] = try decodeOperand(shader_chunk.data, &cursor, inst_end);
+                inst.operand_count = 1;
+                cursor = inst_end;
+            },
             .dcl_resource_structured, .dcl_uav_structured => {
                 inst.operands[0] = try decodeOperand(shader_chunk.data, &cursor, inst_end);
                 inst.operand_count = 1;
                 if (cursor >= inst_end) return error.UnexpectedEndOfStream;
                 inst.structured_stride = try readDword(shader_chunk.data, cursor);
                 cursor += 1;
+            },
+            .dcl_tgsm_raw => {
+                inst.operands[0] = try decodeOperand(shader_chunk.data, &cursor, inst_end);
+                inst.operand_count = 1;
+                if (cursor >= inst_end) return error.UnexpectedEndOfStream;
+                inst.tgsm_count = try readDword(shader_chunk.data, cursor);
+                inst.structured_stride = 4;
+                cursor += 1;
+            },
+            .dcl_tgsm_structured => {
+                inst.operands[0] = try decodeOperand(shader_chunk.data, &cursor, inst_end);
+                inst.operand_count = 1;
+                if (cursor + 2 > inst_end) return error.UnexpectedEndOfStream;
+                inst.structured_stride = try readDword(shader_chunk.data, cursor);
+                inst.tgsm_count = try readDword(shader_chunk.data, cursor + 1);
+                cursor += 2;
+            },
+            .dcl_indexrange => {
+                inst.operands[0] = try decodeOperand(shader_chunk.data, &cursor, inst_end);
+                inst.operand_count = 1;
+                if (cursor < inst_end) {
+                    inst.tgsm_count = try readDword(shader_chunk.data, cursor);
+                    cursor += 1;
+                }
+            },
+            .sync => {
+                inst.sync_flags = @truncate(op_tok.controls & 0xF);
+                cursor = inst_end;
+            },
+            .dcl_gs_output_primitive_topology => {
+                inst.gs_topology = op_tok.controls & 0x3F;
+                cursor = inst_end;
+            },
+            .dcl_gs_input_primitive => {
+                inst.gs_primitive = op_tok.controls & 0x3F;
+                cursor = inst_end;
+            },
+            .dcl_max_output_vertex_count => {
+                if (cursor < inst_end) {
+                    inst.gs_max_vertices = try readDword(shader_chunk.data, cursor);
+                }
+                cursor = inst_end;
+            },
+            .dcl_gs_instance_count => {
+                if (cursor < inst_end) {
+                    inst.gs_instance_count = @max(try readDword(shader_chunk.data, cursor), 1);
+                }
+                cursor = inst_end;
+            },
+            .dcl_function_body,
+            .dcl_function_table,
+            .dcl_interface,
+            .dcl_input_control_point_count,
+            .dcl_output_control_point_count,
+            .dcl_tess_domain,
+            .dcl_tess_partitioning,
+            .dcl_tess_output_primitive,
+            .dcl_hs_max_tessfactor,
+            .dcl_hs_fork_phase_instance_count,
+            .dcl_hs_join_phase_instance_count,
+            => {
+                cursor = inst_end;
             },
             .dcl_input_sgv, .dcl_input_siv, .dcl_input_ps_sgv, .dcl_input_ps_siv, .dcl_output_sgv, .dcl_output_siv => {
                 inst.operands[0] = try decodeOperand(shader_chunk.data, &cursor, inst_end);
@@ -904,7 +1131,10 @@ pub fn decodeModule(allocator: std.mem.Allocator, bytes: []const u8) ParseError!
             else => {
                 while (cursor < inst_end) {
                     if (inst.operand_count >= inst.operands.len) return error.TooManyOperands;
-                    inst.operands[inst.operand_count] = try decodeOperand(shader_chunk.data, &cursor, inst_end);
+                    inst.operands[inst.operand_count] = decodeOperand(shader_chunk.data, &cursor, inst_end) catch |e| {
+                        last_diag.opcode = @intFromEnum(op_tok.opcode);
+                        return e;
+                    };
                     inst.operand_count += 1;
                 }
             },

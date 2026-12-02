@@ -19,6 +19,7 @@ const game_fixes = @import("../game_fixes.zig");
 const win_cc = abi.win_cc;
 const HResult = abi.HResult;
 
+// 500 FPS safety ceiling so unlocked SyncInterval==0 menus don't turn the GPU into a screaming coil-whining leaf blower trying to draw 9,000 frames of fuck-all per second.
 pub const MAX_FPS_CEILING: u32 = 500;
 pub const DEFAULT_MAX_FPS: u32 = 500;
 
@@ -54,6 +55,7 @@ pub fn frameIntervalNs(fps_limit: u32) u64 {
 
 /// Computes how many nanoseconds the pacer should sleep via OS sleep (`Sleep` / `nanosleep`)
 /// before presenting the next frame. Returns 0 when disabled or when the interval has elapsed.
+// Tell the GPU to chill the fuck out before it melts a hole straight through the motherboard at 9000 FPS in a menu.
 pub fn computeSleepDurationNs(last_present_ns: u64, now_ns: u64, fps_limit: u32) u64 {
     if (fps_limit == 0 or last_present_ns == 0 or now_ns < last_present_ns) return 0;
     const interval = frameIntervalNs(fps_limit);
@@ -229,15 +231,29 @@ pub fn resolveSwapchainConfig(
                 }
             }
         }
-        // 4. Fallback to B8G8R8A8_UNORM / R8G8B8A8_UNORM or first advertised surface format
+        // 4. Fallback to matching sRGB/UNORM B8G8R8A8 or R8G8B8A8, then any standard UNORM/SRGB, or first advertised format
         if (!matched) {
+            const want_srgb = (chosen_fmt == .r8g8b8a8_srgb or chosen_fmt == .b8g8r8a8_srgb);
             chosen_fmt = formats[0].format;
             chosen_cs = formats[0].colorSpace;
+            var found_exact_gamma = false;
             for (formats) |sf| {
-                if (sf.format == .b8g8r8a8_unorm or sf.format == .r8g8b8a8_unorm) {
+                const is_srgb = (sf.format == .b8g8r8a8_srgb or sf.format == .r8g8b8a8_srgb);
+                const is_unorm = (sf.format == .b8g8r8a8_unorm or sf.format == .r8g8b8a8_unorm);
+                if ((want_srgb and is_srgb) or (!want_srgb and is_unorm)) {
                     chosen_fmt = sf.format;
                     chosen_cs = sf.colorSpace;
+                    found_exact_gamma = true;
                     break;
+                }
+            }
+            if (!found_exact_gamma) {
+                for (formats) |sf| {
+                    if (sf.format == .b8g8r8a8_unorm or sf.format == .r8g8b8a8_unorm) {
+                        chosen_fmt = sf.format;
+                        chosen_cs = sf.colorSpace;
+                        break;
+                    }
                 }
             }
         }

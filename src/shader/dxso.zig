@@ -646,13 +646,7 @@ const LowerCtx = struct {
                 return @intCast(idx);
             }
         }
-        const stage_off = ir.BindingBase.stageOffset(self.ir_mod.stage);
-        const binding_num: u32 = stage_off + switch (kind) {
-            .uniform_buffer => ir.BindingBase.cbuffer + slot,
-            .sampled_image_2d, .storage_buffer_ro => ir.BindingBase.srv + slot,
-            .sampler => ir.BindingBase.sampler + slot,
-            .storage_buffer_rw => ir.BindingBase.uav + slot,
-        };
+        const binding_num = ir.BindingBase.bindingFor(self.ir_mod.stage, kind, slot);
         const idx: u32 = @intCast(self.ir_mod.bindings.items.len);
         try self.ir_mod.bindings.append(self.allocator, .{
             .kind = kind,

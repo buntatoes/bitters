@@ -54,6 +54,7 @@ pub const D3DBlob = extern struct {
         return self;
     }
 
+    // Yes, this entire COM object exists solely to wrap a glorified byte slice in three layers of bureaucratic bullshit.
     pub fn slice(self: *const D3DBlob) []const u8 {
         if (self.data_ptr) |p| return p[0..self.data_len];
         return &.{};

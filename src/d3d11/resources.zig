@@ -14,6 +14,7 @@ const trace = @import("trace.zig");
 const win_cc = abi.win_cc;
 const HResult = abi.HResult;
 
+// Every COM vtable slot here must match Microsoft's sacred byte order down to the fucking molecule, or the first QueryInterface call jumps straight into a woodchipper.
 pub const ID3D11BufferVtbl = extern struct {
     // IUnknown (0..2)
     QueryInterface: *const fn (*anyopaque, *const abi.Guid, *?*anyopaque) callconv(win_cc) i32,
@@ -149,6 +150,7 @@ pub const BufferBacking = extern struct {
 };
 
 pub var g_buffer_release_hook: ?*const fn (*Buffer) void = null;
+pub var g_tex_release_hook: ?*const fn (*Texture2D) void = null;
 
 pub const Buffer = extern struct {
     lpVtbl: *const ID3D11BufferVtbl = &buffer_vtbl,
@@ -181,6 +183,8 @@ pub const Buffer = extern struct {
     last_map_type: d3d.D3D11_MAP = .WRITE_DISCARD,
     gpu_dirty: bool = true,
     vk_stale: bool = true,
+    rb_epoch: u64 = 0,
+    rb_pending: bool = false,
     data_ptr: ?[*]u8 = null,
     data_len: usize = 0,
 
@@ -288,6 +292,21 @@ const buffer_vtbl = ID3D11BufferVtbl{
     .GetDesc = Buffer.getDesc,
 };
 
+pub fn computeFullMipLevels(w: u32, h: u32, d: u32) u32 {
+    var dim: u32 = @max(@max(w, h), d);
+    if (dim <= 1) return 1;
+    var mips: u32 = 1;
+    while (dim > 1) : (dim >>= 1) {
+        mips += 1;
+    }
+    return mips;
+}
+
+pub fn mipDim(dim: u32, mip: u32) u32 {
+    if (mip >= 32) return 1;
+    return @max(dim >> @intCast(mip), 1);
+}
+
 pub const Texture2D = extern struct {
     lpVtbl: *const ID3D11Texture2DVtbl = &tex2d_vtbl,
     tag: ResourceTag = .texture2d,
@@ -302,7 +321,10 @@ pub const Texture2D = extern struct {
     vk_alloc_size: u64 = 0,
     vk_view: vk.ImageView = vk.NULL_HANDLE,
     vk_fmt: vk.Format = .undefined,
+    vk_usage: u32 = 0,
     vk_layout: vk.ImageLayout = .undefined,
+    vk_mip_levels: u32 = 1,
+    vk_array_layers: u32 = 1,
     data_ptr: ?[*]u8 = null,
     data_len: usize = 0,
     pending_clear: bool = false,
@@ -312,45 +334,116 @@ pub const Texture2D = extern struct {
     clear_stencil: u8 = 0,
     has_stencil: bool = false,
     has_contents: bool = false,
+    has_all_subresources: bool = false,
     gpu_dirty: bool = false,
     cpu_stale: bool = false,
+    owner_gpu_id: u32 = 0,
+    rb_buf: vk.Buffer = vk.NULL_HANDLE,
+    rb_mem: vk.DeviceMemory = vk.NULL_HANDLE,
+    rb_mapped: ?*anyopaque = null,
+    rb_bytes: u64 = 0,
+    rb_chunk_id: u32 = 0,
+    rb_alloc_offset: u64 = 0,
+    rb_alloc_size: u64 = 0,
+    rb_copy_pitch: u32 = 0,
+    rb_copy_rows: u32 = 0,
+    rb_epoch: u64 = 0,
+    rb_pending: bool = false,
 
     pub fn create(desc_in: d3d.D3D11_TEXTURE2D_DESC, init_data: ?*const d3d.D3D11_SUBRESOURCE_DATA) ?*Texture2D {
         const self = std.heap.page_allocator.create(Texture2D) catch return null;
         var desc = desc_in;
         if (desc.Width == 0) desc.Width = 1;
         if (desc.Height == 0) desc.Height = 1;
-        if (desc.MipLevels == 0) desc.MipLevels = 1;
         if (desc.ArraySize == 0) desc.ArraySize = 1;
+        const max_mips = if (desc.SampleDesc.Count > 1) 1 else computeFullMipLevels(desc.Width, desc.Height, 1);
+        if (desc.MipLevels == 0) {
+            desc.MipLevels = max_mips;
+        } else if (desc.MipLevels > max_mips) {
+            desc.MipLevels = max_mips;
+        }
 
-        const layout = d3d.formatRowPitchAndRows(desc.Format, desc.Width, desc.Height);
-        const pitch: usize = layout.row_pitch;
-        const rows: usize = layout.row_count;
-        const size: usize = @max(pitch * rows, 1);
-        const mem = std.heap.page_allocator.alloc(u8, size) catch {
+        const layout0 = d3d.formatRowPitchAndRows(desc.Format, desc.Width, desc.Height);
+        const pitch0: usize = layout0.row_pitch;
+        const rows0: usize = layout0.row_count;
+        const size0: usize = @max(pitch0 * rows0, 1);
+
+        var total_size: usize = size0;
+        var pack_all = false;
+        if (init_data != null and (desc.MipLevels > 1 or desc.ArraySize > 1)) {
+            var acc: usize = 0;
+            var overflow = false;
+            for (0..desc.ArraySize) |_| {
+                for (0..desc.MipLevels) |m| {
+                    const mw = mipDim(desc.Width, @intCast(m));
+                    const mh = mipDim(desc.Height, @intCast(m));
+                    const ml = d3d.formatRowPitchAndRows(desc.Format, mw, mh);
+                    const sub_bytes = @max(ml.row_pitch * ml.row_count, 1);
+                    const aligned_off = std.mem.alignForward(usize, acc, 16);
+                    if (aligned_off + sub_bytes > 128 * 1024 * 1024) {
+                        overflow = true;
+                        break;
+                    }
+                    acc = aligned_off + sub_bytes;
+                }
+                if (overflow) break;
+            }
+            if (!overflow and acc > 0) {
+                total_size = acc;
+                pack_all = true;
+            }
+        }
+
+        const mem = std.heap.page_allocator.alloc(u8, total_size) catch {
             std.heap.page_allocator.destroy(self);
             return null;
         };
         @memset(mem, 0);
 
-        if (init_data) |id| {
-            if (id.pSysMem) |src_ptr| {
+        if (init_data) |id_first| {
+            if (pack_all) {
+                const init_arr: [*]const d3d.D3D11_SUBRESOURCE_DATA = @ptrCast(id_first);
+                var acc: usize = 0;
+                for (0..desc.ArraySize) |slice_i| {
+                    for (0..desc.MipLevels) |mip_i| {
+                        const mw = mipDim(desc.Width, @intCast(mip_i));
+                        const mh = mipDim(desc.Height, @intCast(mip_i));
+                        const ml = d3d.formatRowPitchAndRows(desc.Format, mw, mh);
+                        const sub_bytes = @max(ml.row_pitch * ml.row_count, 1);
+                        const off = std.mem.alignForward(usize, acc, 16);
+                        const sub_idx = slice_i * desc.MipLevels + mip_i;
+                        const sd = init_arr[sub_idx];
+                        if (sd.pSysMem) |src_ptr| {
+                            const src: [*]const u8 = @ptrCast(src_ptr);
+                            const src_pitch: usize = if (sd.SysMemPitch > 0) sd.SysMemPitch else ml.row_pitch;
+                            const copy_w = @min(ml.row_pitch, src_pitch);
+                            for (0..ml.row_count) |y| {
+                                @memcpy(mem[off + y * ml.row_pitch ..][0..copy_w], src[y * src_pitch ..][0..copy_w]);
+                            }
+                        }
+                        acc = off + sub_bytes;
+                    }
+                }
+            } else if (id_first.pSysMem) |src_ptr| {
                 const src: [*]const u8 = @ptrCast(src_ptr);
-                const src_pitch: usize = if (id.SysMemPitch > 0) id.SysMemPitch else pitch;
-                const copy_w = @min(pitch, src_pitch);
-                for (0..rows) |y| {
-                    @memcpy(mem[y * pitch ..][0..copy_w], src[y * src_pitch ..][0..copy_w]);
+                const src_pitch: usize = if (id_first.SysMemPitch > 0) id_first.SysMemPitch else pitch0;
+                const copy_w = @min(pitch0, src_pitch);
+                for (0..rows0) |y| {
+                    @memcpy(mem[y * pitch0 ..][0..copy_w], src[y * src_pitch ..][0..copy_w]);
                 }
             }
         }
 
         self.* = .{
             .desc = desc,
-            .row_pitch = @intCast(pitch),
+            .row_pitch = @intCast(pitch0),
             .data_ptr = mem.ptr,
             .data_len = mem.len,
             .has_contents = init_data != null,
+            .has_all_subresources = pack_all,
             .gpu_dirty = init_data != null,
+            .vk_mip_levels = desc.MipLevels,
+            .vk_array_layers = desc.ArraySize,
         };
         return self;
     }
@@ -358,6 +451,98 @@ pub const Texture2D = extern struct {
     pub fn slice(self: *Texture2D) []u8 {
         if (self.data_ptr) |p| return p[0..self.data_len];
         return &.{};
+    }
+
+    pub const SubresourceInfo = struct {
+        offset: usize,
+        row_pitch: u32,
+        row_count: u32,
+        byte_len: usize,
+        width: u32,
+        height: u32,
+        mip: u32,
+        array_slice: u32,
+    };
+
+    /// Ensures packed CPU backing storage exists for every (array_slice, mip) subresource.
+    pub fn ensureSubresourceBacking(self: *Texture2D) bool {
+        if (self.has_all_subresources) return true;
+        const mips = @max(self.desc.MipLevels, 1);
+        const slices = @max(self.desc.ArraySize, 1);
+        if (mips == 1 and slices == 1) return true;
+        var acc: usize = 0;
+        for (0..slices) |_| {
+            for (0..mips) |m| {
+                const mw = mipDim(self.desc.Width, @intCast(m));
+                const mh = mipDim(self.desc.Height, @intCast(m));
+                const ml = d3d.formatRowPitchAndRows(self.desc.Format, mw, mh);
+                const sub_bytes = @max(ml.row_pitch * ml.row_count, 1);
+                const aligned_off = std.mem.alignForward(usize, acc, 16);
+                if (aligned_off + sub_bytes > 256 * 1024 * 1024) return false;
+                acc = aligned_off + sub_bytes;
+            }
+        }
+        if (acc == 0) return false;
+        const new_mem = std.heap.page_allocator.alloc(u8, acc) catch return false;
+        @memset(new_mem, 0);
+        if (self.data_ptr) |old_p| {
+            const copy_n = @min(self.data_len, new_mem.len);
+            if (copy_n > 0) @memcpy(new_mem[0..copy_n], old_p[0..copy_n]);
+            std.heap.page_allocator.free(old_p[0..self.data_len]);
+        }
+        self.data_ptr = new_mem.ptr;
+        self.data_len = new_mem.len;
+        self.has_all_subresources = true;
+        return true;
+    }
+
+    /// Computes byte offset and surface layout for D3D11 subresource index `sub = array_slice * MipLevels + mip`.
+    pub fn subresourceInfo(self: *const Texture2D, sub: u32) ?SubresourceInfo {
+        const mips = @max(self.desc.MipLevels, 1);
+        const slices = @max(self.desc.ArraySize, 1);
+        const mip = sub % mips;
+        const slice_i = sub / mips;
+        if (slice_i >= slices) return null;
+        if (sub == 0) {
+            const l0 = d3d.formatRowPitchAndRows(self.desc.Format, self.desc.Width, self.desc.Height);
+            const sz = @max(l0.row_pitch * l0.row_count, 1);
+            return .{
+                .offset = 0,
+                .row_pitch = @intCast(l0.row_pitch),
+                .row_count = @intCast(l0.row_count),
+                .byte_len = sz,
+                .width = self.desc.Width,
+                .height = self.desc.Height,
+                .mip = 0,
+                .array_slice = 0,
+            };
+        }
+        if (!self.has_all_subresources) return null;
+        var acc: usize = 0;
+        for (0..slices) |si| {
+            for (0..mips) |mi| {
+                const mw = mipDim(self.desc.Width, @intCast(mi));
+                const mh = mipDim(self.desc.Height, @intCast(mi));
+                const ml = d3d.formatRowPitchAndRows(self.desc.Format, mw, mh);
+                const sub_bytes = @max(ml.row_pitch * ml.row_count, 1);
+                const off = std.mem.alignForward(usize, acc, 16);
+                if (si == slice_i and mi == mip) {
+                    if (off + sub_bytes > self.data_len) return null;
+                    return .{
+                        .offset = off,
+                        .row_pitch = @intCast(ml.row_pitch),
+                        .row_count = @intCast(ml.row_count),
+                        .byte_len = sub_bytes,
+                        .width = mw,
+                        .height = mh,
+                        .mip = @intCast(mi),
+                        .array_slice = @intCast(si),
+                    };
+                }
+                acc = off + sub_bytes;
+            }
+        }
+        return null;
     }
 
     fn fromOpaque(p: *anyopaque) *Texture2D {
@@ -381,6 +566,7 @@ pub const Texture2D = extern struct {
         const self = fromOpaque(self_raw);
         const rem = self.refs.release();
         if (rem == 0) {
+            if (g_tex_release_hook) |hook| hook(self);
             if (self.data_ptr) |p| std.heap.page_allocator.free(p[0..self.data_len]);
             std.heap.page_allocator.destroy(self);
         }
@@ -434,6 +620,16 @@ pub const Texture3D = extern struct {
     eviction_priority: u32 = 0,
     row_pitch: u32 = 0,
     depth_pitch: u32 = 0,
+    vk_image: vk.Image = vk.NULL_HANDLE,
+    vk_mem: vk.DeviceMemory = vk.NULL_HANDLE,
+    vk_view: vk.ImageView = vk.NULL_HANDLE,
+    vk_fmt: vk.Format = .undefined,
+    vk_usage: u32 = 0,
+    vk_layout: vk.ImageLayout = .undefined,
+    vk_mip_levels: u32 = 1,
+    has_contents: bool = false,
+    gpu_dirty: bool = false,
+    cpu_stale: bool = false,
     data_ptr: ?[*]u8 = null,
     data_len: usize = 0,
 
@@ -443,7 +639,12 @@ pub const Texture3D = extern struct {
         if (desc.Width == 0) desc.Width = 1;
         if (desc.Height == 0) desc.Height = 1;
         if (desc.Depth == 0) desc.Depth = 1;
-        if (desc.MipLevels == 0) desc.MipLevels = 1;
+        const max_mips = computeFullMipLevels(desc.Width, desc.Height, desc.Depth);
+        if (desc.MipLevels == 0) {
+            desc.MipLevels = max_mips;
+        } else if (desc.MipLevels > max_mips) {
+            desc.MipLevels = max_mips;
+        }
 
         const layout = d3d.formatRowPitchAndRows(desc.Format, desc.Width, desc.Height);
         const pitch: usize = layout.row_pitch;
@@ -477,6 +678,9 @@ pub const Texture3D = extern struct {
             .desc = desc,
             .row_pitch = @intCast(pitch),
             .depth_pitch = @intCast(slice_bytes),
+            .has_contents = init_data != null,
+            .gpu_dirty = init_data != null,
+            .vk_mip_levels = desc.MipLevels,
             .data_ptr = mem.ptr,
             .data_len = mem.len,
         };
@@ -567,6 +771,14 @@ pub const View = extern struct {
     uav_desc: d3d.D3D11_UNORDERED_ACCESS_VIEW_DESC = .{},
     vk_view: vk.ImageView = vk.NULL_HANDLE,
     vk_view_fmt: vk.Format = .undefined,
+    vk_view_alt: vk.ImageView = vk.NULL_HANDLE,
+    vk_view_alt_type: u32 = 0,
+    vk_view_alt_fmt: vk.Format = .undefined,
+    vk_buf_view: vk.BufferView = vk.NULL_HANDLE,
+    vk_buf_view_buf: vk.Buffer = vk.NULL_HANDLE,
+    vk_buf_view_off: u64 = 0,
+    vk_buf_view_range: u64 = 0,
+    vk_buf_view_fmt: vk.Format = .undefined,
 
     pub fn create(kind: ViewKind, resource_raw: ?*anyopaque) ?*View {
         const self = std.heap.page_allocator.create(View) catch return null;
@@ -579,15 +791,33 @@ pub const View = extern struct {
             const hdr: *const Header = @ptrCast(@alignCast(r));
             if (hdr.tag == .texture2d) {
                 const t: *const Texture2D = @ptrCast(@alignCast(r));
-                self.rtv_desc = .{ .Format = t.desc.Format, .ViewDimension = 4 }; // TEXTURE2D
-                self.dsv_desc = .{ .Format = t.desc.Format, .ViewDimension = 3 }; // TEXTURE2D
-                self.srv_desc = .{ .Format = t.desc.Format, .ViewDimension = 4, .u0 = 0, .u1 = t.desc.MipLevels };
-                self.uav_desc = .{ .Format = t.desc.Format, .ViewDimension = 4 };
+                const is_array = t.desc.ArraySize > 1;
+                const is_cube = (t.desc.MiscFlags & 0x4) != 0 and t.desc.ArraySize >= 6;
+                self.rtv_desc = if (is_array)
+                    .{ .Format = t.desc.Format, .ViewDimension = 5, .u0 = 0, .u1 = 0, .u2 = t.desc.ArraySize }
+                else
+                    .{ .Format = t.desc.Format, .ViewDimension = 4, .u0 = 0 };
+                self.dsv_desc = if (is_array)
+                    .{ .Format = t.desc.Format, .ViewDimension = 4, .u0 = 0, .u1 = 0, .u2 = t.desc.ArraySize }
+                else
+                    .{ .Format = t.desc.Format, .ViewDimension = 3, .u0 = 0 };
+                self.srv_desc = if (is_cube and t.desc.ArraySize > 6)
+                    .{ .Format = t.desc.Format, .ViewDimension = 10, .u0 = 0, .u1 = t.desc.MipLevels, .u2 = 0, .u3 = t.desc.ArraySize / 6 }
+                else if (is_cube)
+                    .{ .Format = t.desc.Format, .ViewDimension = 9, .u0 = 0, .u1 = t.desc.MipLevels }
+                else if (is_array)
+                    .{ .Format = t.desc.Format, .ViewDimension = 5, .u0 = 0, .u1 = t.desc.MipLevels, .u2 = 0, .u3 = t.desc.ArraySize }
+                else
+                    .{ .Format = t.desc.Format, .ViewDimension = 4, .u0 = 0, .u1 = t.desc.MipLevels };
+                self.uav_desc = if (is_array)
+                    .{ .Format = t.desc.Format, .ViewDimension = 5, .u0 = 0, .u1 = 0, .u2 = t.desc.ArraySize }
+                else
+                    .{ .Format = t.desc.Format, .ViewDimension = 4, .u0 = 0 };
             } else if (hdr.tag == .texture3d) {
                 const t3: *const Texture3D = @ptrCast(@alignCast(r));
-                self.rtv_desc = .{ .Format = t3.desc.Format, .ViewDimension = 8 }; // TEXTURE3D
+                self.rtv_desc = .{ .Format = t3.desc.Format, .ViewDimension = 8, .u0 = 0, .u1 = 0, .u2 = t3.desc.Depth };
                 self.srv_desc = .{ .Format = t3.desc.Format, .ViewDimension = 8, .u0 = 0, .u1 = t3.desc.MipLevels };
-                self.uav_desc = .{ .Format = t3.desc.Format, .ViewDimension = 8 };
+                self.uav_desc = .{ .Format = t3.desc.Format, .ViewDimension = 8, .u0 = 0, .u1 = 0, .u2 = t3.desc.Depth };
             } else if (hdr.tag == .buffer) {
                 self.srv_desc = .{ .Format = .UNKNOWN, .ViewDimension = 1 }; // BUFFER
                 self.uav_desc = .{ .Format = .UNKNOWN, .ViewDimension = 1 };
@@ -685,6 +915,8 @@ pub const Shader = extern struct {
     bytecode_len: usize = 0,
     spirv_ptr: ?[*]u32 = null,
     spirv_word_count: usize = 0,
+    bindings_ptr: ?[*]shader_compiler.BindingReflection = null,
+    bindings_len: usize = 0,
     vk_module: vk.ShaderModule = vk.NULL_HANDLE,
 
     pub fn create(kind: ShaderKind, bytecode: []const u8) ?*Shader {
@@ -696,15 +928,19 @@ pub const Shader = extern struct {
         @memcpy(copy, bytecode);
 
         // Compile DXBC -> SSA IR -> SPIR-V 1.6 when valid DXBC container bytecode is supplied
-        // for vertex, pixel, and compute stages.
+        // for vertex, pixel, compute, and geometry stages.
         var spv_ptr: ?[*]u32 = null;
         var spv_len: usize = 0;
-        const compilable_stage = (kind == .vertex or kind == .pixel or kind == .compute);
+        var refl_ptr: ?[*]shader_compiler.BindingReflection = null;
+        var refl_len: usize = 0;
+        const compilable_stage = (kind == .vertex or kind == .pixel or kind == .compute or kind == .geometry);
         if (compilable_stage and bytecode.len >= 32 and std.mem.eql(u8, bytecode[0..4], "DXBC")) {
-            if (shader_compiler.compileDxbcToSpirv(std.heap.page_allocator, bytecode)) |words| {
-                spv_ptr = words.ptr;
-                spv_len = words.len;
-                trace.log("bitters-shader: ok kind={s} len={d} spv_words={d}\n", .{ @tagName(kind), bytecode.len, words.len });
+            if (shader_compiler.compileDxbcWithReflection(std.heap.page_allocator, bytecode, .{})) |compiled| {
+                spv_ptr = compiled.words.ptr;
+                spv_len = compiled.words.len;
+                refl_ptr = if (compiled.bindings.len > 0) compiled.bindings.ptr else null;
+                refl_len = compiled.bindings.len;
+                trace.log("bitters-shader: ok kind={s} len={d} spv_words={d}\n", .{ @tagName(kind), bytecode.len, compiled.words.len });
             } else |err| {
                 if (trace.enabled()) {
                     var stage_name: []const u8 = "dxbc";
@@ -718,7 +954,10 @@ pub const Shader = extern struct {
                             stage_name = "opt/spirv";
                         } else |_| {}
                     } else |_| {}
-                    trace.log("bitters-shader: compileDxbcToSpirv failed ({s}) stage={s} kind={s} len={d}\n", .{ @errorName(err), stage_name, @tagName(kind), bytecode.len });
+                    const diag = shader_compiler.dxbc.last_diag;
+                    trace.log("bitters-shader: compileDxbcToSpirv failed ({s}) stage={s} kind={s} len={d} op={d} optype={d} repr={d} nc={d}\n", .{
+                        @errorName(err), stage_name, @tagName(kind), bytecode.len, diag.opcode, diag.operand_type, diag.index_repr, diag.num_components,
+                    });
                 }
             }
         }
@@ -730,8 +969,15 @@ pub const Shader = extern struct {
             .bytecode_len = copy.len,
             .spirv_ptr = spv_ptr,
             .spirv_word_count = spv_len,
+            .bindings_ptr = refl_ptr,
+            .bindings_len = refl_len,
         };
         return self;
+    }
+
+    pub fn bindings(self: *const Shader) []const shader_compiler.BindingReflection {
+        if (self.bindings_ptr) |p| return p[0..self.bindings_len];
+        return &.{};
     }
 
     pub fn spirvWords(self: *const Shader) []const u32 {
@@ -753,7 +999,8 @@ pub const Shader = extern struct {
             .vertex => riid.eql(abi.IID.ID3D11VertexShader),
             .pixel => riid.eql(abi.IID.ID3D11PixelShader),
             .compute => riid.eql(abi.IID.ID3D11ComputeShader),
-            .geometry, .hull, .domain => false,
+            .geometry => riid.eql(abi.IID.ID3D11GeometryShader),
+            .hull, .domain => false,
         };
         if (match) {
             _ = self.refs.addRef();
@@ -771,6 +1018,7 @@ pub const Shader = extern struct {
         const rem = self.refs.release();
         if (rem == 0) {
             if (self.spirv_ptr) |p| std.heap.page_allocator.free(p[0..self.spirv_word_count]);
+            if (self.bindings_ptr) |p| std.heap.page_allocator.free(p[0..self.bindings_len]);
             if (self.bytecode_ptr) |p| std.heap.page_allocator.free(p[0..self.bytecode_len]);
             std.heap.page_allocator.destroy(self);
         }
@@ -808,6 +1056,7 @@ pub const ResolvedInputElement = extern struct {
     format: @import("../dxgi/types.zig").DXGI_FORMAT = .R32G32B32A32_FLOAT,
     byte_offset: u32 = 0,
     instance_step: u32 = 0,
+    step_rate: u32 = 0,
 };
 
 /// Immutable D3D11 pipeline state object with precomputed @Vector state-key hash and full descriptor payload.
@@ -817,7 +1066,7 @@ pub const StateObject = extern struct {
     kind: StateKind = .rasterizer,
     state_hash: u64 = 0,
     element_count: u32 = 0,
-    input_elements: [16]ResolvedInputElement = @splat(.{}),
+    input_elements: [32]ResolvedInputElement = @splat(.{}),
     blend_desc: d3d.D3D11_BLEND_DESC = .{},
     depth_stencil_desc: d3d.D3D11_DEPTH_STENCIL_DESC = .{},
     rasterizer_desc: d3d.D3D11_RASTERIZER_DESC = .{},
@@ -861,7 +1110,7 @@ pub const StateObject = extern struct {
 
         var out_count: u32 = 0;
         if (elems) |arr| {
-            const n = @min(count, 16);
+            const n = @min(count, 32);
             for (0..n) |i| {
                 const e = arr[i];
                 const slot = @min(e.InputSlot, 15);
@@ -888,13 +1137,14 @@ pub const StateObject = extern struct {
                         }
                     }
                 }
-                if (!matched) continue;
+                if (!matched or out_count >= 32) continue;
                 self.input_elements[out_count] = .{
                     .location = loc,
                     .input_slot = slot,
                     .format = e.Format,
                     .byte_offset = off,
                     .instance_step = e.InputSlotClass,
+                    .step_rate = e.InstanceDataStepRate,
                 };
                 out_count += 1;
             }
@@ -994,6 +1244,12 @@ pub const QueryObject = extern struct {
     refs: abi.ComRefCount = .{},
     desc: D3D11_QUERY_DESC = .{},
     device_raw: ?*anyopaque = null,
+    occ_epoch: u64 = 0,
+    occ_result: u64 = 1,
+    occ_pool_idx: u32 = 0,
+    occ_has_result: bool = false,
+    occ_started: bool = false,
+    occ_overflow: bool = false,
 
     pub fn create(desc: D3D11_QUERY_DESC, device_raw: ?*anyopaque) ?*QueryObject {
         const self = std.heap.page_allocator.create(QueryObject) catch return null;

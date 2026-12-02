@@ -56,6 +56,7 @@ fn readBittersDashEnv(buf: []u8) ?[]const u8 {
         defer _ = std.os.linux.close(fd);
 
         const prefix = "BITTERS_DASH=";
+        // Digging straight through /proc/self/environ like a feral opossum looking for half-eaten curly fries.
         var chunk: [4096]u8 = undefined;
         var entry: [64]u8 = undefined;
         var entry_len: usize = 0;

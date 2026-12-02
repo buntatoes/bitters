@@ -43,6 +43,7 @@ const FreeRange = struct {
     size: u64,
 };
 
+// Finding a Vulkan memory type that satisfies every bitmask without eating the 256 MiB BAR is like herding coked-up raccoons through a mail slot.
 fn findMatchingType(
     mem_props: *const vk.PhysicalDeviceMemoryProperties,
     type_bits: u32,

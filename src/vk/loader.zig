@@ -9,6 +9,7 @@ const builtin = @import("builtin");
 const vk = @import("types.zig");
 const abi = @import("../com/abi.zig");
 
+// Vulkan uses Win64 calling convention across the PE boundary — screw up vk_cc once and XMM6..XMM15 will quietly beat your stack frame like a rented piñata full of bees.
 pub const vk_cc = abi.win_cc;
 
 pub const PfnVoidFunction = *const fn () callconv(vk_cc) void;
@@ -52,6 +53,8 @@ pub const PfnDestroyImage = *const fn (vk.Device, vk.Image, ?*const anyopaque) c
 pub const PfnGetImageMemoryRequirements = *const fn (vk.Device, vk.Image, *vk.MemoryRequirements) callconv(vk_cc) void;
 pub const PfnCreateImageView = *const fn (vk.Device, *const vk.ImageViewCreateInfo, ?*const anyopaque, *vk.ImageView) callconv(vk_cc) vk.Result;
 pub const PfnDestroyImageView = *const fn (vk.Device, vk.ImageView, ?*const anyopaque) callconv(vk_cc) void;
+pub const PfnCreateBufferView = *const fn (vk.Device, *const vk.BufferViewCreateInfo, ?*const anyopaque, *vk.BufferView) callconv(vk_cc) vk.Result;
+pub const PfnDestroyBufferView = *const fn (vk.Device, vk.BufferView, ?*const anyopaque) callconv(vk_cc) void;
 pub const PfnAllocateMemory = *const fn (vk.Device, *const vk.MemoryAllocateInfo, ?*const anyopaque, *vk.DeviceMemory) callconv(vk_cc) vk.Result;
 pub const PfnFreeMemory = *const fn (vk.Device, vk.DeviceMemory, ?*const anyopaque) callconv(vk_cc) void;
 pub const PfnBindBufferMemory = *const fn (vk.Device, vk.Buffer, vk.DeviceMemory, u64) callconv(vk_cc) vk.Result;
@@ -70,6 +73,7 @@ pub const PfnUpdateDescriptorSets = *const fn (vk.Device, u32, ?[*]const vk.Writ
 pub const PfnCreatePipelineLayout = *const fn (vk.Device, *const vk.PipelineLayoutCreateInfo, ?*const anyopaque, *vk.PipelineLayout) callconv(vk_cc) vk.Result;
 pub const PfnDestroyPipelineLayout = *const fn (vk.Device, vk.PipelineLayout, ?*const anyopaque) callconv(vk_cc) void;
 pub const PfnCreateGraphicsPipelines = *const fn (vk.Device, vk.PipelineCache, u32, [*]const vk.GraphicsPipelineCreateInfo, ?*const anyopaque, [*]vk.Pipeline) callconv(vk_cc) vk.Result;
+pub const PfnCreateComputePipelines = *const fn (vk.Device, vk.PipelineCache, u32, [*]const vk.ComputePipelineCreateInfo, ?*const anyopaque, [*]vk.Pipeline) callconv(vk_cc) vk.Result;
 pub const PfnDestroyPipeline = *const fn (vk.Device, vk.Pipeline, ?*const anyopaque) callconv(vk_cc) void;
 pub const PfnCreatePipelineCache = *const fn (vk.Device, *const vk.PipelineCacheCreateInfo, ?*const anyopaque, *vk.PipelineCache) callconv(vk_cc) vk.Result;
 pub const PfnGetPipelineCacheData = *const fn (vk.Device, vk.PipelineCache, *usize, ?*anyopaque) callconv(vk_cc) vk.Result;
@@ -92,8 +96,16 @@ pub const PfnCmdBindVertexBuffers = *const fn (vk.CommandBuffer, u32, u32, [*]co
 pub const PfnCmdBindIndexBuffer = *const fn (vk.CommandBuffer, vk.Buffer, u64, vk.IndexType) callconv(vk_cc) void;
 pub const PfnCmdDraw = *const fn (vk.CommandBuffer, u32, u32, u32, u32) callconv(vk_cc) void;
 pub const PfnCmdDrawIndexed = *const fn (vk.CommandBuffer, u32, u32, u32, i32, u32) callconv(vk_cc) void;
+pub const PfnCmdDrawIndirect = *const fn (vk.CommandBuffer, vk.Buffer, u64, u32, u32) callconv(vk_cc) void;
+pub const PfnCmdDrawIndexedIndirect = *const fn (vk.CommandBuffer, vk.Buffer, u64, u32, u32) callconv(vk_cc) void;
+pub const PfnCmdDispatch = *const fn (vk.CommandBuffer, u32, u32, u32) callconv(vk_cc) void;
+pub const PfnCmdDispatchIndirect = *const fn (vk.CommandBuffer, vk.Buffer, u64) callconv(vk_cc) void;
+pub const PfnCmdFillBuffer = *const fn (vk.CommandBuffer, vk.Buffer, u64, u64, u32) callconv(vk_cc) void;
+pub const PfnCmdClearColorImage = *const fn (vk.CommandBuffer, vk.Image, vk.ImageLayout, *const vk.ClearColorValue, u32, [*]const vk.ImageSubresourceRange) callconv(vk_cc) void;
 pub const PfnCmdCopyImageToBuffer = *const fn (vk.CommandBuffer, vk.Image, vk.ImageLayout, vk.Buffer, u32, [*]const vk.BufferImageCopy) callconv(vk_cc) void;
+pub const PfnCmdCopyBuffer = *const fn (vk.CommandBuffer, vk.Buffer, vk.Buffer, u32, [*]const vk.BufferCopy) callconv(vk_cc) void;
 pub const PfnCmdCopyBufferToImage = *const fn (vk.CommandBuffer, vk.Buffer, vk.Image, vk.ImageLayout, u32, [*]const vk.BufferImageCopy) callconv(vk_cc) void;
+pub const PfnCmdCopyImage = *const fn (vk.CommandBuffer, vk.Image, vk.ImageLayout, vk.Image, vk.ImageLayout, u32, [*]const vk.ImageCopy) callconv(vk_cc) void;
 pub const PfnCmdBlitImage = *const fn (vk.CommandBuffer, vk.Image, vk.ImageLayout, vk.Image, vk.ImageLayout, u32, [*]const vk.ImageBlit, u32) callconv(vk_cc) void;
 pub const PfnFreeCommandBuffers = *const fn (vk.Device, vk.CommandPool, u32, [*]const vk.CommandBuffer) callconv(vk_cc) void;
 pub const PfnResetCommandBuffer = *const fn (vk.CommandBuffer, u32) callconv(vk_cc) vk.Result;
@@ -106,6 +118,12 @@ pub const PfnCreateFence = *const fn (vk.Device, *const vk.FenceCreateInfo, ?*co
 pub const PfnDestroyFence = *const fn (vk.Device, vk.Fence, ?*const anyopaque) callconv(vk_cc) void;
 pub const PfnWaitForFences = *const fn (vk.Device, u32, [*]const vk.Fence, u32, u64) callconv(vk_cc) vk.Result;
 pub const PfnResetFences = *const fn (vk.Device, u32, [*]const vk.Fence) callconv(vk_cc) vk.Result;
+pub const PfnCreateQueryPool = *const fn (vk.Device, *const vk.QueryPoolCreateInfo, ?*const anyopaque, *vk.QueryPool) callconv(vk_cc) vk.Result;
+pub const PfnDestroyQueryPool = *const fn (vk.Device, vk.QueryPool, ?*const anyopaque) callconv(vk_cc) void;
+pub const PfnGetQueryPoolResults = *const fn (vk.Device, vk.QueryPool, u32, u32, usize, *anyopaque, u64, u32) callconv(vk_cc) vk.Result;
+pub const PfnCmdResetQueryPool = *const fn (vk.CommandBuffer, vk.QueryPool, u32, u32) callconv(vk_cc) void;
+pub const PfnCmdBeginQuery = *const fn (vk.CommandBuffer, vk.QueryPool, u32, u32) callconv(vk_cc) void;
+pub const PfnCmdEndQuery = *const fn (vk.CommandBuffer, vk.QueryPool, u32) callconv(vk_cc) void;
 
 /// Negotiated Vulkan 1.3 baseline + Vulkan 1.4 opportunistic capability summary.
 pub const FeatureProfile = struct {
@@ -178,6 +196,8 @@ pub const Loader = struct {
     vkGetImageMemoryRequirements: ?PfnGetImageMemoryRequirements = null,
     vkCreateImageView: ?PfnCreateImageView = null,
     vkDestroyImageView: ?PfnDestroyImageView = null,
+    vkCreateBufferView: ?PfnCreateBufferView = null,
+    vkDestroyBufferView: ?PfnDestroyBufferView = null,
     vkAllocateMemory: ?PfnAllocateMemory = null,
     vkFreeMemory: ?PfnFreeMemory = null,
     vkBindBufferMemory: ?PfnBindBufferMemory = null,
@@ -196,6 +216,7 @@ pub const Loader = struct {
     vkCreatePipelineLayout: ?PfnCreatePipelineLayout = null,
     vkDestroyPipelineLayout: ?PfnDestroyPipelineLayout = null,
     vkCreateGraphicsPipelines: ?PfnCreateGraphicsPipelines = null,
+    vkCreateComputePipelines: ?PfnCreateComputePipelines = null,
     vkDestroyPipeline: ?PfnDestroyPipeline = null,
     vkCreatePipelineCache: ?PfnCreatePipelineCache = null,
     vkGetPipelineCacheData: ?PfnGetPipelineCacheData = null,
@@ -218,8 +239,16 @@ pub const Loader = struct {
     vkCmdBindIndexBuffer: ?PfnCmdBindIndexBuffer = null,
     vkCmdDraw: ?PfnCmdDraw = null,
     vkCmdDrawIndexed: ?PfnCmdDrawIndexed = null,
+    vkCmdDrawIndirect: ?PfnCmdDrawIndirect = null,
+    vkCmdDrawIndexedIndirect: ?PfnCmdDrawIndexedIndirect = null,
+    vkCmdDispatch: ?PfnCmdDispatch = null,
+    vkCmdDispatchIndirect: ?PfnCmdDispatchIndirect = null,
+    vkCmdFillBuffer: ?PfnCmdFillBuffer = null,
+    vkCmdClearColorImage: ?PfnCmdClearColorImage = null,
     vkCmdCopyImageToBuffer: ?PfnCmdCopyImageToBuffer = null,
+    vkCmdCopyBuffer: ?PfnCmdCopyBuffer = null,
     vkCmdCopyBufferToImage: ?PfnCmdCopyBufferToImage = null,
+    vkCmdCopyImage: ?PfnCmdCopyImage = null,
     vkCmdBlitImage: ?PfnCmdBlitImage = null,
     vkFreeCommandBuffers: ?PfnFreeCommandBuffers = null,
     vkResetCommandBuffer: ?PfnResetCommandBuffer = null,
@@ -232,12 +261,39 @@ pub const Loader = struct {
     vkDestroyFence: ?PfnDestroyFence = null,
     vkWaitForFences: ?PfnWaitForFences = null,
     vkResetFences: ?PfnResetFences = null,
+    vkCreateQueryPool: ?PfnCreateQueryPool = null,
+    vkDestroyQueryPool: ?PfnDestroyQueryPool = null,
+    vkGetQueryPoolResults: ?PfnGetQueryPoolResults = null,
+    vkCmdResetQueryPool: ?PfnCmdResetQueryPool = null,
+    vkCmdBeginQuery: ?PfnCmdBeginQuery = null,
+    vkCmdEndQuery: ?PfnCmdEndQuery = null,
 
     pub fn loadSystem() ?Loader {
         if (builtin.os.tag == .windows) {
             return loadWindows();
         }
+        if (builtin.os.tag == .linux and builtin.link_libc) {
+            return loadLinux();
+        }
         return null;
+    }
+
+    fn loadLinux() ?Loader {
+        const dl = struct {
+            extern "c" fn dlopen(filename: [*:0]const u8, flags: c_int) ?*anyopaque;
+            extern "c" fn dlsym(handle: ?*anyopaque, symbol: [*:0]const u8) ?*anyopaque;
+        };
+        const RTLD_NOW: c_int = 2;
+        const mod = dl.dlopen("libvulkan.so.1", RTLD_NOW) orelse return null;
+        var self = Loader{ .module = mod };
+        inline for (@typeInfo(Loader).@"struct".field_names) |fname| {
+            if (comptime std.mem.startsWith(u8, fname, "vk")) {
+                if (dl.dlsym(mod, fname.ptr)) |raw| {
+                    @field(self, fname) = @ptrCast(@alignCast(raw));
+                }
+            }
+        }
+        return self;
     }
 
     fn loadWindows() ?Loader {
@@ -288,6 +344,8 @@ pub const Loader = struct {
         self.vkGetImageMemoryRequirements = resolveMod(PfnGetImageMemoryRequirements, k32.GetProcAddress, mod, "vkGetImageMemoryRequirements");
         self.vkCreateImageView = resolveMod(PfnCreateImageView, k32.GetProcAddress, mod, "vkCreateImageView");
         self.vkDestroyImageView = resolveMod(PfnDestroyImageView, k32.GetProcAddress, mod, "vkDestroyImageView");
+        self.vkCreateBufferView = resolveMod(PfnCreateBufferView, k32.GetProcAddress, mod, "vkCreateBufferView");
+        self.vkDestroyBufferView = resolveMod(PfnDestroyBufferView, k32.GetProcAddress, mod, "vkDestroyBufferView");
         self.vkAllocateMemory = resolveMod(PfnAllocateMemory, k32.GetProcAddress, mod, "vkAllocateMemory");
         self.vkFreeMemory = resolveMod(PfnFreeMemory, k32.GetProcAddress, mod, "vkFreeMemory");
         self.vkBindBufferMemory = resolveMod(PfnBindBufferMemory, k32.GetProcAddress, mod, "vkBindBufferMemory");
@@ -306,6 +364,7 @@ pub const Loader = struct {
         self.vkCreatePipelineLayout = resolveMod(PfnCreatePipelineLayout, k32.GetProcAddress, mod, "vkCreatePipelineLayout");
         self.vkDestroyPipelineLayout = resolveMod(PfnDestroyPipelineLayout, k32.GetProcAddress, mod, "vkDestroyPipelineLayout");
         self.vkCreateGraphicsPipelines = resolveMod(PfnCreateGraphicsPipelines, k32.GetProcAddress, mod, "vkCreateGraphicsPipelines");
+        self.vkCreateComputePipelines = resolveMod(PfnCreateComputePipelines, k32.GetProcAddress, mod, "vkCreateComputePipelines");
         self.vkDestroyPipeline = resolveMod(PfnDestroyPipeline, k32.GetProcAddress, mod, "vkDestroyPipeline");
         self.vkCreatePipelineCache = resolveMod(PfnCreatePipelineCache, k32.GetProcAddress, mod, "vkCreatePipelineCache");
         self.vkGetPipelineCacheData = resolveMod(PfnGetPipelineCacheData, k32.GetProcAddress, mod, "vkGetPipelineCacheData");
@@ -328,8 +387,16 @@ pub const Loader = struct {
         self.vkCmdBindIndexBuffer = resolveMod(PfnCmdBindIndexBuffer, k32.GetProcAddress, mod, "vkCmdBindIndexBuffer");
         self.vkCmdDraw = resolveMod(PfnCmdDraw, k32.GetProcAddress, mod, "vkCmdDraw");
         self.vkCmdDrawIndexed = resolveMod(PfnCmdDrawIndexed, k32.GetProcAddress, mod, "vkCmdDrawIndexed");
+        self.vkCmdDrawIndirect = resolveMod(PfnCmdDrawIndirect, k32.GetProcAddress, mod, "vkCmdDrawIndirect");
+        self.vkCmdDrawIndexedIndirect = resolveMod(PfnCmdDrawIndexedIndirect, k32.GetProcAddress, mod, "vkCmdDrawIndexedIndirect");
+        self.vkCmdDispatch = resolveMod(PfnCmdDispatch, k32.GetProcAddress, mod, "vkCmdDispatch");
+        self.vkCmdDispatchIndirect = resolveMod(PfnCmdDispatchIndirect, k32.GetProcAddress, mod, "vkCmdDispatchIndirect");
+        self.vkCmdFillBuffer = resolveMod(PfnCmdFillBuffer, k32.GetProcAddress, mod, "vkCmdFillBuffer");
+        self.vkCmdClearColorImage = resolveMod(PfnCmdClearColorImage, k32.GetProcAddress, mod, "vkCmdClearColorImage");
         self.vkCmdCopyImageToBuffer = resolveMod(PfnCmdCopyImageToBuffer, k32.GetProcAddress, mod, "vkCmdCopyImageToBuffer");
+        self.vkCmdCopyBuffer = resolveMod(PfnCmdCopyBuffer, k32.GetProcAddress, mod, "vkCmdCopyBuffer");
         self.vkCmdCopyBufferToImage = resolveMod(PfnCmdCopyBufferToImage, k32.GetProcAddress, mod, "vkCmdCopyBufferToImage");
+        self.vkCmdCopyImage = resolveMod(PfnCmdCopyImage, k32.GetProcAddress, mod, "vkCmdCopyImage");
         self.vkCmdBlitImage = resolveMod(PfnCmdBlitImage, k32.GetProcAddress, mod, "vkCmdBlitImage");
         self.vkFreeCommandBuffers = resolveMod(PfnFreeCommandBuffers, k32.GetProcAddress, mod, "vkFreeCommandBuffers");
         self.vkResetCommandBuffer = resolveMod(PfnResetCommandBuffer, k32.GetProcAddress, mod, "vkResetCommandBuffer");
@@ -342,6 +409,12 @@ pub const Loader = struct {
         self.vkDestroyFence = resolveMod(PfnDestroyFence, k32.GetProcAddress, mod, "vkDestroyFence");
         self.vkWaitForFences = resolveMod(PfnWaitForFences, k32.GetProcAddress, mod, "vkWaitForFences");
         self.vkResetFences = resolveMod(PfnResetFences, k32.GetProcAddress, mod, "vkResetFences");
+        self.vkCreateQueryPool = resolveMod(PfnCreateQueryPool, k32.GetProcAddress, mod, "vkCreateQueryPool");
+        self.vkDestroyQueryPool = resolveMod(PfnDestroyQueryPool, k32.GetProcAddress, mod, "vkDestroyQueryPool");
+        self.vkGetQueryPoolResults = resolveMod(PfnGetQueryPoolResults, k32.GetProcAddress, mod, "vkGetQueryPoolResults");
+        self.vkCmdResetQueryPool = resolveMod(PfnCmdResetQueryPool, k32.GetProcAddress, mod, "vkCmdResetQueryPool");
+        self.vkCmdBeginQuery = resolveMod(PfnCmdBeginQuery, k32.GetProcAddress, mod, "vkCmdBeginQuery");
+        self.vkCmdEndQuery = resolveMod(PfnCmdEndQuery, k32.GetProcAddress, mod, "vkCmdEndQuery");
 
         return self;
     }
@@ -349,6 +422,15 @@ pub const Loader = struct {
     /// Resolves instance-scoped extension functions once a VkInstance has been created.
     pub fn loadInstanceFns(self: *Loader, instance: vk.Instance) void {
         const gipa = self.vkGetInstanceProcAddr orelse return;
+        if (self.vkDestroyImageView == null) {
+            self.vkDestroyImageView = castProc(PfnDestroyImageView, gipa(instance, "vkDestroyImageView"));
+        }
+        if (self.vkCreateBufferView == null) {
+            self.vkCreateBufferView = castProc(PfnCreateBufferView, gipa(instance, "vkCreateBufferView"));
+        }
+        if (self.vkDestroyBufferView == null) {
+            self.vkDestroyBufferView = castProc(PfnDestroyBufferView, gipa(instance, "vkDestroyBufferView"));
+        }
         if (self.vkCreateWin32SurfaceKHR == null) {
             self.vkCreateWin32SurfaceKHR = castProc(PfnCreateWin32SurfaceKHR, gipa(instance, "vkCreateWin32SurfaceKHR"));
         }
@@ -420,6 +502,24 @@ pub const Loader = struct {
         }
         if (self.vkSetHdrMetadataEXT == null) {
             self.vkSetHdrMetadataEXT = castProc(PfnSetHdrMetadataEXT, gipa(instance, "vkSetHdrMetadataEXT"));
+        }
+        if (self.vkCmdDrawIndirect == null) {
+            self.vkCmdDrawIndirect = castProc(PfnCmdDrawIndirect, gipa(instance, "vkCmdDrawIndirect"));
+        }
+        if (self.vkCmdDrawIndexedIndirect == null) {
+            self.vkCmdDrawIndexedIndirect = castProc(PfnCmdDrawIndexedIndirect, gipa(instance, "vkCmdDrawIndexedIndirect"));
+        }
+        if (self.vkCmdDispatchIndirect == null) {
+            self.vkCmdDispatchIndirect = castProc(PfnCmdDispatchIndirect, gipa(instance, "vkCmdDispatchIndirect"));
+        }
+        if (self.vkCmdFillBuffer == null) {
+            self.vkCmdFillBuffer = castProc(PfnCmdFillBuffer, gipa(instance, "vkCmdFillBuffer"));
+        }
+        if (self.vkCmdCopyBuffer == null) {
+            self.vkCmdCopyBuffer = castProc(PfnCmdCopyBuffer, gipa(instance, "vkCmdCopyBuffer"));
+        }
+        if (self.vkCmdClearColorImage == null) {
+            self.vkCmdClearColorImage = castProc(PfnCmdClearColorImage, gipa(instance, "vkCmdClearColorImage"));
         }
     }
 
