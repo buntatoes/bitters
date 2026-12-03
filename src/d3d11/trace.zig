@@ -19,15 +19,50 @@ const k32 = if (builtin.os.tag == .windows) struct {
     extern "kernel32" fn WriteFile(hFile: ?*anyopaque, lpBuffer: [*]const u8, nNumberOfBytesToWrite: u32, lpNumberOfBytesWritten: ?*u32, lpOverlapped: ?*anyopaque) callconv(win_cc) i32;
     extern "kernel32" fn CreateFileA(lpFileName: [*:0]const u8, dwDesiredAccess: u32, dwShareMode: u32, lpSecurityAttributes: ?*anyopaque, dwCreationDisposition: u32, dwFlagsAndAttributes: u32, hTemplateFile: ?*anyopaque) callconv(win_cc) ?*anyopaque;
     extern "kernel32" fn CloseHandle(hObject: ?*anyopaque) callconv(win_cc) i32;
+    extern "kernel32" fn QueryPerformanceCounter(lpPerformanceCount: *i64) callconv(win_cc) i32;
+    extern "kernel32" fn QueryPerformanceFrequency(lpFrequency: *i64) callconv(win_cc) i32;
 } else struct {};
 
 var g_checked: bool = false;
 var g_enabled: bool = false;
 var g_probe_checked: bool = false;
 var g_probe_enabled: bool = false;
+var g_profile_checked: bool = false;
+var g_profile_enabled: bool = false;
+var g_qpf: i64 = 0;
 var g_ppm_checked: bool = false;
 var g_ppm_path: [256]u8 = @splat(0);
 var g_ppm_len: usize = 0;
+var g_spv_dir_checked: bool = false;
+var g_spv_dir: [256]u8 = @splat(0);
+var g_spv_dir_len: usize = 0;
+
+pub fn profileEnabled() bool {
+    if (builtin.os.tag != .windows) return false;
+    if (!g_profile_checked) {
+        g_profile_checked = true;
+        var buf: [16]u8 = @splat(0);
+        const n = k32.GetEnvironmentVariableA("BITTERS_PROFILE", &buf, buf.len);
+        g_profile_enabled = n > 0 and buf[0] != '0';
+        if (g_profile_enabled) {
+            _ = k32.QueryPerformanceFrequency(&g_qpf);
+            if (g_qpf <= 0) g_qpf = 10_000_000;
+        }
+    }
+    return g_profile_enabled;
+}
+
+pub inline fn nowTicks() i64 {
+    if (builtin.os.tag != .windows) return 0;
+    var t: i64 = 0;
+    _ = k32.QueryPerformanceCounter(&t);
+    return t;
+}
+
+pub fn ticksToUs(ticks: i64) u64 {
+    if (ticks <= 0 or g_qpf <= 0) return 0;
+    return @intCast(@divTrunc(@as(i128, ticks) * 1_000_000, @as(i128, g_qpf)));
+}
 
 pub fn enabled() bool {
     if (builtin.os.tag != .windows) return false;
@@ -63,6 +98,20 @@ pub fn dumpPpmPath() ?[:0]const u8 {
     }
     if (g_ppm_len == 0) return null;
     return g_ppm_path[0..g_ppm_len :0];
+}
+
+pub fn dumpSpvDir() ?[]const u8 {
+    if (builtin.os.tag != .windows) return null;
+    if (!g_spv_dir_checked) {
+        g_spv_dir_checked = true;
+        const n = k32.GetEnvironmentVariableA("BITTERS_DUMP_SPV_DIR", &g_spv_dir, g_spv_dir.len - 1);
+        if (n > 0 and n < g_spv_dir.len) {
+            g_spv_dir[n] = 0;
+            g_spv_dir_len = n;
+        }
+    }
+    if (g_spv_dir_len == 0) return null;
+    return g_spv_dir[0..g_spv_dir_len];
 }
 
 pub fn logAlways(comptime fmt: []const u8, args: anytype) void {

@@ -7,6 +7,7 @@
 
 const std = @import("std");
 const builtin = @import("builtin");
+const abi = @import("../com/abi.zig");
 const vk = @import("../vk/types.zig");
 const vk_loader = @import("../vk/loader.zig");
 const vk_vendor = @import("../vk/vendor.zig");
@@ -27,7 +28,7 @@ pub const MAX_BOUND_SRVS = 32;
 pub const MAX_BOUND_SAMPLERS = 16;
 pub const MAX_BOUND_RTVS = 8;
 pub const MAX_BOUND_UAVS = 8;
-const FRAMES_IN_FLIGHT: usize = 2;
+const FRAMES_IN_FLIGHT: usize = 3;
 const MAX_DRAWS_PER_BATCH: u32 = 65536;
 const DESCRIPTOR_POOL_MAX_SETS: u32 = 32768;
 const OCCLUSION_POOL_SIZE: u32 = 4096;
@@ -86,6 +87,70 @@ pub const DrawState = struct {
     rtv_texs: [MAX_BOUND_RTVS]?*res.Texture2D = @splat(null),
     rtv_tex3ds: [MAX_BOUND_RTVS]?*res.Texture3D = @splat(null),
     rtv_views: [MAX_BOUND_RTVS]?*res.View = @splat(null),
+    dsv_tex: ?*res.Texture2D = null,
+    dsv_view: ?*res.View = null,
+    indirect_buf: ?*res.Buffer = null,
+    indirect_offset: u32 = 0,
+    rasterizer: ?*const res.StateObject = null,
+    depth_stencil: ?*const res.StateObject = null,
+    stencil_ref: u32 = 0,
+    blend: ?*const res.StateObject = null,
+    blend_factor: [4]f32 = .{ 1, 1, 1, 1 },
+    viewport: ?d3d.D3D11_VIEWPORT = null,
+    scissor: ?d3d.D3D11_RECT = null,
+};
+
+/// Lightweight pointer-backed draw state passed by D3D11 `Context.executeDrawCommon` to avoid
+/// copying ~2.5 KiB of stage binding arrays onto the stack on every draw call.
+pub const DrawStateRef = struct {
+    indexed: bool = false,
+    count: u32 = 0,
+    instance_count: u32 = 1,
+    start: u32 = 0,
+    base_vertex: i32 = 0,
+    first_instance: u32 = 0,
+    topology: d3d.D3D_PRIMITIVE_TOPOLOGY = .TRIANGLELIST,
+    vs: *res.Shader,
+    gs: ?*res.Shader = null,
+    ps: ?*res.Shader = null,
+    il: ?*const res.StateObject = null,
+    vbs: *const [MAX_BOUND_VBS]?*res.Buffer,
+    vb_strides: *const [MAX_BOUND_VBS]u32,
+    vb_offsets: *const [MAX_BOUND_VBS]u32,
+    ib: ?*res.Buffer = null,
+    ib_format: dxgi.DXGI_FORMAT = .R16_UINT,
+    ib_offset: u32 = 0,
+    vs_cbs: *const [MAX_BOUND_CBS]?*res.Buffer,
+    vs_cb_offsets: *const [MAX_BOUND_CBS]u32,
+    vs_cb_ranges: *const [MAX_BOUND_CBS]u32,
+    gs_cbs: *const [MAX_BOUND_CBS]?*res.Buffer,
+    gs_cb_offsets: *const [MAX_BOUND_CBS]u32,
+    gs_cb_ranges: *const [MAX_BOUND_CBS]u32,
+    ps_cbs: *const [MAX_BOUND_CBS]?*res.Buffer,
+    ps_cb_offsets: *const [MAX_BOUND_CBS]u32,
+    ps_cb_ranges: *const [MAX_BOUND_CBS]u32,
+    vs_srvs: *const [MAX_BOUND_SRVS]?*res.View,
+    vs_samplers: *const [MAX_BOUND_SAMPLERS]?*res.StateObject,
+    gs_srvs: *const [MAX_BOUND_SRVS]?*res.View,
+    gs_samplers: *const [MAX_BOUND_SAMPLERS]?*res.StateObject,
+    ps_srvs: *const [MAX_BOUND_SRVS]?*res.View,
+    ps_samplers: *const [MAX_BOUND_SAMPLERS]?*res.StateObject,
+    om_uavs: *const [MAX_BOUND_UAVS]?*res.View,
+    vs_cb_mask: u16 = 0,
+    gs_cb_mask: u16 = 0,
+    ps_cb_mask: u16 = 0,
+    vs_srv_mask: u32 = 0,
+    gs_srv_mask: u32 = 0,
+    ps_srv_mask: u32 = 0,
+    vs_samp_mask: u16 = 0,
+    gs_samp_mask: u16 = 0,
+    ps_samp_mask: u16 = 0,
+    om_uav_mask: u8 = 0,
+    has_slot_masks: bool = false,
+    rtv_count: u32 = 0,
+    rtv_texs: *const [MAX_BOUND_RTVS]?*res.Texture2D,
+    rtv_tex3ds: *const [MAX_BOUND_RTVS]?*res.Texture3D,
+    rtv_views: *const [MAX_BOUND_RTVS]?*res.View,
     dsv_tex: ?*res.Texture2D = null,
     dsv_view: ?*res.View = null,
     indirect_buf: ?*res.Buffer = null,
@@ -591,6 +656,7 @@ const FrameSlot = struct {
     ring_offset: u64 = 0,
     submitted: bool = false,
     has_recorded: bool = false,
+    submit_ticks: i64 = 0,
     epoch: u64 = 0,
     occ_pool: vk.QueryPool = vk.NULL_HANDLE,
     occ_used: u32 = 0,
@@ -768,7 +834,7 @@ pub fn isStencilFormat(fmt: dxgi.DXGI_FORMAT) bool {
 }
 
 pub fn computePipelineKey(
-    state: *const DrawState,
+    state: anytype,
     rt_fmts: []const vk.Format,
     depth_fmt: vk.Format,
     has_stencil: bool,
@@ -892,6 +958,32 @@ pub const GpuDevice = struct {
     desc_dedup_hits: u64 = 0,
     render_pass_begins: u64 = 0,
     render_pass_reuses: u64 = 0,
+
+    // Opt-in BITTERS_PROFILE=1 timing accumulators (zero cost when unset)
+    prof_frames: u64 = 0,
+    prof_draw_ticks: i64 = 0,
+    prof_bind_ticks: i64 = 0,
+    prof_desc_ticks: i64 = 0,
+    prof_disp_ticks: i64 = 0,
+    prof_wait_ticks: i64 = 0,
+    prof_present_ticks: i64 = 0,
+    prof_map_ticks: i64 = 0,
+    prof_upd_ticks: i64 = 0,
+    prof_getdata_ticks: i64 = 0,
+    prof_ctx_draw_ticks: i64 = 0,
+    prof_gpu_ticks: i64 = 0,
+    prof_gpu_slots: u64 = 0,
+    prof_q_begins: u64 = 0,
+    prof_q_ok: u64 = 0,
+    prof_q_spin_sub: u64 = 0,
+    prof_q_spin_cur: u64 = 0,
+    prof_tex3d_upd: u64 = 0,
+    prof_map_calls: u64 = 0,
+    prof_upd_calls: u64 = 0,
+    prof_getdata_calls: u64 = 0,
+    prof_desc_allocs: u64 = 0,
+    prof_dummy_srvs: u64 = 0,
+    prof_dummy_logged: u32 = 0,
 
     // Persistent scratch buffers for recordDraw so ReleaseSafe does not poison ~34KB of stack per draw.
     draw_dsl_bindings: [MAX_DESCS]vk.DescriptorSetLayoutBinding = @splat(.{}),
@@ -1588,7 +1680,7 @@ pub const GpuDevice = struct {
         }
         for (0..used) |i| {
             if (owners[i]) |q| {
-                if (q.occ_epoch == slot.epoch and !q.occ_overflow) {
+                if (q.occ_epoch == slot.epoch and !q.occ_overflow and !q.occ_has_result) {
                     q.occ_result = if (read_ok) results[i] else 1;
                     q.occ_has_result = true;
                 }
@@ -1605,9 +1697,11 @@ pub const GpuDevice = struct {
         }
         q.occ_epoch = 0;
         q.occ_result = 0;
+        q.occ_poll_count = 0;
         q.occ_has_result = false;
         q.occ_started = false;
         q.occ_overflow = false;
+        if (trace.profileEnabled()) self.prof_q_begins += 1;
         _ = q.refs.addRef();
         self.active_occ_query = q;
     }
@@ -1633,25 +1727,88 @@ pub const GpuDevice = struct {
     }
 
     pub fn getOcclusionQueryData(self: *GpuDevice, q: *res.QueryObject, do_not_flush: bool) ?u64 {
-        if (q.occ_overflow) return 1;
-        if (q.occ_has_result) return q.occ_result;
-        if (q.occ_epoch == 0) return 0;
+        const prof_on = trace.profileEnabled();
+        if (q.occ_overflow) {
+            if (prof_on) self.prof_q_ok += 1;
+            return 1;
+        }
+        if (q.occ_has_result) {
+            if (prof_on) self.prof_q_ok += 1;
+            return q.occ_result;
+        }
+        if (q.occ_epoch == 0) {
+            if (prof_on) self.prof_q_ok += 1;
+            return 0;
+        }
 
         // Per D3D11 spec, ID3D11DeviceContext::GetData is always non-blocking and returns S_FALSE
         // until the GPU finishes the query. Only submit asynchronously when the query is still in
         // the unsubmitted command buffer and D3D11_ASYNC_GETDATA_DONOTFLUSH is not set.
         if (q.occ_epoch < self.submit_epoch) {
+            // Fast path: non-blocking availability read directly from the submitted slot's VkQueryPool
+            // (VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WITH_AVAILABILITY_BIT = 5). On modern drivers
+            // (e.g. RADV) this is a pure user-space memory read and resolves queries as soon as the
+            // occlusion pass finishes mid-frame without waiting for the entire frame's VkFence.
+            const sidx: usize = q.occ_slot_idx;
+            if (sidx < FRAMES_IN_FLIGHT) {
+                const slot = &self.slots[sidx];
+                if (slot.submitted and slot.epoch == q.occ_epoch and slot.occ_pool != vk.NULL_HANDLE and q.occ_pool_idx < slot.occ_used) {
+                    if (self.loader.vkGetQueryPoolResults) |get_res| {
+                        var pair = [2]u64{ 0, 0 };
+                        const rc = get_res(
+                            self.dev,
+                            slot.occ_pool,
+                            q.occ_pool_idx,
+                            1,
+                            @sizeOf([2]u64),
+                            @ptrCast(&pair),
+                            @sizeOf([2]u64),
+                            5, // VK_QUERY_RESULT_64_BIT (1) | VK_QUERY_RESULT_WITH_AVAILABILITY_BIT (4)
+                        );
+                        if (rc == .success and pair[1] != 0) {
+                            q.occ_result = pair[0];
+                            q.occ_has_result = true;
+                            if (prof_on) self.prof_q_ok += 1;
+                            return q.occ_result;
+                        }
+                    }
+                    // Rate-limit fence polling ioctls while GPU is still executing the occlusion pass.
+                    q.occ_poll_count +|= 1;
+                    if ((q.occ_poll_count & 63) == 0) {
+                        self.pollCompletedSlots();
+                        if (q.occ_has_result) {
+                            if (prof_on) self.prof_q_ok += 1;
+                            return q.occ_result;
+                        }
+                    }
+                    if (prof_on) self.prof_q_spin_sub += 1;
+                    return null;
+                }
+            }
             self.pollCompletedSlots();
-            if (q.occ_has_result) return q.occ_result;
+            if (q.occ_has_result) {
+                if (prof_on) self.prof_q_ok += 1;
+                return q.occ_result;
+            }
+            if (prof_on) self.prof_q_spin_sub += 1;
             return null;
         }
 
-        // Query recorded in the current unsubmitted frame.
+        // Query recorded in the current unsubmitted frame. Do not split the frame on the first
+        // poll (engines like UE4 check each query once per frame and defer on S_FALSE); only flush
+        // asynchronously if the caller repeatedly spin-waits on the same query in-frame.
         if (!do_not_flush) {
-            self.submitFrameAsync();
-            self.pollCompletedSlots();
-            if (q.occ_has_result) return q.occ_result;
+            q.occ_poll_count +|= 1;
+            if (q.occ_poll_count >= 4) {
+                self.submitFrameAsync();
+                self.pollCompletedSlots();
+                if (q.occ_has_result) {
+                    if (prof_on) self.prof_q_ok += 1;
+                    return q.occ_result;
+                }
+            }
         }
+        if (prof_on) self.prof_q_spin_cur += 1;
         return null;
     }
 
@@ -2735,7 +2892,7 @@ pub const GpuDevice = struct {
         const is_depth_tex = (base_fmt == .d32_sfloat or base_fmt == .d32_sfloat_s8_uint or base_fmt == .d24_unorm_s8_uint or base_fmt == .d16_unorm);
         const matches_default = !is_depth_tex and !is_depth and
             params.view_type == 1 and
-            params.base_mip == 0 and params.level_count == 1 and
+            params.base_mip == 0 and params.level_count == @max(tex.vk_mip_levels, 1) and
             params.base_layer == 0 and params.layer_count == 1 and
             params.format == base_fmt;
         const matches_default_dsv = is_depth and
@@ -3272,6 +3429,24 @@ pub const GpuDevice = struct {
                                     } else if (self.ensureCompatibleSrvView(srv, tex, want_vt)) |compat_view| {
                                         bound_view = compat_view;
                                         bound_layout = desired_layout;
+                                    } else if (trace.profileEnabled()) {
+                                        self.prof_dummy_srvs += 1;
+                                        if (self.prof_dummy_logged < 24) {
+                                            self.prof_dummy_logged += 1;
+                                            trace.logAlways("bitters-dummy-srv: slot={d} want_vt={d} srv_dim={d} srv_fmt={d} tex_fmt={d} {d}x{d}x{d} iv_vt={d} iv_fmt={d} dref={d}\n", .{
+                                                slot, want_vt, srv.srv_desc.ViewDimension, @intFromEnum(srv.srv_desc.Format), @intFromEnum(tex.desc.Format),
+                                                tex.desc.Width, tex.desc.Height, tex.desc.ArraySize, iv.view_type, @intFromEnum(iv.fmt), @as(u32, if (is_dref) 1 else 0),
+                                            });
+                                        }
+                                    }
+                                } else if (trace.profileEnabled()) {
+                                    self.prof_dummy_srvs += 1;
+                                    if (self.prof_dummy_logged < 24) {
+                                        self.prof_dummy_logged += 1;
+                                        trace.logAlways("bitters-dummy-srv-dref: slot={d} want_vt={d} srv_fmt={d} tex_fmt={d} {d}x{d} iv_fmt={d}\n", .{
+                                            slot, want_vt, @intFromEnum(srv.srv_desc.Format), @intFromEnum(tex.desc.Format),
+                                            tex.desc.Width, tex.desc.Height, @intFromEnum(iv.fmt),
+                                        });
                                     }
                                 }
                             }
@@ -3882,6 +4057,11 @@ pub const GpuDevice = struct {
             const slot = &self.slots[si];
             if (!slot.submitted) continue;
             if (wait_fences(self.dev, 1, @ptrCast(&slot.fence), vk.TRUE, 0) == .success) {
+                if (trace.profileEnabled() and slot.submit_ticks != 0) {
+                    self.prof_gpu_ticks += trace.nowTicks() - slot.submit_ticks;
+                    self.prof_gpu_slots += 1;
+                    slot.submit_ticks = 0;
+                }
                 slot.submitted = false;
                 slot.ring_offset = 0;
                 self.resolveOcclusionQueriesForSlot(si);
@@ -3896,9 +4076,11 @@ pub const GpuDevice = struct {
     fn waitSlot(self: *GpuDevice, slot_idx: usize) void {
         const slot = &self.slots[slot_idx];
         if (!slot.submitted) return;
+        const t0 = if (trace.profileEnabled()) trace.nowTicks() else 0;
         if (self.loader.vkWaitForFences) |wait_fences| {
             _ = wait_fences(self.dev, 1, @ptrCast(&slot.fence), vk.TRUE, std.math.maxInt(u64));
         }
+        if (trace.profileEnabled()) self.prof_wait_ticks += trace.nowTicks() - t0;
         slot.submitted = false;
         slot.ring_offset = 0;
         self.resolveOcclusionQueriesForSlot(slot_idx);
@@ -4036,6 +4218,7 @@ pub const GpuDevice = struct {
 
         self.frame_active = false;
         slot.submitted = true;
+        slot.submit_ticks = if (trace.profileEnabled()) trace.nowTicks() else 0;
         slot.epoch = self.submit_epoch;
         self.pending_draws = 0;
         self.total_flushes += 1;
@@ -4159,8 +4342,8 @@ pub const GpuDevice = struct {
         if (total_bytes == 0) return;
         const sp: usize = if (src_row_pitch > 0) src_row_pitch else row_bytes;
 
-        const tmp = std.heap.page_allocator.alloc(u8, total_bytes) catch return;
-        defer std.heap.page_allocator.free(tmp);
+        const tmp = abi.heapAllocator().alloc(u8, total_bytes) catch return;
+        defer abi.heapAllocator().free(tmp);
         const copy_w = @min(row_bytes, sp);
         for (0..row_count) |y| {
             @memcpy(tmp[y * row_bytes ..][0..copy_w], src_data[y * sp ..][0..copy_w]);
@@ -4814,6 +4997,7 @@ pub const GpuDevice = struct {
         wait_sem: vk.Semaphore,
         signal_sem: vk.Semaphore,
     ) bool {
+        const t_pres0 = if (trace.profileEnabled()) trace.nowTicks() else 0;
         if (!self.wsi_enabled or dst_img == vk.NULL_HANDLE or dst_w == 0 or dst_h == 0) return false;
         if (bb.desc.Width == 0 or bb.desc.Height == 0) return false;
         const cmd_blit = self.loader.vkCmdBlitImage orelse return false;
@@ -4913,12 +5097,60 @@ pub const GpuDevice = struct {
 
         self.frame_active = false;
         slot.submitted = true;
+        slot.submit_ticks = if (trace.profileEnabled()) trace.nowTicks() else 0;
         slot.epoch = self.submit_epoch;
         self.pending_draws = 0;
         self.total_flushes += 1;
         self.submit_epoch += 1;
         self.cur_slot = (self.cur_slot + 1) % self.activeSlotCount();
         self.frame_cmd = self.slots[self.cur_slot].cmd;
+        if (trace.profileEnabled()) {
+            self.prof_present_ticks += trace.nowTicks() - t_pres0;
+            self.prof_frames += 1;
+            if ((self.prof_frames % 120) == 0) {
+                trace.logAlways(
+                    "bitters-profile #{d}: draw={d}ms ctx={d}ms map={d}ms upd={d}ms q={d}ms(beg={d} ok={d} ssub={d} scur={d}) gpu={d}ms({d}) t3upd={d} pres={d}ms wait={d}ms flushes={d}\n",
+                    .{
+                        self.prof_frames,
+                        trace.ticksToUs(self.prof_draw_ticks) / 1000,
+                        trace.ticksToUs(self.prof_ctx_draw_ticks) / 1000,
+                        trace.ticksToUs(self.prof_map_ticks) / 1000,
+                        trace.ticksToUs(self.prof_upd_ticks) / 1000,
+                        trace.ticksToUs(self.prof_getdata_ticks) / 1000,
+                        self.prof_q_begins,
+                        self.prof_q_ok,
+                        self.prof_q_spin_sub,
+                        self.prof_q_spin_cur,
+                        trace.ticksToUs(self.prof_gpu_ticks) / 1000,
+                        self.prof_gpu_slots,
+                        self.prof_tex3d_upd,
+                        trace.ticksToUs(self.prof_present_ticks) / 1000,
+                        trace.ticksToUs(self.prof_wait_ticks) / 1000,
+                        self.total_flushes,
+                    },
+                );
+                self.prof_draw_ticks = 0;
+                self.prof_ctx_draw_ticks = 0;
+                self.prof_bind_ticks = 0;
+                self.prof_desc_ticks = 0;
+                self.prof_disp_ticks = 0;
+                self.prof_map_ticks = 0;
+                self.prof_map_calls = 0;
+                self.prof_upd_ticks = 0;
+                self.prof_upd_calls = 0;
+                self.prof_getdata_ticks = 0;
+                self.prof_getdata_calls = 0;
+                self.prof_q_begins = 0;
+                self.prof_q_ok = 0;
+                self.prof_q_spin_sub = 0;
+                self.prof_q_spin_cur = 0;
+                self.prof_gpu_ticks = 0;
+                self.prof_gpu_slots = 0;
+                self.prof_present_ticks = 0;
+                self.prof_wait_ticks = 0;
+                self.prof_desc_allocs = 0;
+            }
+        }
         return true;
     }
 
@@ -5573,6 +5805,71 @@ pub const GpuDevice = struct {
 
     /// Records a draw call into the active frame command buffer using cached pipelines & persistent GPU resources.
     pub fn recordDraw(self: *GpuDevice, state: *const DrawState) !void {
+        const ref = DrawStateRef{
+            .indexed = state.indexed,
+            .count = state.count,
+            .instance_count = state.instance_count,
+            .start = state.start,
+            .base_vertex = state.base_vertex,
+            .first_instance = state.first_instance,
+            .topology = state.topology,
+            .vs = state.vs,
+            .gs = state.gs,
+            .ps = state.ps,
+            .il = state.il,
+            .vbs = &state.vbs,
+            .vb_strides = &state.vb_strides,
+            .vb_offsets = &state.vb_offsets,
+            .ib = state.ib,
+            .ib_format = state.ib_format,
+            .ib_offset = state.ib_offset,
+            .vs_cbs = &state.vs_cbs,
+            .vs_cb_offsets = &state.vs_cb_offsets,
+            .vs_cb_ranges = &state.vs_cb_ranges,
+            .gs_cbs = &state.gs_cbs,
+            .gs_cb_offsets = &state.gs_cb_offsets,
+            .gs_cb_ranges = &state.gs_cb_ranges,
+            .ps_cbs = &state.ps_cbs,
+            .ps_cb_offsets = &state.ps_cb_offsets,
+            .ps_cb_ranges = &state.ps_cb_ranges,
+            .vs_srvs = &state.vs_srvs,
+            .vs_samplers = &state.vs_samplers,
+            .gs_srvs = &state.gs_srvs,
+            .gs_samplers = &state.gs_samplers,
+            .ps_srvs = &state.ps_srvs,
+            .ps_samplers = &state.ps_samplers,
+            .om_uavs = &state.om_uavs,
+            .vs_cb_mask = state.vs_cb_mask,
+            .gs_cb_mask = state.gs_cb_mask,
+            .ps_cb_mask = state.ps_cb_mask,
+            .vs_srv_mask = state.vs_srv_mask,
+            .gs_srv_mask = state.gs_srv_mask,
+            .ps_srv_mask = state.ps_srv_mask,
+            .vs_samp_mask = state.vs_samp_mask,
+            .gs_samp_mask = state.gs_samp_mask,
+            .ps_samp_mask = state.ps_samp_mask,
+            .om_uav_mask = state.om_uav_mask,
+            .has_slot_masks = state.has_slot_masks,
+            .rtv_count = state.rtv_count,
+            .rtv_texs = &state.rtv_texs,
+            .rtv_tex3ds = &state.rtv_tex3ds,
+            .rtv_views = &state.rtv_views,
+            .dsv_tex = state.dsv_tex,
+            .dsv_view = state.dsv_view,
+            .indirect_buf = state.indirect_buf,
+            .indirect_offset = state.indirect_offset,
+            .rasterizer = state.rasterizer,
+            .depth_stencil = state.depth_stencil,
+            .stencil_ref = state.stencil_ref,
+            .blend = state.blend,
+            .blend_factor = state.blend_factor,
+            .viewport = state.viewport,
+            .scissor = state.scissor,
+        };
+        return self.recordDrawRef(&ref);
+    }
+
+    pub fn recordDrawRef(self: *GpuDevice, state: *const DrawStateRef) !void {
         if (state.indirect_buf == null and (state.count == 0 or state.instance_count == 0)) return;
         const rtv_count: u32 = @min(state.rtv_count, MAX_BOUND_RTVS);
         var width: u32 = 0;
@@ -5660,6 +5957,12 @@ pub const GpuDevice = struct {
         const gs_mod: vk.ShaderModule = if (state.gs) |gs| (if (gs.spirvWords().len > 0) try self.ensureShaderModule(gs) else vk.NULL_HANDLE) else vk.NULL_HANDLE;
         const ps_mod: vk.ShaderModule = if (state.ps) |ps| try self.ensureShaderModule(ps) else vk.NULL_HANDLE;
 
+        const prof_on = trace.profileEnabled();
+        const t_draw0 = if (prof_on) trace.nowTicks() else 0;
+        defer if (prof_on) {
+            self.prof_draw_ticks += trace.nowTicks() - t_draw0;
+        };
+
         try self.ensureFrameActive();
         try self.ensureDummyResources();
 
@@ -5722,18 +6025,19 @@ pub const GpuDevice = struct {
             .texel_count = &texel_count,
             .desc_hash = &desc_hash,
         };
+        const t_bind0 = if (prof_on) trace.nowTicks() else 0;
         try self.bindReflectedStage(
             state.vs,
             vk.ShaderStageFlags.VERTEX,
             vk.PipelineStageFlags2.VERTEX_SHADER,
-            &state.vs_cbs,
-            &state.vs_cb_offsets,
-            &state.vs_cb_ranges,
-            &state.vs_srvs,
-            &state.vs_samplers,
+            state.vs_cbs,
+            state.vs_cb_offsets,
+            state.vs_cb_ranges,
+            state.vs_srvs,
+            state.vs_samplers,
             null,
             rtv_count,
-            &state.rtv_texs,
+            state.rtv_texs,
             state.dsv_tex,
             &rtv_is_srv,
             &dsv_is_srv,
@@ -5745,14 +6049,14 @@ pub const GpuDevice = struct {
                     gs,
                     vk.ShaderStageFlags.GEOMETRY,
                     vk.PipelineStageFlags2.GEOMETRY_SHADER,
-                    &state.gs_cbs,
-                    &state.gs_cb_offsets,
-                    &state.gs_cb_ranges,
-                    &state.gs_srvs,
-                    &state.gs_samplers,
+                    state.gs_cbs,
+                    state.gs_cb_offsets,
+                    state.gs_cb_ranges,
+                    state.gs_srvs,
+                    state.gs_samplers,
                     null,
                     rtv_count,
-                    &state.rtv_texs,
+                    state.rtv_texs,
                     state.dsv_tex,
                     &rtv_is_srv,
                     &dsv_is_srv,
@@ -5765,20 +6069,21 @@ pub const GpuDevice = struct {
                 ps,
                 vk.ShaderStageFlags.FRAGMENT,
                 vk.PipelineStageFlags2.FRAGMENT_SHADER,
-                &state.ps_cbs,
-                &state.ps_cb_offsets,
-                &state.ps_cb_ranges,
-                &state.ps_srvs,
-                &state.ps_samplers,
-                &state.om_uavs,
+                state.ps_cbs,
+                state.ps_cb_offsets,
+                state.ps_cb_ranges,
+                state.ps_srvs,
+                state.ps_samplers,
+                state.om_uavs,
                 rtv_count,
-                &state.rtv_texs,
+                state.rtv_texs,
                 state.dsv_tex,
                 &rtv_is_srv,
                 &dsv_is_srv,
                 desc_out,
             );
         }
+        if (prof_on) self.prof_bind_ticks += trace.nowTicks() - t_bind0;
 
         // 3. Ensure persistent RTV color images (+ optional DSV depth/stencil image) exist in VRAM
         //    and determine whether the active dynamic rendering pass can be coalesced across draws.
@@ -6158,6 +6463,7 @@ pub const GpuDevice = struct {
                 }
             }
             if (!reuse_bound_dset) {
+                const t_desc0 = if (prof_on) trace.nowTicks() else 0;
                 const slot = &self.slots[self.cur_slot];
                 const dsai = vk.DescriptorSetAllocateInfo{
                     .descriptorPool = slot.desc_pool,
@@ -6168,6 +6474,10 @@ pub const GpuDevice = struct {
                 slot.desc_sets_used += 1;
                 for (0..write_count) |i| writes[i].dstSet = dset;
                 update_ds(self.dev, write_count, writes, 0, null);
+                if (prof_on) {
+                    self.prof_desc_ticks += trace.nowTicks() - t_desc0;
+                    self.prof_desc_allocs += 1;
+                }
             }
         }
 
@@ -6367,6 +6677,7 @@ pub const GpuDevice = struct {
                         const q_idx = slot.occ_used;
                         slot.occ_used += 1;
                         q.occ_pool_idx = q_idx;
+                        q.occ_slot_idx = @intCast(self.cur_slot);
                         q.occ_epoch = self.submit_epoch;
                         q.occ_started = true;
                         _ = q.refs.addRef();
@@ -6453,6 +6764,12 @@ pub const GpuDevice = struct {
         const cmd_bind_pipe = self.loader.vkCmdBindPipeline orelse return error.MissingVulkanFn;
         const cmd_bind_ds = self.loader.vkCmdBindDescriptorSets orelse return error.MissingVulkanFn;
         const cmd_dispatch = self.loader.vkCmdDispatch orelse return error.MissingVulkanFn;
+
+        const prof_on = trace.profileEnabled();
+        const t_disp0 = if (prof_on) trace.nowTicks() else 0;
+        defer if (prof_on) {
+            self.prof_disp_ticks += trace.nowTicks() - t_disp0;
+        };
 
         const cs_mod = try self.ensureShaderModule(state.cs);
         try self.ensureFrameActive();

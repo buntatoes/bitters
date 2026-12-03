@@ -361,6 +361,8 @@ pub const Context = extern struct {
         indirect_buf: ?*res.Buffer,
         indirect_offset: u32,
     ) void {
+        const prof_on = trace.profileEnabled();
+        const t_ctx0 = if (prof_on) trace.nowTicks() else 0;
         self.draw_calls += 1;
         const vs = self.bound_vs orelse return;
         const ps = self.bound_ps;
@@ -426,7 +428,7 @@ pub const Context = extern struct {
         const dev = self.parent_device orelse return;
         const gpu = dev.ensureGpuDevice() orelse return;
 
-        const draw_state = executor.DrawState{
+        const draw_state = executor.DrawStateRef{
             .indexed = indexed,
             .count = count,
             .instance_count = @max(instance_count, 1),
@@ -438,28 +440,28 @@ pub const Context = extern struct {
             .gs = if (policy.enable_geometry_shaders) self.bound_gs else null,
             .ps = ps,
             .il = self.bound_il,
-            .vbs = self.bound_vbs,
-            .vb_strides = self.vb_strides,
-            .vb_offsets = self.vb_offsets,
+            .vbs = &self.bound_vbs,
+            .vb_strides = &self.vb_strides,
+            .vb_offsets = &self.vb_offsets,
             .ib = self.bound_ib,
             .ib_format = self.ib_format,
             .ib_offset = self.ib_offset,
-            .vs_cbs = self.bound_vs_cbs,
-            .vs_cb_offsets = self.bound_vs_cb_offsets,
-            .vs_cb_ranges = self.bound_vs_cb_ranges,
-            .gs_cbs = self.bound_gs_cbs,
-            .gs_cb_offsets = self.bound_gs_cb_offsets,
-            .gs_cb_ranges = self.bound_gs_cb_ranges,
-            .ps_cbs = self.bound_ps_cbs,
-            .ps_cb_offsets = self.bound_ps_cb_offsets,
-            .ps_cb_ranges = self.bound_ps_cb_ranges,
-            .vs_srvs = self.bound_vs_srvs,
-            .vs_samplers = self.bound_vs_samplers,
-            .gs_srvs = self.bound_gs_srvs,
-            .gs_samplers = self.bound_gs_samplers,
-            .ps_srvs = self.bound_ps_srvs,
-            .ps_samplers = self.bound_ps_samplers,
-            .om_uavs = self.bound_om_uavs,
+            .vs_cbs = &self.bound_vs_cbs,
+            .vs_cb_offsets = &self.bound_vs_cb_offsets,
+            .vs_cb_ranges = &self.bound_vs_cb_ranges,
+            .gs_cbs = &self.bound_gs_cbs,
+            .gs_cb_offsets = &self.bound_gs_cb_offsets,
+            .gs_cb_ranges = &self.bound_gs_cb_ranges,
+            .ps_cbs = &self.bound_ps_cbs,
+            .ps_cb_offsets = &self.bound_ps_cb_offsets,
+            .ps_cb_ranges = &self.bound_ps_cb_ranges,
+            .vs_srvs = &self.bound_vs_srvs,
+            .vs_samplers = &self.bound_vs_samplers,
+            .gs_srvs = &self.bound_gs_srvs,
+            .gs_samplers = &self.bound_gs_samplers,
+            .ps_srvs = &self.bound_ps_srvs,
+            .ps_samplers = &self.bound_ps_samplers,
+            .om_uavs = &self.bound_om_uavs,
             .vs_cb_mask = self.vs_cb_mask,
             .gs_cb_mask = self.gs_cb_mask,
             .ps_cb_mask = self.ps_cb_mask,
@@ -472,9 +474,9 @@ pub const Context = extern struct {
             .om_uav_mask = self.om_uav_mask,
             .has_slot_masks = true,
             .rtv_count = rtv_count,
-            .rtv_texs = rtv_texs,
-            .rtv_tex3ds = rtv_tex3ds,
-            .rtv_views = rtv_views,
+            .rtv_texs = &rtv_texs,
+            .rtv_tex3ds = &rtv_tex3ds,
+            .rtv_views = &rtv_views,
             .dsv_tex = dsv_tex,
             .dsv_view = self.bound_dsv,
             .indirect_buf = indirect_buf,
@@ -521,7 +523,7 @@ pub const Context = extern struct {
             game_fixes.onDraw(&draw_hook);
             if (draw_hook.skip_draw) return;
         }
-        if (gpu.recordDraw(&draw_state)) {
+        if (gpu.recordDrawRef(&draw_state)) {
             self.gpu_draws_executed += 1;
         } else |err| {
             if (self.draw_calls <= 30 or (self.draw_calls % 200) == 0) {
@@ -533,6 +535,7 @@ pub const Context = extern struct {
                 });
             }
         }
+        if (prof_on) gpu.prof_ctx_draw_ticks += trace.nowTicks() - t_ctx0;
     }
 
     fn drawIndexed(self_raw: *anyopaque, index_count: u32, start_index: u32, base_vertex: i32) callconv(win_cc) void {
@@ -572,6 +575,17 @@ pub const Context = extern struct {
     }
     fn map(self_raw: *anyopaque, resource_raw: ?*anyopaque, subresource: u32, map_type: d3d.D3D11_MAP, map_flags: u32, mapped: ?*d3d.D3D11_MAPPED_SUBRESOURCE) callconv(win_cc) i32 {
         const self = fromOpaque(self_raw);
+        const prof_on = trace.profileEnabled();
+        const t_map0 = if (prof_on) trace.nowTicks() else 0;
+        defer if (prof_on) {
+            if (self.parent_device) |dev| {
+                if (dev.gpu_dev) |gp| {
+                    const gpu: *executor.GpuDevice = @ptrCast(@alignCast(gp));
+                    gpu.prof_map_ticks += trace.nowTicks() - t_map0;
+                    gpu.prof_map_calls += 1;
+                }
+            }
+        };
         const r = resource_raw orelse return HResult.E_INVALIDARG;
         const out = mapped orelse return HResult.E_POINTER;
         // Both Buffer and Texture2D store ResourceTag right after lpVtbl.
@@ -691,7 +705,12 @@ pub const Context = extern struct {
                 t.gpu_dirty = true;
                 t.cpu_stale = false;
             },
-            .texture3d => {},
+            .texture3d => {
+                const t3: *res.Texture3D = @ptrCast(@alignCast(r));
+                t3.has_contents = true;
+                t3.gpu_dirty = true;
+                t3.cpu_stale = false;
+            },
         }
     }
     fn psSetConstantBuffers(self_raw: *anyopaque, start_slot: u32, num_buffers: u32, buffers: ?[*]const ?*anyopaque) callconv(win_cc) void {
@@ -1082,6 +1101,17 @@ pub const Context = extern struct {
     }
     fn updateSubresource(self_raw: *anyopaque, dst_raw: ?*anyopaque, dst_sub: u32, dst_box: ?*const d3d.D3D11_BOX, src_data: ?*const anyopaque, src_row_pitch: u32, src_depth_pitch: u32) callconv(win_cc) void {
         const self = fromOpaque(self_raw);
+        const prof_on = trace.profileEnabled();
+        const t_upd0 = if (prof_on) trace.nowTicks() else 0;
+        defer if (prof_on) {
+            if (self.parent_device) |dev| {
+                if (dev.gpu_dev) |gp| {
+                    const gpu: *executor.GpuDevice = @ptrCast(@alignCast(gp));
+                    gpu.prof_upd_ticks += trace.nowTicks() - t_upd0;
+                    gpu.prof_upd_calls += 1;
+                }
+            }
+        };
         const d = dst_raw orelse return;
         const s = src_data orelse return;
         const Header = extern struct { lpVtbl: usize, tag: res.ResourceTag };
@@ -1172,34 +1202,59 @@ pub const Context = extern struct {
             t.gpu_dirty = true;
             t.cpu_stale = false;
         } else if (hdr.tag == .texture3d) {
-            if (dst_sub != 0) return;
             const t3: *res.Texture3D = @ptrCast(@alignCast(d));
+            if (prof_on) {
+                if (self.parent_device) |dev| {
+                    if (dev.gpu_dev) |gp| {
+                        const gpu: *executor.GpuDevice = @ptrCast(@alignCast(gp));
+                        gpu.prof_tex3d_upd += 1;
+                        if (gpu.prof_tex3d_upd <= 16) {
+                            const bx = if (dst_box) |b| b.* else d3d.D3D11_BOX{ .left = 0, .top = 0, .front = 0, .right = t3.desc.Width, .bottom = t3.desc.Height, .back = t3.desc.Depth };
+                            trace.logAlways("bitters-tex3d-upd #{d}: sub={d} {d}x{d}x{d} fmt={d} box=({d},{d},{d})-({d},{d},{d}) rp={d} dp={d}\n", .{
+                                gpu.prof_tex3d_upd, dst_sub, t3.desc.Width, t3.desc.Height, t3.desc.Depth, @intFromEnum(t3.desc.Format),
+                                bx.left, bx.top, bx.front, bx.right, bx.bottom, bx.back, src_row_pitch, src_depth_pitch,
+                            });
+                        }
+                    }
+                }
+            }
+            if (dst_sub != 0) return;
             const src: [*]const u8 = @ptrCast(s);
             const dst = t3.slice();
             const full_layout = d3d.formatRowPitchAndRows(t3.desc.Format, t3.desc.Width, t3.desc.Height);
             const pitch: usize = t3.row_pitch;
             const slice_bytes: usize = t3.depth_pitch;
             if (pitch == 0 or slice_bytes == 0 or dst.len == 0) return;
-            const sp: usize = if (src_row_pitch > 0) src_row_pitch else pitch;
-            const sdp: usize = if (src_depth_pitch > 0) src_depth_pitch else sp * full_layout.row_count;
-            const copy_w = @min(pitch, sp);
+            const bdim: u32 = full_layout.block_dim;
+            const x0: u32 = if (dst_box) |box| @min(box.left, t3.desc.Width) else 0;
+            const y0: u32 = if (dst_box) |box| @min(box.top, t3.desc.Height) else 0;
             const z0: u32 = if (dst_box) |box| @min(box.front, t3.desc.Depth) else 0;
+            const x1: u32 = if (dst_box) |box| @min(box.right, t3.desc.Width) else t3.desc.Width;
+            const y1: u32 = if (dst_box) |box| @min(box.bottom, t3.desc.Height) else t3.desc.Height;
             const z1: u32 = if (dst_box) |box| @min(box.back, t3.desc.Depth) else t3.desc.Depth;
-            if (z1 <= z0) return;
-            const rows: usize = if (dst_box) |box| blk: {
-                const y0 = @min(box.top, t3.desc.Height);
-                const y1 = @min(box.bottom, t3.desc.Height);
-                if (y1 <= y0) break :blk 0;
-                break :blk d3d.formatRowPitchAndRows(t3.desc.Format, t3.desc.Width, y1 - y0).row_count;
-            } else full_layout.row_count;
+            if (x1 <= x0 or y1 <= y0 or z1 <= z0) return;
+            const box_layout = d3d.formatRowPitchAndRows(t3.desc.Format, x1 - x0, y1 - y0);
+            const x_off_bytes: usize = if (bdim > 1)
+                (@as(usize, x0 / bdim)) * d3d.formatBlockBytes(t3.desc.Format)
+            else
+                @as(usize, x0) * d3d.formatBytesPerPixel(t3.desc.Format);
+            const y_off_rows: usize = y0 / bdim;
+            if (x_off_bytes >= pitch) return;
+            const sp: usize = if (src_row_pitch > 0) src_row_pitch else box_layout.row_pitch;
+            const sdp: usize = if (src_depth_pitch > 0) src_depth_pitch else sp * box_layout.row_count;
+            const copy_w = @min(@min(box_layout.row_pitch, sp), pitch - x_off_bytes);
+            const max_rows = @min(box_layout.row_count, full_layout.row_count -| y_off_rows);
             for (0..(z1 - z0)) |dz| {
-                for (0..rows) |y| {
-                    const dst_off = (z0 + dz) * slice_bytes + y * pitch;
+                for (0..max_rows) |y| {
+                    const dst_off = (z0 + dz) * slice_bytes + (y_off_rows + y) * pitch + x_off_bytes;
                     if (dst_off + copy_w <= dst.len) {
                         @memcpy(dst[dst_off .. dst_off + copy_w], src[dz * sdp + y * sp ..][0..copy_w]);
                     }
                 }
             }
+            t3.has_contents = true;
+            t3.gpu_dirty = true;
+            t3.cpu_stale = false;
         }
     }
     fn copyResource(self_raw: *anyopaque, dst_raw: ?*anyopaque, src_raw: ?*anyopaque) callconv(win_cc) void {
@@ -1740,6 +1795,17 @@ pub const Context = extern struct {
     }
     fn getData(self_raw: *anyopaque, async_raw: ?*anyopaque, data_raw: ?*anyopaque, data_size: u32, flags: u32) callconv(win_cc) i32 {
         const self = fromOpaque(self_raw);
+        const prof_on = trace.profileEnabled();
+        const t_q0 = if (prof_on) trace.nowTicks() else 0;
+        defer if (prof_on) {
+            if (self.parent_device) |dev| {
+                if (dev.gpu_dev) |gp| {
+                    const gpu: *executor.GpuDevice = @ptrCast(@alignCast(gp));
+                    gpu.prof_getdata_ticks += trace.nowTicks() - t_q0;
+                    gpu.prof_getdata_calls += 1;
+                }
+            }
+        };
         const dst_ptr = data_raw orelse return HResult.S_OK;
         if (data_size == 0) return HResult.S_OK;
         const dst: [*]u8 = @ptrCast(dst_ptr);
@@ -2758,8 +2824,23 @@ pub const Device = extern struct {
         if (out) |o| o.* = null;
         return HResult.E_NOTIMPL;
     }
+    fn formatSupportMask(fmt: dxgi.DXGI_FORMAT) u32 {
+        if (dxgi.toVkFormat(fmt) == .undefined) return 0;
+        // Base D3D11_FORMAT_SUPPORT bits 0..24 (including BACK_BUFFER_CAST) plus SHADER_GATHER_COMPARISON (bit 26).
+        // Add TYPED_UNORDERED_ACCESS_VIEW (bit 25 = 0x0200_0000) only for D3D11 UAV-capable formats.
+        var mask: u32 = 0x05FF_FFFF;
+        if (dxgi.supportsTypedUav(fmt)) {
+            mask |= 0x0200_0000;
+        }
+        return mask;
+    }
+    fn formatSupport2Mask(fmt: dxgi.DXGI_FORMAT) u32 {
+        if (dxgi.toVkFormat(fmt) == .undefined) return 0;
+        // D3D11_FORMAT_SUPPORT2: UAV atomic + typed load/store bits (0..7) apply only to UAV-capable formats.
+        return if (dxgi.supportsTypedUav(fmt)) 0x0000_07FF else 0x0000_0700;
+    }
     fn checkFormatSupport(_: *anyopaque, fmt: dxgi.DXGI_FORMAT, out: *u32) callconv(win_cc) i32 {
-        out.* = if (dxgi.toVkFormat(fmt) != .undefined) 0x00FF_FFFF else 0;
+        out.* = formatSupportMask(fmt);
         return HResult.S_OK;
     }
     fn checkMsaa(_: *anyopaque, _: dxgi.DXGI_FORMAT, sample_count: u32, out: *u32) callconv(win_cc) i32 {
@@ -2787,7 +2868,7 @@ pub const Device = extern struct {
                 if (data_size < 8) return HResult.E_INVALIDARG;
                 const in_fmt_raw = std.mem.readInt(u32, buf[0..4], .little);
                 const in_fmt: dxgi.DXGI_FORMAT = @enumFromInt(in_fmt_raw);
-                const sup: u32 = if (dxgi.toVkFormat(in_fmt) != .undefined) 0x00FF_FFFF else 0;
+                const sup: u32 = formatSupportMask(in_fmt);
                 std.mem.writeInt(u32, buf[4..8], sup, .little);
                 return HResult.S_OK;
             },
@@ -2795,7 +2876,7 @@ pub const Device = extern struct {
                 if (data_size < 8) return HResult.E_INVALIDARG;
                 const in_fmt_raw = std.mem.readInt(u32, buf[0..4], .little);
                 const in_fmt: dxgi.DXGI_FORMAT = @enumFromInt(in_fmt_raw);
-                const sup2: u32 = if (dxgi.toVkFormat(in_fmt) != .undefined) 0x0000_07FF else 0;
+                const sup2: u32 = formatSupport2Mask(in_fmt);
                 std.mem.writeInt(u32, buf[4..8], sup2, .little);
                 return HResult.S_OK;
             },

@@ -249,6 +249,9 @@ pub const GlslStd450 = struct {
     pub const u_max: u32 = 41;
     pub const s_max: u32 = 42;
     pub const f_clamp: u32 = 43;
+    pub const n_min: u32 = 79;
+    pub const n_max: u32 = 80;
+    pub const n_clamp: u32 = 81;
     pub const fma: u32 = 50;
     pub const pack_half_2x16: u32 = 58;
     pub const unpack_half_2x16: u32 = 62;
@@ -910,6 +913,9 @@ pub fn emitSpirvWithOptions(allocator: std.mem.Allocator, ir_mod: *const ir.IrMo
                     try em.emitDecorate(var_id, Decoration.built_in, &.{BuiltIn.primitive_id});
                 } else {
                     try em.emitDecorate(var_id, Decoration.location, &.{io.location});
+                    if (ir_mod.stage == .fragment and io.direction == .input) {
+                        try em.emitDecorate(var_id, Decoration.flat, &.{});
+                    }
                 }
             },
             .sample_mask, .frag_color, .none => {
@@ -1568,7 +1574,7 @@ pub fn emitSpirvWithOptions(allocator: std.mem.Allocator, ir_mod: *const ir.IrMo
                         levels = try em.getConstU32(0);
                     } else {
                         const size_u = switch (br.kind) {
-                            .sampled_image_3d, .sampled_image_2d_array => blk_s3: {
+                            .sampled_image_3d, .sampled_image_2d_array, .sampled_image_cube_array => blk_s3: {
                                 const s3 = em.allocId();
                                 try em.emitInst(&em.sec_func, .image_query_size_lod, &.{
                                     em.ty_vec3u, s3, img_val, val_ids[ri.mip_level],
@@ -1590,7 +1596,7 @@ pub fn emitSpirvWithOptions(allocator: std.mem.Allocator, ir_mod: *const ir.IrMo
                         try em.emitInst(&em.sec_func, .composite_extract, &.{ em.ty_u32, w_u, size_u, 0 });
                         h_u = em.allocId();
                         try em.emitInst(&em.sec_func, .composite_extract, &.{ em.ty_u32, h_u, size_u, 1 });
-                        d_u = if (br.kind == .sampled_image_3d or br.kind == .sampled_image_2d_array) blk_du: {
+                        d_u = if (br.kind == .sampled_image_3d or br.kind == .sampled_image_2d_array or br.kind == .sampled_image_cube_array) blk_du: {
                             const du = em.allocId();
                             try em.emitInst(&em.sec_func, .composite_extract, &.{ em.ty_u32, du, size_u, 2 });
                             break :blk_du du;
@@ -2298,14 +2304,14 @@ pub fn emitSpirvWithOptions(allocator: std.mem.Allocator, ir_mod: *const ir.IrMo
                 .fmin => |b| {
                     const res = em.allocId();
                     try em.emitInst(&em.sec_func, .ext_inst, &.{
-                        em.ty_vec4f, res, em.glsl_ext_id, GlslStd450.f_min, val_ids[b.lhs], val_ids[b.rhs],
+                        em.ty_vec4f, res, em.glsl_ext_id, GlslStd450.n_min, val_ids[b.lhs], val_ids[b.rhs],
                     });
                     val_ids[vid] = res;
                 },
                 .fmax => |b| {
                     const res = em.allocId();
                     try em.emitInst(&em.sec_func, .ext_inst, &.{
-                        em.ty_vec4f, res, em.glsl_ext_id, GlslStd450.f_max, val_ids[b.lhs], val_ids[b.rhs],
+                        em.ty_vec4f, res, em.glsl_ext_id, GlslStd450.n_max, val_ids[b.lhs], val_ids[b.rhs],
                     });
                     val_ids[vid] = res;
                 },
@@ -2326,7 +2332,7 @@ pub fn emitSpirvWithOptions(allocator: std.mem.Allocator, ir_mod: *const ir.IrMo
                     const c1 = try em.getConstVec4f(.{ 1.0, 1.0, 1.0, 1.0 });
                     const res = em.allocId();
                     try em.emitInst(&em.sec_func, .ext_inst, &.{
-                        em.ty_vec4f, res, em.glsl_ext_id, GlslStd450.f_clamp, val_ids[v], c0, c1,
+                        em.ty_vec4f, res, em.glsl_ext_id, GlslStd450.n_clamp, val_ids[v], c0, c1,
                     });
                     val_ids[vid] = res;
                 },

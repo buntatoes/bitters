@@ -189,10 +189,10 @@ pub const Buffer = extern struct {
     data_len: usize = 0,
 
     pub fn create(desc: d3d.D3D11_BUFFER_DESC, init_data: ?*const d3d.D3D11_SUBRESOURCE_DATA) ?*Buffer {
-        const self = std.heap.page_allocator.create(Buffer) catch return null;
+        const self = abi.heapAllocator().create(Buffer) catch return null;
         const size: usize = @max(desc.ByteWidth, 1);
-        const mem = std.heap.page_allocator.alloc(u8, size) catch {
-            std.heap.page_allocator.destroy(self);
+        const mem = abi.heapAllocator().alloc(u8, size) catch {
+            abi.heapAllocator().destroy(self);
             return null;
         };
         @memset(mem, 0);
@@ -247,8 +247,8 @@ pub const Buffer = extern struct {
         const rem = self.refs.release();
         if (rem == 0) {
             if (g_buffer_release_hook) |hook| hook(self);
-            if (self.data_ptr) |p| std.heap.page_allocator.free(p[0..self.data_len]);
-            std.heap.page_allocator.destroy(self);
+            if (self.data_ptr) |p| abi.heapAllocator().free(p[0..self.data_len]);
+            abi.heapAllocator().destroy(self);
         }
         return rem;
     }
@@ -351,7 +351,7 @@ pub const Texture2D = extern struct {
     rb_pending: bool = false,
 
     pub fn create(desc_in: d3d.D3D11_TEXTURE2D_DESC, init_data: ?*const d3d.D3D11_SUBRESOURCE_DATA) ?*Texture2D {
-        const self = std.heap.page_allocator.create(Texture2D) catch return null;
+        const self = abi.heapAllocator().create(Texture2D) catch return null;
         var desc = desc_in;
         if (desc.Width == 0) desc.Width = 1;
         if (desc.Height == 0) desc.Height = 1;
@@ -394,8 +394,8 @@ pub const Texture2D = extern struct {
             }
         }
 
-        const mem = std.heap.page_allocator.alloc(u8, total_size) catch {
-            std.heap.page_allocator.destroy(self);
+        const mem = abi.heapAllocator().alloc(u8, total_size) catch {
+            abi.heapAllocator().destroy(self);
             return null;
         };
         @memset(mem, 0);
@@ -483,12 +483,12 @@ pub const Texture2D = extern struct {
             }
         }
         if (acc == 0) return false;
-        const new_mem = std.heap.page_allocator.alloc(u8, acc) catch return false;
+        const new_mem = abi.heapAllocator().alloc(u8, acc) catch return false;
         @memset(new_mem, 0);
         if (self.data_ptr) |old_p| {
             const copy_n = @min(self.data_len, new_mem.len);
             if (copy_n > 0) @memcpy(new_mem[0..copy_n], old_p[0..copy_n]);
-            std.heap.page_allocator.free(old_p[0..self.data_len]);
+            abi.heapAllocator().free(old_p[0..self.data_len]);
         }
         self.data_ptr = new_mem.ptr;
         self.data_len = new_mem.len;
@@ -567,8 +567,8 @@ pub const Texture2D = extern struct {
         const rem = self.refs.release();
         if (rem == 0) {
             if (g_tex_release_hook) |hook| hook(self);
-            if (self.data_ptr) |p| std.heap.page_allocator.free(p[0..self.data_len]);
-            std.heap.page_allocator.destroy(self);
+            if (self.data_ptr) |p| abi.heapAllocator().free(p[0..self.data_len]);
+            abi.heapAllocator().destroy(self);
         }
         return rem;
     }
@@ -634,7 +634,7 @@ pub const Texture3D = extern struct {
     data_len: usize = 0,
 
     pub fn create(desc_in: d3d.D3D11_TEXTURE3D_DESC, init_data: ?*const d3d.D3D11_SUBRESOURCE_DATA) ?*Texture3D {
-        const self = std.heap.page_allocator.create(Texture3D) catch return null;
+        const self = abi.heapAllocator().create(Texture3D) catch return null;
         var desc = desc_in;
         if (desc.Width == 0) desc.Width = 1;
         if (desc.Height == 0) desc.Height = 1;
@@ -651,8 +651,8 @@ pub const Texture3D = extern struct {
         const rows: usize = layout.row_count;
         const slice_bytes: usize = pitch * rows;
         const total_size: usize = @max(slice_bytes * desc.Depth, 1);
-        const mem = std.heap.page_allocator.alloc(u8, total_size) catch {
-            std.heap.page_allocator.destroy(self);
+        const mem = abi.heapAllocator().alloc(u8, total_size) catch {
+            abi.heapAllocator().destroy(self);
             return null;
         };
         @memset(mem, 0);
@@ -712,8 +712,8 @@ pub const Texture3D = extern struct {
         const self = fromOpaque(self_raw);
         const n = self.refs.release();
         if (n == 0) {
-            if (self.data_ptr) |p| std.heap.page_allocator.free(p[0..self.data_len]);
-            std.heap.page_allocator.destroy(self);
+            if (self.data_ptr) |p| abi.heapAllocator().free(p[0..self.data_len]);
+            abi.heapAllocator().destroy(self);
         }
         return n;
     }
@@ -781,7 +781,7 @@ pub const View = extern struct {
     vk_buf_view_fmt: vk.Format = .undefined,
 
     pub fn create(kind: ViewKind, resource_raw: ?*anyopaque) ?*View {
-        const self = std.heap.page_allocator.create(View) catch return null;
+        const self = abi.heapAllocator().create(View) catch return null;
         const res: ?*abi.IUnknown = if (resource_raw) |r| @ptrCast(@alignCast(r)) else null;
         if (res) |u| _ = u.lpVtbl.AddRef(u);
         self.* = .{ .kind = kind, .resource = res };
@@ -854,7 +854,7 @@ pub const View = extern struct {
         const rem = self.refs.release();
         if (rem == 0) {
             if (self.resource) |u| _ = u.lpVtbl.Release(u);
-            std.heap.page_allocator.destroy(self);
+            abi.heapAllocator().destroy(self);
         }
         return rem;
     }
@@ -905,6 +905,8 @@ const view_vtbl = ID3D11ViewVtbl{
 
 pub const ShaderKind = enum(u8) { vertex, pixel, compute, geometry, hull, domain };
 
+var g_spv_dump_seq: std.atomic.Value(u32) = std.atomic.Value(u32).init(0);
+
 /// Compiled shader object storing the original DXBC bytecode, BLAKE3 key, compiled SPIR-V 1.6 words, and Vulkan handle.
 pub const Shader = extern struct {
     lpVtbl: *const ID3D11DeviceChildVtbl = &shader_vtbl,
@@ -920,9 +922,9 @@ pub const Shader = extern struct {
     vk_module: vk.ShaderModule = vk.NULL_HANDLE,
 
     pub fn create(kind: ShaderKind, bytecode: []const u8) ?*Shader {
-        const self = std.heap.page_allocator.create(Shader) catch return null;
-        const copy = std.heap.page_allocator.alloc(u8, bytecode.len) catch {
-            std.heap.page_allocator.destroy(self);
+        const self = abi.heapAllocator().create(Shader) catch return null;
+        const copy = abi.heapAllocator().alloc(u8, bytecode.len) catch {
+            abi.heapAllocator().destroy(self);
             return null;
         };
         @memcpy(copy, bytecode);
@@ -935,22 +937,35 @@ pub const Shader = extern struct {
         var refl_len: usize = 0;
         const compilable_stage = (kind == .vertex or kind == .pixel or kind == .compute or kind == .geometry);
         if (compilable_stage and bytecode.len >= 32 and std.mem.eql(u8, bytecode[0..4], "DXBC")) {
-            if (shader_compiler.compileDxbcWithReflection(std.heap.page_allocator, bytecode, .{})) |compiled| {
+            if (shader_compiler.compileDxbcWithReflection(abi.heapAllocator(), bytecode, .{})) |compiled| {
                 spv_ptr = compiled.words.ptr;
                 spv_len = compiled.words.len;
                 refl_ptr = if (compiled.bindings.len > 0) compiled.bindings.ptr else null;
                 refl_len = compiled.bindings.len;
+                if (trace.dumpSpvDir()) |dir| {
+                    const seq = g_spv_dump_seq.fetchAdd(1, .monotonic);
+                    var spv_path: [320]u8 = undefined;
+                    if (std.fmt.bufPrint(spv_path[0 .. spv_path.len - 1], "{s}/{d:0>4}_{s}.spv", .{ dir, seq, @tagName(kind) })) |s| {
+                        spv_path[s.len] = 0;
+                        trace.writeFileBytes(@ptrCast(&spv_path), &.{}, std.mem.sliceAsBytes(compiled.words));
+                    } else |_| {}
+                    var dxbc_path: [320]u8 = undefined;
+                    if (std.fmt.bufPrint(dxbc_path[0 .. dxbc_path.len - 1], "{s}/{d:0>4}_{s}.dxbc", .{ dir, seq, @tagName(kind) })) |s| {
+                        dxbc_path[s.len] = 0;
+                        trace.writeFileBytes(@ptrCast(&dxbc_path), &.{}, bytecode);
+                    } else |_| {}
+                }
                 trace.log("bitters-shader: ok kind={s} len={d} spv_words={d}\n", .{ @tagName(kind), bytecode.len, compiled.words.len });
             } else |err| {
                 if (trace.enabled()) {
                     var stage_name: []const u8 = "dxbc";
-                    if (shader_compiler.dxbc.decodeModule(std.heap.page_allocator, bytecode)) |decoded_val| {
+                    if (shader_compiler.dxbc.decodeModule(abi.heapAllocator(), bytecode)) |decoded_val| {
                         var decoded = decoded_val;
-                        defer decoded.deinit(std.heap.page_allocator);
+                        defer decoded.deinit(abi.heapAllocator());
                         stage_name = "ir";
-                        if (shader_compiler.ir.lowerDxbcToIr(std.heap.page_allocator, &decoded)) |ir_val| {
+                        if (shader_compiler.ir.lowerDxbcToIr(abi.heapAllocator(), &decoded)) |ir_val| {
                             var ir_mod = ir_val;
-                            defer ir_mod.deinit(std.heap.page_allocator);
+                            defer ir_mod.deinit(abi.heapAllocator());
                             stage_name = "opt/spirv";
                         } else |_| {}
                     } else |_| {}
@@ -1017,10 +1032,10 @@ pub const Shader = extern struct {
         const self = fromOpaque(self_raw);
         const rem = self.refs.release();
         if (rem == 0) {
-            if (self.spirv_ptr) |p| std.heap.page_allocator.free(p[0..self.spirv_word_count]);
-            if (self.bindings_ptr) |p| std.heap.page_allocator.free(p[0..self.bindings_len]);
-            if (self.bytecode_ptr) |p| std.heap.page_allocator.free(p[0..self.bytecode_len]);
-            std.heap.page_allocator.destroy(self);
+            if (self.spirv_ptr) |p| abi.heapAllocator().free(p[0..self.spirv_word_count]);
+            if (self.bindings_ptr) |p| abi.heapAllocator().free(p[0..self.bindings_len]);
+            if (self.bytecode_ptr) |p| abi.heapAllocator().free(p[0..self.bytecode_len]);
+            abi.heapAllocator().destroy(self);
         }
         return rem;
     }
@@ -1074,7 +1089,7 @@ pub const StateObject = extern struct {
     vk_sampler: vk.Sampler = vk.NULL_HANDLE,
 
     pub fn create(kind: StateKind, state_hash: u64, element_count: u32) ?*StateObject {
-        const self = std.heap.page_allocator.create(StateObject) catch return null;
+        const self = abi.heapAllocator().create(StateObject) catch return null;
         self.* = .{
             .kind = kind,
             .state_hash = state_hash,
@@ -1095,12 +1110,12 @@ pub const StateObject = extern struct {
         // Parse ISGN from shader bytecode when supplied so every (SemanticName, SemanticIndex)
         // maps to its exact DXBC input register (`v#` -> Vulkan `location`).
         var parsed_sigs: ?[]shader_compiler.dxbc.SignatureElement = null;
-        defer if (parsed_sigs) |s| std.heap.page_allocator.free(s);
+        defer if (parsed_sigs) |s| abi.heapAllocator().free(s);
         if (sig_bytecode) |bc| {
             if (bc.len >= 32 and std.mem.eql(u8, bc[0..4], "DXBC")) {
                 if (shader_compiler.dxbc.DxbcContainer.parse(bc)) |cont| {
                     if (cont.inputSignatureChunk()) |isgn| {
-                        if (shader_compiler.dxbc.parseSignatureChunk(std.heap.page_allocator, isgn)) |sigs| {
+                        if (shader_compiler.dxbc.parseSignatureChunk(abi.heapAllocator(), isgn)) |sigs| {
                             parsed_sigs = sigs;
                         } else |_| {}
                     }
@@ -1179,7 +1194,7 @@ pub const StateObject = extern struct {
     pub fn release(self_raw: *anyopaque) callconv(win_cc) u32 {
         const self = fromOpaque(self_raw);
         const rem = self.refs.release();
-        if (rem == 0) std.heap.page_allocator.destroy(self);
+        if (rem == 0) abi.heapAllocator().destroy(self);
         return rem;
     }
     fn getDevice(_: *anyopaque, out: *?*anyopaque) callconv(win_cc) void {
@@ -1247,12 +1262,14 @@ pub const QueryObject = extern struct {
     occ_epoch: u64 = 0,
     occ_result: u64 = 1,
     occ_pool_idx: u32 = 0,
+    occ_poll_count: u16 = 0,
+    occ_slot_idx: u8 = 0,
     occ_has_result: bool = false,
     occ_started: bool = false,
     occ_overflow: bool = false,
 
     pub fn create(desc: D3D11_QUERY_DESC, device_raw: ?*anyopaque) ?*QueryObject {
-        const self = std.heap.page_allocator.create(QueryObject) catch return null;
+        const self = abi.heapAllocator().create(QueryObject) catch return null;
         self.* = .{
             .desc = desc,
             .device_raw = device_raw,
@@ -1290,7 +1307,7 @@ pub const QueryObject = extern struct {
     pub fn release(self_raw: *anyopaque) callconv(win_cc) u32 {
         const self = fromOpaque(self_raw);
         const rem = self.refs.release();
-        if (rem == 0) std.heap.page_allocator.destroy(self);
+        if (rem == 0) abi.heapAllocator().destroy(self);
         return rem;
     }
     fn getDevice(self_raw: *anyopaque, out: *?*anyopaque) callconv(win_cc) void {

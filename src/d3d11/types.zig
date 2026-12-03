@@ -319,8 +319,8 @@ pub fn formatBytesPerPixel(fmt: dxgi.DXGI_FORMAT) u32 {
     return switch (fmt) {
         .R32G32B32A32_FLOAT, .R32G32B32A32_UINT, .R32G32B32A32_SINT, .R32G32B32A32_TYPELESS => 16,
         .R32G32B32_FLOAT, .R32G32B32_UINT, .R32G32B32_SINT, .R32G32B32_TYPELESS => 12,
-        .R16G16B16A16_FLOAT, .R16G16B16A16_UNORM, .R16G16B16A16_UINT, .R16G16B16A16_SNORM, .R16G16B16A16_SINT, .R32G32_FLOAT, .R32G32_UINT, .R32G32_SINT, .D32_FLOAT_S8X24_UINT, .R32G8X24_TYPELESS => 8,
-        .R16_FLOAT, .R16_UNORM, .R16_UINT, .R16_SNORM, .R16_SINT, .D16_UNORM, .R8G8_UNORM, .B5G6R5_UNORM, .B5G5R5A1_UNORM => 2,
+        .R16G16B16A16_TYPELESS, .R16G16B16A16_FLOAT, .R16G16B16A16_UNORM, .R16G16B16A16_UINT, .R16G16B16A16_SNORM, .R16G16B16A16_SINT, .R32G32_TYPELESS, .R32G32_FLOAT, .R32G32_UINT, .R32G32_SINT, .D32_FLOAT_S8X24_UINT, .R32G8X24_TYPELESS, .R32_FLOAT_X8X24_TYPELESS, .X32_TYPELESS_G8X24_UINT => 8,
+        .R16_TYPELESS, .R16_FLOAT, .R16_UNORM, .R16_UINT, .R16_SNORM, .R16_SINT, .D16_UNORM, .R8G8_TYPELESS, .R8G8_UNORM, .R8G8_UINT, .R8G8_SNORM, .R8G8_SINT, .B5G6R5_UNORM, .B5G5R5A1_UNORM => 2,
         .R8_UNORM, .R8_TYPELESS, .R8_UINT, .R8_SNORM, .R8_SINT, .A8_UNORM => 1,
         else => 4,
     };
@@ -331,4 +331,14 @@ test "D3D11 ABI struct sizes and format BPP" {
     try std.testing.expectEqual(@as(usize, 24), @sizeOf(D3D11_BUFFER_DESC));
     try std.testing.expectEqual(@as(u32, 4), formatBytesPerPixel(.R8G8B8A8_UNORM));
     try std.testing.expectEqual(@as(u32, 16), formatBytesPerPixel(.R32G32B32A32_FLOAT));
+    // Typeless and 16-bit/64-bit formats used by UE4 cubemaps, shadow maps, and LUTs
+    try std.testing.expectEqual(@as(u32, 8), formatBytesPerPixel(.R16G16B16A16_TYPELESS));
+    try std.testing.expectEqual(@as(u32, 8), formatBytesPerPixel(.R32G32_TYPELESS));
+    try std.testing.expectEqual(@as(u32, 8), formatBytesPerPixel(.R32_FLOAT_X8X24_TYPELESS));
+    try std.testing.expectEqual(@as(u32, 8), formatBytesPerPixel(.X32_TYPELESS_G8X24_UINT));
+    try std.testing.expectEqual(@as(u32, 2), formatBytesPerPixel(.R16_TYPELESS));
+    try std.testing.expectEqual(@as(u32, 2), formatBytesPerPixel(.R8G8_TYPELESS));
+    try std.testing.expectEqual(@as(u32, 2), formatBytesPerPixel(.R8G8_SNORM));
+    try std.testing.expectEqual(@as(u32, 2), formatBytesPerPixel(.R8G8_UINT));
+    try std.testing.expectEqual(@as(u32, 2), formatBytesPerPixel(.R8G8_SINT));
 }

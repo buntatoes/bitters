@@ -257,6 +257,67 @@ pub fn assertVtableCount(comptime Vtbl: type, comptime expected_slots: usize) vo
     }
 }
 
+/// Fast sub-page allocator backed by Win32 ProcessHeap (`HeapAlloc`/`HeapFree`) on Windows
+/// targets so small COM objects and D3D11 descriptors avoid `VirtualAlloc`/`VirtualFree`
+/// page-table churn and cross-core TLB shootdowns. Falls back to `page_allocator` on non-Windows
+/// targets or for allocations larger than 64 KiB / over-aligned beyond 16 bytes.
+pub fn heapAllocator() std.mem.Allocator {
+    if (builtin.os.tag != .windows) return std.heap.page_allocator;
+    const WinHeap = struct {
+        extern "kernel32" fn GetProcessHeap() callconv(.winapi) ?*anyopaque;
+        extern "kernel32" fn HeapAlloc(heap: ?*anyopaque, flags: u32, bytes: usize) callconv(.winapi) ?*anyopaque;
+        extern "kernel32" fn HeapFree(heap: ?*anyopaque, flags: u32, ptr: ?*anyopaque) callconv(.winapi) i32;
+
+        const max_heap_bytes: usize = 64 * 1024;
+        const max_heap_align: usize = if (@sizeOf(usize) == 8) 16 else 8;
+
+        fn useWinHeap(len: usize, alignment: std.mem.Alignment) bool {
+            return len <= max_heap_bytes and alignment.toByteUnits() <= max_heap_align;
+        }
+
+        fn alloc(_: *anyopaque, len: usize, alignment: std.mem.Alignment, ret_addr: usize) ?[*]u8 {
+            if (!useWinHeap(len, alignment)) {
+                return std.heap.page_allocator.rawAlloc(len, alignment, ret_addr);
+            }
+            const h = GetProcessHeap() orelse return std.heap.page_allocator.rawAlloc(len, alignment, ret_addr);
+            const p = HeapAlloc(h, 0, @max(len, 1)) orelse return null;
+            return @ptrCast(p);
+        }
+
+        fn resize(_: *anyopaque, memory: []u8, alignment: std.mem.Alignment, new_len: usize, ret_addr: usize) bool {
+            if (!useWinHeap(memory.len, alignment)) {
+                if (useWinHeap(new_len, alignment)) return false;
+                return std.heap.page_allocator.rawResize(memory, alignment, new_len, ret_addr);
+            }
+            return false;
+        }
+
+        fn remap(_: *anyopaque, memory: []u8, alignment: std.mem.Alignment, new_len: usize, ret_addr: usize) ?[*]u8 {
+            if (!useWinHeap(memory.len, alignment) and !useWinHeap(new_len, alignment)) {
+                return std.heap.page_allocator.rawRemap(memory, alignment, new_len, ret_addr);
+            }
+            return null;
+        }
+
+        fn free(_: *anyopaque, memory: []u8, alignment: std.mem.Alignment, ret_addr: usize) void {
+            if (!useWinHeap(memory.len, alignment)) {
+                std.heap.page_allocator.rawFree(memory, alignment, ret_addr);
+                return;
+            }
+            const h = GetProcessHeap() orelse return;
+            _ = HeapFree(h, 0, memory.ptr);
+        }
+
+        const vtable = std.mem.Allocator.VTable{
+            .alloc = alloc,
+            .resize = resize,
+            .remap = remap,
+            .free = free,
+        };
+    };
+    return .{ .ptr = undefined, .vtable = &WinHeap.vtable };
+}
+
 test "COM Guid layout, IID uniqueness, and ComRefCount lifecycle" {
     try std.testing.expectEqual(@as(usize, 16), @sizeOf(Guid));
     try std.testing.expect(IID.IUnknown.eql(IID.IUnknown));
