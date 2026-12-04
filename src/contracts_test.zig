@@ -4681,3 +4681,577 @@ test "contract: headless Vulkan compute imm_atomic_alloc/consume UAV hidden coun
     ctx.lpVtbl.Unmap(ctx, stg_obj, 0);
     _ = gpu;
 }
+
+test "contract: SPIR-V emits Invariant on VS BuiltIn Position and preserves PS interpolation qualifiers" {
+    const alloc = std.testing.allocator;
+
+    // 1. Vertex shader writing SV_Position -> must emit OpDecorate <pos_id> Invariant (18).
+    {
+        var vs_words: std.ArrayList(u32) = .empty;
+        defer vs_words.deinit(alloc);
+        {
+            const s = vs_words.items.len;
+            try vs_words.append(alloc, 0);
+            try dxbc.appendDstReg(&vs_words, alloc, .output, 0, 0xF);
+            try dxbc.appendSrcReg(&vs_words, alloc, .input, 0, dxbc.SWIZZLE_XYZW, false, false);
+            vs_words.items[s] = dxbc.encodeOpcodeToken(.mov, @intCast(vs_words.items.len - s), 0);
+        }
+        try vs_words.append(alloc, dxbc.encodeOpcodeToken(.ret, 1, 0));
+
+        const vs_ins = [_]dxbc.TestSigSpec{
+            .{ .semantic_name = "POSITION", .semantic_index = 0, .system_value_type = .undefined, .component_type = .float32, .register = 0, .mask = 0xF, .read_write_mask = 0xF },
+        };
+        const vs_outs = [_]dxbc.TestSigSpec{
+            .{ .semantic_name = "SV_Position", .semantic_index = 0, .system_value_type = .position, .component_type = .float32, .register = 0, .mask = 0xF, .read_write_mask = 0xF },
+        };
+        const vs_bc = try dxbc.buildTestDxbc(alloc, .vertex, 5, 0, &vs_ins, &vs_outs, vs_words.items);
+        defer alloc.free(vs_bc);
+
+        const compiled = try shader_compiler.compileDxbcWithReflection(alloc, vs_bc, .{});
+        defer alloc.free(compiled.words);
+        defer alloc.free(compiled.bindings);
+
+        var pos_var_id: u32 = 0;
+        var saw_invariant_on_pos = false;
+        var pc: usize = 5;
+        while (pc < compiled.words.len) {
+            const wc: usize = compiled.words[pc] >> 16;
+            const op: u32 = compiled.words[pc] & 0xFFFF;
+            if (wc == 0 or pc + wc > compiled.words.len) break;
+            if (op == @intFromEnum(spirv.SpvOp.decorate) and wc >= 4 and
+                compiled.words[pc + 2] == spirv.Decoration.built_in and
+                compiled.words[pc + 3] == spirv.BuiltIn.position)
+            {
+                pos_var_id = compiled.words[pc + 1];
+            }
+            pc += wc;
+        }
+        try std.testing.expect(pos_var_id != 0);
+        pc = 5;
+        while (pc < compiled.words.len) {
+            const wc: usize = compiled.words[pc] >> 16;
+            const op: u32 = compiled.words[pc] & 0xFFFF;
+            if (wc == 0 or pc + wc > compiled.words.len) break;
+            if (op == @intFromEnum(spirv.SpvOp.decorate) and wc >= 3 and
+                compiled.words[pc + 1] == pos_var_id and
+                compiled.words[pc + 2] == spirv.Decoration.invariant)
+            {
+                saw_invariant_on_pos = true;
+            }
+            pc += wc;
+        }
+        try std.testing.expect(saw_invariant_on_pos);
+    }
+
+    // 2. Pixel shader with dcl_input_ps constant, linear_noperspective, linear_centroid.
+    {
+        var ps_words: std.ArrayList(u32) = .empty;
+        defer ps_words.deinit(alloc);
+        {
+            const s = ps_words.items.len;
+            try ps_words.append(alloc, 0);
+            try dxbc.appendDstReg(&ps_words, alloc, .input, 0, 0xF);
+            ps_words.items[s] = dxbc.encodeOpcodeToken(.dcl_input_ps, @intCast(ps_words.items.len - s), @intFromEnum(dxbc.InterpolationMode.constant));
+        }
+        {
+            const s = ps_words.items.len;
+            try ps_words.append(alloc, 0);
+            try dxbc.appendDstReg(&ps_words, alloc, .input, 1, 0xF);
+            ps_words.items[s] = dxbc.encodeOpcodeToken(.dcl_input_ps, @intCast(ps_words.items.len - s), @intFromEnum(dxbc.InterpolationMode.linear_noperspective));
+        }
+        {
+            const s = ps_words.items.len;
+            try ps_words.append(alloc, 0);
+            try dxbc.appendDstReg(&ps_words, alloc, .input, 2, 0xF);
+            ps_words.items[s] = dxbc.encodeOpcodeToken(.dcl_input_ps, @intCast(ps_words.items.len - s), @intFromEnum(dxbc.InterpolationMode.linear_centroid));
+        }
+        {
+            const s = ps_words.items.len;
+            try ps_words.append(alloc, 0);
+            try dxbc.appendDstReg(&ps_words, alloc, .output, 0, 0xF);
+            try dxbc.appendSrcReg(&ps_words, alloc, .input, 0, dxbc.SWIZZLE_XYZW, false, false);
+            ps_words.items[s] = dxbc.encodeOpcodeToken(.mov, @intCast(ps_words.items.len - s), 0);
+        }
+        try ps_words.append(alloc, dxbc.encodeOpcodeToken(.ret, 1, 0));
+
+        const ps_ins = [_]dxbc.TestSigSpec{
+            .{ .semantic_name = "TEXCOORD", .semantic_index = 0, .system_value_type = .undefined, .component_type = .float32, .register = 0, .mask = 0xF, .read_write_mask = 0xF },
+            .{ .semantic_name = "TEXCOORD", .semantic_index = 1, .system_value_type = .undefined, .component_type = .float32, .register = 1, .mask = 0xF, .read_write_mask = 0xF },
+            .{ .semantic_name = "TEXCOORD", .semantic_index = 2, .system_value_type = .undefined, .component_type = .float32, .register = 2, .mask = 0xF, .read_write_mask = 0xF },
+        };
+        const ps_outs = [_]dxbc.TestSigSpec{
+            .{ .semantic_name = "SV_Target", .semantic_index = 0, .system_value_type = .target, .component_type = .float32, .register = 0, .mask = 0xF, .read_write_mask = 0xF },
+        };
+        const ps_bc = try dxbc.buildTestDxbc(alloc, .pixel, 5, 0, &ps_ins, &ps_outs, ps_words.items);
+        defer alloc.free(ps_bc);
+
+        const compiled = try shader_compiler.compileDxbcWithReflection(alloc, ps_bc, .{});
+        defer alloc.free(compiled.words);
+        defer alloc.free(compiled.bindings);
+
+        var saw_flat = false;
+        var saw_nopersp = false;
+        var saw_centroid = false;
+        var pc: usize = 5;
+        while (pc < compiled.words.len) {
+            const wc: usize = compiled.words[pc] >> 16;
+            const op: u32 = compiled.words[pc] & 0xFFFF;
+            if (wc == 0 or pc + wc > compiled.words.len) break;
+            if (op == @intFromEnum(spirv.SpvOp.decorate) and wc >= 3) {
+                if (compiled.words[pc + 2] == spirv.Decoration.flat) saw_flat = true;
+                if (compiled.words[pc + 2] == spirv.Decoration.no_perspective) saw_nopersp = true;
+                if (compiled.words[pc + 2] == spirv.Decoration.centroid) saw_centroid = true;
+            }
+            pc += wc;
+        }
+        try std.testing.expect(saw_flat);
+        try std.testing.expect(saw_nopersp);
+        try std.testing.expect(saw_centroid);
+    }
+}
+
+test "contract: headless Vulkan multi-mip RTV clear isolation, ResolveSubresource subresource routing, and CopySubresourceRegion CB/VB RAW barrier pixel readback" {
+    const alloc = std.testing.allocator;
+    var dev_raw: ?*anyopaque = null;
+    var ctx_raw: ?*anyopaque = null;
+    try std.testing.expectEqual(abi.HResult.S_OK, d3d11_dev.createDeviceCommon(0, null, 0, &dev_raw, null, &ctx_raw));
+    const dev: *d3d11_dev.Device = @ptrCast(@alignCast(dev_raw.?));
+    const ctx: *d3d11_dev.Context = @ptrCast(@alignCast(ctx_raw.?));
+    defer _ = dev.lpVtbl.Release(dev);
+    defer _ = ctx.lpVtbl.Release(ctx);
+    _ = dev.ensureGpuDevice() orelse return error.SkipZigTest;
+
+    // 1. Multi-mip ClearRenderTargetView must only clear the targeted mip slice.
+    const mip_desc = d3d.D3D11_TEXTURE2D_DESC{
+        .Width = 16,
+        .Height = 16,
+        .MipLevels = 2,
+        .ArraySize = 1,
+        .Format = .R8G8B8A8_UNORM,
+        .BindFlags = d3d.D3D11_BIND_FLAG.RENDER_TARGET | d3d.D3D11_BIND_FLAG.SHADER_RESOURCE,
+    };
+    var mip_tex_raw: ?*anyopaque = null;
+    try std.testing.expectEqual(abi.HResult.S_OK, dev.lpVtbl.CreateTexture2D(dev, &mip_desc, null, &mip_tex_raw));
+    const mip_tex: *d3d11_res.Texture2D = @ptrCast(@alignCast(mip_tex_raw.?));
+    defer _ = mip_tex.lpVtbl.Release(mip_tex);
+
+    const rtv0_desc = d3d.D3D11_RENDER_TARGET_VIEW_DESC{ .Format = .R8G8B8A8_UNORM, .ViewDimension = 4, .u0 = 0 };
+    const rtv1_desc = d3d.D3D11_RENDER_TARGET_VIEW_DESC{ .Format = .R8G8B8A8_UNORM, .ViewDimension = 4, .u0 = 1 };
+    var rtv0_raw: ?*anyopaque = null;
+    var rtv1_raw: ?*anyopaque = null;
+    try std.testing.expectEqual(abi.HResult.S_OK, dev.lpVtbl.CreateRenderTargetView(dev, mip_tex_raw, &rtv0_desc, &rtv0_raw));
+    try std.testing.expectEqual(abi.HResult.S_OK, dev.lpVtbl.CreateRenderTargetView(dev, mip_tex_raw, &rtv1_desc, &rtv1_raw));
+    defer _ = @as(*d3d11_res.View, @ptrCast(@alignCast(rtv0_raw.?))).lpVtbl.Release(rtv0_raw.?);
+    defer _ = @as(*d3d11_res.View, @ptrCast(@alignCast(rtv1_raw.?))).lpVtbl.Release(rtv1_raw.?);
+
+    const red = [4]f32{ 1.0, 0.0, 0.0, 1.0 };
+    const green = [4]f32{ 0.0, 1.0, 0.0, 1.0 };
+    const blue = [4]f32{ 0.0, 0.0, 1.0, 1.0 };
+    ctx.lpVtbl.ClearRenderTargetView(ctx, rtv0_raw, &red);
+    ctx.lpVtbl.ClearRenderTargetView(ctx, rtv1_raw, &green);
+    ctx.lpVtbl.ClearRenderTargetView(ctx, rtv0_raw, &blue);
+
+    const stg16_desc = d3d.D3D11_TEXTURE2D_DESC{ .Width = 16, .Height = 16, .MipLevels = 1, .Format = .R8G8B8A8_UNORM, .Usage = .STAGING, .CPUAccessFlags = 0x20000 };
+    const stg8_desc = d3d.D3D11_TEXTURE2D_DESC{ .Width = 8, .Height = 8, .MipLevels = 1, .Format = .R8G8B8A8_UNORM, .Usage = .STAGING, .CPUAccessFlags = 0x20000 };
+    var stg16_raw: ?*anyopaque = null;
+    var stg8_raw: ?*anyopaque = null;
+    try std.testing.expectEqual(abi.HResult.S_OK, dev.lpVtbl.CreateTexture2D(dev, &stg16_desc, null, &stg16_raw));
+    try std.testing.expectEqual(abi.HResult.S_OK, dev.lpVtbl.CreateTexture2D(dev, &stg8_desc, null, &stg8_raw));
+    defer _ = @as(*d3d11_res.Texture2D, @ptrCast(@alignCast(stg16_raw.?))).lpVtbl.Release(stg16_raw.?);
+    defer _ = @as(*d3d11_res.Texture2D, @ptrCast(@alignCast(stg8_raw.?))).lpVtbl.Release(stg8_raw.?);
+
+    ctx.lpVtbl.CopySubresourceRegion(ctx, stg16_raw, 0, 0, 0, 0, mip_tex_raw, 0, null);
+    ctx.lpVtbl.CopySubresourceRegion(ctx, stg8_raw, 0, 0, 0, 0, mip_tex_raw, 1, null);
+
+    var m0 = d3d.D3D11_MAPPED_SUBRESOURCE{};
+    try std.testing.expectEqual(abi.HResult.S_OK, ctx.lpVtbl.Map(ctx, stg16_raw, 0, .READ, 0, &m0));
+    const p0: [*]const u8 = @ptrCast(m0.pData.?);
+    try std.testing.expect(p0[0] <= 5 and p0[1] <= 5 and p0[2] >= 250 and p0[3] >= 250);
+    ctx.lpVtbl.Unmap(ctx, stg16_raw, 0);
+
+    var m1 = d3d.D3D11_MAPPED_SUBRESOURCE{};
+    try std.testing.expectEqual(abi.HResult.S_OK, ctx.lpVtbl.Map(ctx, stg8_raw, 0, .READ, 0, &m1));
+    const p1: [*]const u8 = @ptrCast(m1.pData.?);
+    try std.testing.expect(p1[0] <= 5 and p1[1] >= 250 and p1[2] <= 5 and p1[3] >= 250);
+    ctx.lpVtbl.Unmap(ctx, stg8_raw, 0);
+
+    // 2. ResolveSubresource routes exact dst_sub and src_sub without touching other mips.
+    var dst_mip_raw: ?*anyopaque = null;
+    try std.testing.expectEqual(abi.HResult.S_OK, dev.lpVtbl.CreateTexture2D(dev, &mip_desc, null, &dst_mip_raw));
+    defer _ = @as(*d3d11_res.Texture2D, @ptrCast(@alignCast(dst_mip_raw.?))).lpVtbl.Release(dst_mip_raw.?);
+    var dst_rtv0_raw: ?*anyopaque = null;
+    try std.testing.expectEqual(abi.HResult.S_OK, dev.lpVtbl.CreateRenderTargetView(dev, dst_mip_raw, &rtv0_desc, &dst_rtv0_raw));
+    defer _ = @as(*d3d11_res.View, @ptrCast(@alignCast(dst_rtv0_raw.?))).lpVtbl.Release(dst_rtv0_raw.?);
+    ctx.lpVtbl.ClearRenderTargetView(ctx, dst_rtv0_raw, &red);
+    ctx.lpVtbl.ResolveSubresource(ctx, dst_mip_raw, 1, mip_tex_raw, 1, @intFromEnum(dxgi.DXGI_FORMAT.R8G8B8A8_UNORM));
+
+    ctx.lpVtbl.CopySubresourceRegion(ctx, stg16_raw, 0, 0, 0, 0, dst_mip_raw, 0, null);
+    ctx.lpVtbl.CopySubresourceRegion(ctx, stg8_raw, 0, 0, 0, 0, dst_mip_raw, 1, null);
+    try std.testing.expectEqual(abi.HResult.S_OK, ctx.lpVtbl.Map(ctx, stg16_raw, 0, .READ, 0, &m0));
+    const rp0: [*]const u8 = @ptrCast(m0.pData.?);
+    try std.testing.expect(rp0[0] >= 250 and rp0[1] <= 5 and rp0[2] <= 5);
+    ctx.lpVtbl.Unmap(ctx, stg16_raw, 0);
+    try std.testing.expectEqual(abi.HResult.S_OK, ctx.lpVtbl.Map(ctx, stg8_raw, 0, .READ, 0, &m1));
+    const rp1: [*]const u8 = @ptrCast(m1.pData.?);
+    try std.testing.expect(rp1[0] <= 5 and rp1[1] >= 250 and rp1[2] <= 5);
+    ctx.lpVtbl.Unmap(ctx, stg8_raw, 0);
+
+    // 3. GPU-side CopySubresourceRegion into DEFAULT VB + CB followed immediately by Draw renders exact CB color.
+    var vs_words: std.ArrayList(u32) = .empty;
+    defer vs_words.deinit(alloc);
+    {
+        const s = vs_words.items.len;
+        try vs_words.append(alloc, 0);
+        try dxbc.appendDstReg(&vs_words, alloc, .output, 0, 0xF);
+        try dxbc.appendSrcReg(&vs_words, alloc, .input, 0, dxbc.SWIZZLE_XYZW, false, false);
+        vs_words.items[s] = dxbc.encodeOpcodeToken(.mov, @intCast(vs_words.items.len - s), 0);
+    }
+    try vs_words.append(alloc, dxbc.encodeOpcodeToken(.ret, 1, 0));
+    const vs_bc = try dxbc.buildTestDxbc(
+        alloc,
+        .vertex,
+        5,
+        0,
+        &.{.{ .semantic_name = "POSITION", .semantic_index = 0, .system_value_type = .undefined, .component_type = .float32, .register = 0, .mask = 0xF, .read_write_mask = 0xF }},
+        &.{.{ .semantic_name = "SV_Position", .semantic_index = 0, .system_value_type = .position, .component_type = .float32, .register = 0, .mask = 0xF, .read_write_mask = 0xF }},
+        vs_words.items,
+    );
+    defer alloc.free(vs_bc);
+
+    var ps_words: std.ArrayList(u32) = .empty;
+    defer ps_words.deinit(alloc);
+    {
+        const s = ps_words.items.len;
+        try ps_words.append(alloc, 0);
+        try ps_words.append(alloc, @bitCast(dxbc.OperandToken{
+            .num_components = .four,
+            .selection_mode = .swizzle,
+            .comp_sel = dxbc.SWIZZLE_XYZW,
+            .operand_type = .constant_buffer,
+            .index_dim = 2,
+            .index0_repr = .immediate32,
+            .index1_repr = .immediate32,
+        }));
+        try ps_words.append(alloc, 0);
+        try ps_words.append(alloc, 1);
+        ps_words.items[s] = dxbc.encodeOpcodeToken(.dcl_constantbuffer, @intCast(ps_words.items.len - s), 0);
+    }
+    {
+        const s = ps_words.items.len;
+        try ps_words.append(alloc, 0);
+        try dxbc.appendDstReg(&ps_words, alloc, .output, 0, 0xF);
+        try ps_words.append(alloc, @bitCast(dxbc.OperandToken{
+            .num_components = .four,
+            .selection_mode = .swizzle,
+            .comp_sel = dxbc.SWIZZLE_XYZW,
+            .operand_type = .constant_buffer,
+            .index_dim = 2,
+            .index0_repr = .immediate32,
+            .index1_repr = .immediate32,
+        }));
+        try ps_words.append(alloc, 0);
+        try ps_words.append(alloc, 0);
+        ps_words.items[s] = dxbc.encodeOpcodeToken(.mov, @intCast(ps_words.items.len - s), 0);
+    }
+    try ps_words.append(alloc, dxbc.encodeOpcodeToken(.ret, 1, 0));
+    const ps_bc = try dxbc.buildTestDxbc(
+        alloc,
+        .pixel,
+        5,
+        0,
+        &.{},
+        &.{.{ .semantic_name = "SV_Target", .semantic_index = 0, .system_value_type = .target, .component_type = .float32, .register = 0, .mask = 0xF, .read_write_mask = 0xF }},
+        ps_words.items,
+    );
+    defer alloc.free(ps_bc);
+
+    var vs_obj: ?*anyopaque = null;
+    var ps_obj: ?*anyopaque = null;
+    try std.testing.expectEqual(abi.HResult.S_OK, dev.lpVtbl.CreateVertexShader(dev, vs_bc.ptr, vs_bc.len, null, &vs_obj));
+    try std.testing.expectEqual(abi.HResult.S_OK, dev.lpVtbl.CreatePixelShader(dev, ps_bc.ptr, ps_bc.len, null, &ps_obj));
+    defer _ = @as(*d3d11_res.Shader, @ptrCast(@alignCast(vs_obj.?))).lpVtbl.Release(vs_obj.?);
+    defer _ = @as(*d3d11_res.Shader, @ptrCast(@alignCast(ps_obj.?))).lpVtbl.Release(ps_obj.?);
+
+    const ied = [_]d3d.D3D11_INPUT_ELEMENT_DESC{.{
+        .SemanticName = "POSITION",
+        .SemanticIndex = 0,
+        .Format = .R32G32B32A32_FLOAT,
+        .InputSlot = 0,
+        .AlignedByteOffset = 0,
+        .InputSlotClass = 0,
+        .InstanceDataStepRate = 0,
+    }};
+    var il_obj: ?*anyopaque = null;
+    try std.testing.expectEqual(abi.HResult.S_OK, dev.lpVtbl.CreateInputLayout(dev, &ied, 1, vs_bc.ptr, vs_bc.len, &il_obj));
+    defer _ = @as(*d3d11_res.StateObject, @ptrCast(@alignCast(il_obj.?))).lpVtbl.Release(il_obj.?);
+
+    const tri_verts = [3][4]f32{
+        .{ -1.0, -1.0, 0.0, 1.0 },
+        .{ -1.0, 3.0, 0.0, 1.0 },
+        .{ 3.0, -1.0, 0.0, 1.0 },
+    };
+    const cb_color = [4]f32{ 0.25, 0.75, 1.0, 1.0 };
+
+    const vb_src_desc = d3d.D3D11_BUFFER_DESC{ .ByteWidth = @sizeOf(@TypeOf(tri_verts)), .Usage = .STAGING, .CPUAccessFlags = 0x10000 };
+    const vb_dst_desc = d3d.D3D11_BUFFER_DESC{ .ByteWidth = @sizeOf(@TypeOf(tri_verts)), .Usage = .DEFAULT, .BindFlags = d3d.D3D11_BIND_FLAG.VERTEX_BUFFER };
+    const cb_src_desc = d3d.D3D11_BUFFER_DESC{ .ByteWidth = 16, .Usage = .STAGING, .CPUAccessFlags = 0x10000 };
+    const cb_dst_desc = d3d.D3D11_BUFFER_DESC{ .ByteWidth = 16, .Usage = .DEFAULT, .BindFlags = d3d.D3D11_BIND_FLAG.CONSTANT_BUFFER };
+    const vb_init = d3d.D3D11_SUBRESOURCE_DATA{ .pSysMem = &tri_verts };
+    const cb_init = d3d.D3D11_SUBRESOURCE_DATA{ .pSysMem = &cb_color };
+
+    var vb_src: ?*anyopaque = null;
+    var vb_dst: ?*anyopaque = null;
+    var cb_src: ?*anyopaque = null;
+    var cb_dst: ?*anyopaque = null;
+    try std.testing.expectEqual(abi.HResult.S_OK, dev.lpVtbl.CreateBuffer(dev, &vb_src_desc, &vb_init, &vb_src));
+    try std.testing.expectEqual(abi.HResult.S_OK, dev.lpVtbl.CreateBuffer(dev, &vb_dst_desc, null, &vb_dst));
+    try std.testing.expectEqual(abi.HResult.S_OK, dev.lpVtbl.CreateBuffer(dev, &cb_src_desc, &cb_init, &cb_src));
+    try std.testing.expectEqual(abi.HResult.S_OK, dev.lpVtbl.CreateBuffer(dev, &cb_dst_desc, null, &cb_dst));
+    defer _ = @as(*d3d11_res.Buffer, @ptrCast(@alignCast(vb_src.?))).lpVtbl.Release(vb_src.?);
+    defer _ = @as(*d3d11_res.Buffer, @ptrCast(@alignCast(vb_dst.?))).lpVtbl.Release(vb_dst.?);
+    defer _ = @as(*d3d11_res.Buffer, @ptrCast(@alignCast(cb_src.?))).lpVtbl.Release(cb_src.?);
+    defer _ = @as(*d3d11_res.Buffer, @ptrCast(@alignCast(cb_dst.?))).lpVtbl.Release(cb_dst.?);
+
+    const black = [4]f32{ 0.0, 0.0, 0.0, 1.0 };
+    ctx.lpVtbl.ClearRenderTargetView(ctx, rtv0_raw, &black);
+    ctx.lpVtbl.CopySubresourceRegion(ctx, vb_dst, 0, 0, 0, 0, vb_src, 0, null);
+    ctx.lpVtbl.CopySubresourceRegion(ctx, cb_dst, 0, 0, 0, 0, cb_src, 0, null);
+
+    const rtvs = [_]?*anyopaque{rtv0_raw};
+    const vbs = [_]?*anyopaque{vb_dst};
+    const strides = [_]u32{16};
+    const offsets = [_]u32{0};
+    const cbs = [_]?*anyopaque{cb_dst};
+    const vp = [_]d3d.D3D11_VIEWPORT{.{ .TopLeftX = 0, .TopLeftY = 0, .Width = 16, .Height = 16, .MinDepth = 0, .MaxDepth = 1 }};
+
+    ctx.lpVtbl.OMSetRenderTargets(ctx, 1, &rtvs, null);
+    ctx.lpVtbl.RSSetViewports(ctx, 1, &vp);
+    ctx.lpVtbl.IASetInputLayout(ctx, il_obj);
+    ctx.lpVtbl.IASetVertexBuffers(ctx, 0, 1, &vbs, &strides, &offsets);
+    ctx.lpVtbl.IASetPrimitiveTopology(ctx, .TRIANGLELIST);
+    ctx.lpVtbl.VSSetShader(ctx, vs_obj, null, 0);
+    ctx.lpVtbl.PSSetShader(ctx, ps_obj, null, 0);
+    ctx.lpVtbl.PSSetConstantBuffers(ctx, 0, 1, &cbs);
+    ctx.lpVtbl.Draw(ctx, 3, 0);
+
+    ctx.lpVtbl.CopySubresourceRegion(ctx, stg16_raw, 0, 0, 0, 0, mip_tex_raw, 0, null);
+    try std.testing.expectEqual(abi.HResult.S_OK, ctx.lpVtbl.Map(ctx, stg16_raw, 0, .READ, 0, &m0));
+    const dp: [*]const u8 = @ptrCast(m0.pData.?);
+    const center = 8 * @as(usize, m0.RowPitch) + 8 * 4;
+    try std.testing.expect(dp[center + 0] >= 60 and dp[center + 0] <= 68);
+    try std.testing.expect(dp[center + 1] >= 187 and dp[center + 1] <= 195);
+    try std.testing.expect(dp[center + 2] >= 250);
+    try std.testing.expect(dp[center + 3] >= 250);
+    ctx.lpVtbl.Unmap(ctx, stg16_raw, 0);
+}
+
+test "contract: SPIR-V sample_d on Texture2DArray uses vec2 Grad and gather4_po emits ImageOperands.offset with ImageGatherExtended" {
+    const alloc = std.testing.allocator;
+
+    // Pixel shader with:
+    //   dcl_resource_texture2darray t0
+    //   dcl_resource_texture2d t1
+    //   dcl_sampler s0
+    //   sample_d r0.xyzw, v0.xyzw, t0.xyzw, s0, v1.xyzw, v2.xyzw
+    //   gather4_po r1.xyzw, v0.xyzw, l(1, -2, 0, 0), t1.xyzw, s0.x
+    //   add o0.xyzw, r0.xyzw, r1.xyzw
+    var words: std.ArrayList(u32) = .empty;
+    defer words.deinit(alloc);
+    {
+        const s = words.items.len;
+        try words.append(alloc, 0);
+        try words.append(alloc, 2);
+        words.items[s] = dxbc.encodeOpcodeToken(.dcl_temps, @intCast(words.items.len - s), 0);
+    }
+    // t0 = Texture2DArray
+    {
+        const s = words.items.len;
+        try words.append(alloc, 0);
+        try dxbc.appendSlotOperand(&words, alloc, .resource, 0);
+        try words.append(alloc, 0x5555);
+        words.items[s] = dxbc.encodeOpcodeToken(.dcl_resource, @intCast(words.items.len - s), @intFromEnum(dxbc.ResourceDim.texture2d_array));
+    }
+    // t1 = Texture2D
+    {
+        const s = words.items.len;
+        try words.append(alloc, 0);
+        try dxbc.appendSlotOperand(&words, alloc, .resource, 1);
+        try words.append(alloc, 0x5555);
+        words.items[s] = dxbc.encodeOpcodeToken(.dcl_resource, @intCast(words.items.len - s), @intFromEnum(dxbc.ResourceDim.texture2d));
+    }
+    // s0 = Sampler
+    {
+        const s = words.items.len;
+        try words.append(alloc, 0);
+        try dxbc.appendSlotOperand(&words, alloc, .sampler, 0);
+        words.items[s] = dxbc.encodeOpcodeToken(.dcl_sampler, @intCast(words.items.len - s), 0);
+    }
+    // sample_d r0.xyzw, v0.xyzw, t0.xyzw, s0, v1.xyzw, v2.xyzw
+    {
+        const s = words.items.len;
+        try words.append(alloc, 0);
+        try dxbc.appendDstReg(&words, alloc, .temp, 0, 0xF);
+        try dxbc.appendSrcReg(&words, alloc, .input, 0, dxbc.SWIZZLE_XYZW, false, false);
+        try dxbc.appendSrcReg(&words, alloc, .resource, 0, dxbc.SWIZZLE_XYZW, false, false);
+        try dxbc.appendSlotOperand(&words, alloc, .sampler, 0);
+        try dxbc.appendSrcReg(&words, alloc, .input, 1, dxbc.SWIZZLE_XYZW, false, false);
+        try dxbc.appendSrcReg(&words, alloc, .input, 2, dxbc.SWIZZLE_XYZW, false, false);
+        words.items[s] = dxbc.encodeOpcodeToken(.sample_d, @intCast(words.items.len - s), 0);
+    }
+    // gather4_po r1.xyzw, v0.xyzw, l(1, -2, 0, 0), t1.xyzw, s0.x
+    {
+        const s = words.items.len;
+        try words.append(alloc, 0);
+        try dxbc.appendDstReg(&words, alloc, .temp, 1, 0xF);
+        try dxbc.appendSrcReg(&words, alloc, .input, 0, dxbc.SWIZZLE_XYZW, false, false);
+        try dxbc.appendImm4f(&words, alloc, .{
+            @bitCast(@as(i32, 1)),
+            @bitCast(@as(i32, -2)),
+            @bitCast(@as(i32, 0)),
+            @bitCast(@as(i32, 0)),
+        });
+        try dxbc.appendSrcReg(&words, alloc, .resource, 1, dxbc.SWIZZLE_XYZW, false, false);
+        try dxbc.appendSrcReg(&words, alloc, .sampler, 0, dxbc.packSwizzle(0, 0, 0, 0), false, false);
+        words.items[s] = dxbc.encodeOpcodeToken(.gather4_po, @intCast(words.items.len - s), 0);
+    }
+    // add o0.xyzw, r0.xyzw, r1.xyzw
+    {
+        const s = words.items.len;
+        try words.append(alloc, 0);
+        try dxbc.appendDstReg(&words, alloc, .output, 0, 0xF);
+        try dxbc.appendSrcReg(&words, alloc, .temp, 0, dxbc.SWIZZLE_XYZW, false, false);
+        try dxbc.appendSrcReg(&words, alloc, .temp, 1, dxbc.SWIZZLE_XYZW, false, false);
+        words.items[s] = dxbc.encodeOpcodeToken(.add, @intCast(words.items.len - s), 0);
+    }
+    try words.append(alloc, dxbc.encodeOpcodeToken(.ret, 1, 0));
+
+    const ps_ins = [_]dxbc.TestSigSpec{
+        .{ .semantic_name = "TEXCOORD", .semantic_index = 0, .system_value_type = .undefined, .component_type = .float32, .register = 0, .mask = 0xF, .read_write_mask = 0xF },
+        .{ .semantic_name = "TEXCOORD", .semantic_index = 1, .system_value_type = .undefined, .component_type = .float32, .register = 1, .mask = 0xF, .read_write_mask = 0xF },
+        .{ .semantic_name = "TEXCOORD", .semantic_index = 2, .system_value_type = .undefined, .component_type = .float32, .register = 2, .mask = 0xF, .read_write_mask = 0xF },
+    };
+    const ps_outs = [_]dxbc.TestSigSpec{
+        .{ .semantic_name = "SV_Target", .semantic_index = 0, .system_value_type = .target, .component_type = .float32, .register = 0, .mask = 0xF, .read_write_mask = 0xF },
+    };
+    const ps_bc = try dxbc.buildTestDxbc(alloc, .pixel, 5, 0, &ps_ins, &ps_outs, words.items);
+    defer alloc.free(ps_bc);
+
+    const compiled = try shader_compiler.compileDxbcWithReflection(alloc, ps_bc, .{});
+    defer alloc.free(compiled.words);
+    defer alloc.free(compiled.bindings);
+
+    // 1. Must pass full spirv-val (which strictly rejects vec3 Grad on Dim=2D Array and missing ImageGatherExtended).
+    try spirv.validateWithSpirvVal(alloc, compiled.words, "ps_sample_d_2darray_gather4_po");
+
+    // 2. Verify ImageGatherExtended capability + OpImageSampleExplicitLod(Grad) + OpImageGather(ImageOperands.offset).
+    var saw_gather_ext_cap = false;
+    var saw_grad_sample = false;
+    var saw_po_gather = false;
+    var pc: usize = 5;
+    while (pc < compiled.words.len) {
+        const wc: usize = compiled.words[pc] >> 16;
+        const op: u32 = compiled.words[pc] & 0xFFFF;
+        if (wc == 0 or pc + wc > compiled.words.len) break;
+        if (op == @intFromEnum(spirv.SpvOp.capability) and wc >= 2 and compiled.words[pc + 1] == spirv.Capability.image_gather_extended) {
+            saw_gather_ext_cap = true;
+        }
+        if (op == @intFromEnum(spirv.SpvOp.image_sample_explicit_lod) and wc >= 8 and (compiled.words[pc + 5] & spirv.ImageOperands.grad) != 0) {
+            saw_grad_sample = true;
+        }
+        if (op == @intFromEnum(spirv.SpvOp.image_gather) and wc >= 8 and (compiled.words[pc + 6] & spirv.ImageOperands.offset) != 0) {
+            saw_po_gather = true;
+        }
+        pc += wc;
+    }
+    try std.testing.expect(saw_gather_ext_cap);
+    try std.testing.expect(saw_grad_sample);
+    try std.testing.expect(saw_po_gather);
+
+    // 3. Verify Shader.create BLAKE3 translation cache hits on duplicate DXBC and frees safely.
+    const hits_before = d3d11_res.Shader.shaderCacheHits();
+    const s1 = d3d11_res.Shader.create(.pixel, ps_bc) orelse return error.OutOfMemory;
+    const s2 = d3d11_res.Shader.create(.pixel, ps_bc) orelse return error.OutOfMemory;
+    defer _ = d3d11_res.Shader.release(s1);
+    defer _ = d3d11_res.Shader.release(s2);
+    try std.testing.expect(d3d11_res.Shader.shaderCacheHits() > hits_before);
+    try std.testing.expectEqualSlices(u32, s1.spirvWords(), s2.spirvWords());
+    try std.testing.expectEqual(s1.bindings().len, s2.bindings().len);
+}
+
+test "contract: headless Vulkan zero-copy padded UpdateSubresource, Texture3D VRAM sub-allocation, and cross-pass descriptor cache" {
+    const loader = vk_loader.Loader.loadSystem() orelse return error.SkipZigTest;
+    _ = loader;
+
+    var dev_raw: ?*anyopaque = null;
+    var ctx_raw: ?*anyopaque = null;
+    try std.testing.expectEqual(abi.HResult.S_OK, d3d11_dev.createDeviceCommon(0, null, 0, &dev_raw, null, &ctx_raw));
+    const dev: *d3d11_dev.Device = @ptrCast(@alignCast(dev_raw.?));
+    const ctx: *d3d11_dev.Context = @ptrCast(@alignCast(ctx_raw.?));
+    defer _ = dev.lpVtbl.Release(dev);
+    defer _ = ctx.lpVtbl.Release(ctx);
+    const gpu = dev.ensureGpuDevice() orelse return error.SkipZigTest;
+
+    // 1. Zero-copy uploadTexture2DSubresource with padded src_row_pitch (64 bytes vs 16-byte logical row).
+    const tex_desc = d3d.D3D11_TEXTURE2D_DESC{
+        .Width = 4,
+        .Height = 4,
+        .MipLevels = 1,
+        .ArraySize = 1,
+        .Format = .R8G8B8A8_UNORM,
+        .BindFlags = d3d.D3D11_BIND_FLAG.SHADER_RESOURCE,
+    };
+    var tex_raw: ?*anyopaque = null;
+    try std.testing.expectEqual(abi.HResult.S_OK, dev.lpVtbl.CreateTexture2D(dev, &tex_desc, null, &tex_raw));
+    const tex: *d3d11_res.Texture2D = @ptrCast(@alignCast(tex_raw.?));
+    defer _ = tex.lpVtbl.Release(tex);
+
+    var padded_src: [4 * 64]u8 = @splat(0xEE);
+    for (0..4) |y| {
+        for (0..4) |x| {
+            const off = y * 64 + x * 4;
+            padded_src[off + 0] = @intCast(x * 50 + 10);
+            padded_src[off + 1] = @intCast(y * 50 + 20);
+            padded_src[off + 2] = 0x77;
+            padded_src[off + 3] = 0xFF;
+        }
+    }
+    ctx.lpVtbl.UpdateSubresource(ctx, tex_raw, 0, null, &padded_src, 64, 0);
+    gpu.readbackTextureToCpu(tex);
+    for (0..4) |y| {
+        for (0..4) |x| {
+            const px = tex.slice()[y * tex.row_pitch + x * 4 ..][0..4];
+            try std.testing.expectEqual(@as(u8, @intCast(x * 50 + 10)), px[0]);
+            try std.testing.expectEqual(@as(u8, @intCast(y * 50 + 20)), px[1]);
+            try std.testing.expectEqual(@as(u8, 0x77), px[2]);
+            try std.testing.expectEqual(@as(u8, 0xFF), px[3]);
+        }
+    }
+
+    // 2. Texture3D routes through device-local VRAM sub-allocator and retires cleanly on release.
+    const t3_desc = d3d.D3D11_TEXTURE3D_DESC{
+        .Width = 8,
+        .Height = 8,
+        .Depth = 4,
+        .MipLevels = 1,
+        .Format = .R8G8B8A8_UNORM,
+        .BindFlags = d3d.D3D11_BIND_FLAG.SHADER_RESOURCE,
+    };
+    var t3_init_data: [8 * 8 * 4 * 4]u8 = @splat(0x42);
+    const t3_sub = d3d.D3D11_SUBRESOURCE_DATA{
+        .pSysMem = &t3_init_data,
+        .SysMemPitch = 8 * 4,
+        .SysMemSlicePitch = 8 * 8 * 4,
+    };
+    var t3_raw: ?*anyopaque = null;
+    try std.testing.expectEqual(abi.HResult.S_OK, dev.lpVtbl.CreateTexture3D(dev, &t3_desc, &t3_sub, &t3_raw));
+    const t3: *d3d11_res.Texture3D = @ptrCast(@alignCast(t3_raw.?));
+    try gpu.ensurePersistentTexture3D(t3);
+    try std.testing.expect(t3.vk_image != vk.NULL_HANDLE);
+    try std.testing.expectEqual(gpu.gpu_id, t3.owner_gpu_id);
+    if (gpu.sub_allocator != null) {
+        try std.testing.expect(t3.vk_chunk_id != 0);
+        try std.testing.expect(t3.vk_alloc_size > 0);
+    }
+    try std.testing.expectEqual(@as(u32, 0), t3.lpVtbl.Release(t3));
+    gpu.flushFrame();
+}

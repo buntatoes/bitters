@@ -142,6 +142,8 @@ pub const SpvOp = enum(u16) {
 pub const Capability = struct {
     pub const shader: u32 = 1;
     pub const geometry: u32 = 2;
+    pub const image_gather_extended: u32 = 25;
+    pub const sample_rate_shading: u32 = 35;
     pub const sampled_cube_array: u32 = 45;
     pub const sampled_buffer: u32 = 46;
     pub const image_buffer: u32 = 47;
@@ -157,6 +159,7 @@ pub const ImageOperands = struct {
     pub const lod: u32 = 0x02;
     pub const grad: u32 = 0x04;
     pub const const_offset: u32 = 0x08;
+    pub const offset: u32 = 0x10;
 };
 
 pub const AddressingModel = struct {
@@ -204,7 +207,11 @@ pub const Decoration = struct {
     pub const block: u32 = 2;
     pub const array_stride: u32 = 6;
     pub const built_in: u32 = 11;
+    pub const no_perspective: u32 = 13;
     pub const flat: u32 = 14;
+    pub const centroid: u32 = 16;
+    pub const sample: u32 = 17;
+    pub const invariant: u32 = 18;
     pub const non_writable: u32 = 24;
     pub const location: u32 = 30;
     pub const binding: u32 = 33;
@@ -761,6 +768,7 @@ pub fn emitSpirvWithOptions(allocator: std.mem.Allocator, ir_mod: *const ir.IrMo
 
     // 1. Capabilities (scan live instructions and bindings for optional capabilities)
     var needs_image_query = false;
+    var needs_image_gather_extended = false;
     var needs_deriv_control = false;
     var needs_demote = false;
     var needs_cube_array = false;
@@ -781,20 +789,34 @@ pub fn emitSpirvWithOptions(allocator: std.mem.Allocator, ir_mod: *const ir.IrMo
                 .demote => needs_demote = true,
                 .load_uav_typed => needs_storage_read = true,
                 .store_uav_typed => needs_storage_write = true,
+                .gather4 => |g| {
+                    if (g.dyn_offset != null) needs_image_gather_extended = true;
+                },
+                .gather4_c => |g| {
+                    if (g.dyn_offset != null) needs_image_gather_extended = true;
+                },
                 else => {},
             }
         }
     }
     var needs_geometry_cap = (ir_mod.stage == .geometry);
+    var needs_sample_rate_shading = false;
     for (ir_mod.io_vars.items) |io| {
         if (io.builtin == .layer) {
             needs_geometry_cap = true;
-            break;
+        }
+        if (ir_mod.stage == .fragment and io.direction == .input and
+            (io.interp == .linear_sample or io.interp == .linear_noperspective_sample))
+        {
+            needs_sample_rate_shading = true;
         }
     }
     try em.emitInst(&em.sec_caps, .capability, &.{Capability.shader});
     if (needs_geometry_cap) {
         try em.emitInst(&em.sec_caps, .capability, &.{Capability.geometry});
+    }
+    if (needs_sample_rate_shading) {
+        try em.emitInst(&em.sec_caps, .capability, &.{Capability.sample_rate_shading});
     }
     if (needs_sampled_buffer) {
         try em.emitInst(&em.sec_caps, .capability, &.{Capability.sampled_buffer});
@@ -807,6 +829,9 @@ pub fn emitSpirvWithOptions(allocator: std.mem.Allocator, ir_mod: *const ir.IrMo
     }
     if (needs_image_query) {
         try em.emitInst(&em.sec_caps, .capability, &.{Capability.image_query});
+    }
+    if (needs_image_gather_extended) {
+        try em.emitInst(&em.sec_caps, .capability, &.{Capability.image_gather_extended});
     }
     if (needs_deriv_control) {
         try em.emitInst(&em.sec_caps, .capability, &.{Capability.derivative_control});
@@ -888,7 +913,14 @@ pub fn emitSpirvWithOptions(allocator: std.mem.Allocator, ir_mod: *const ir.IrMo
         try interface_vars.append(allocator, var_id);
 
         switch (io.builtin) {
-            .position => try em.emitDecorate(var_id, Decoration.built_in, &.{BuiltIn.position}),
+            .position => {
+                try em.emitDecorate(var_id, Decoration.built_in, &.{BuiltIn.position});
+                // Mark vertex/geometry BuiltIn Position invariant so depth prepass and base pass
+                // shaders produce bit-identical clip-space Z for D3D11_COMPARISON_EQUAL depth tests.
+                if (io.direction == .output and (ir_mod.stage == .vertex or ir_mod.stage == .geometry)) {
+                    try em.emitDecorate(var_id, Decoration.invariant, &.{});
+                }
+            },
             .frag_coord => try em.emitDecorate(var_id, Decoration.built_in, &.{BuiltIn.frag_coord}),
             .frag_depth => {
                 try em.emitDecorate(var_id, Decoration.built_in, &.{BuiltIn.frag_depth});
@@ -925,7 +957,24 @@ pub fn emitSpirvWithOptions(allocator: std.mem.Allocator, ir_mod: *const ir.IrMo
                         .scalar => |s| s == .i32 or s == .u32,
                         .vector => |v| v.elem == .i32 or v.elem == .u32,
                     };
-                    if (is_int) try em.emitDecorate(var_id, Decoration.flat, &.{});
+                    if (is_int or io.interp == .constant) {
+                        try em.emitDecorate(var_id, Decoration.flat, &.{});
+                    } else {
+                        switch (io.interp) {
+                            .linear_centroid => try em.emitDecorate(var_id, Decoration.centroid, &.{}),
+                            .linear_noperspective => try em.emitDecorate(var_id, Decoration.no_perspective, &.{}),
+                            .linear_noperspective_centroid => {
+                                try em.emitDecorate(var_id, Decoration.no_perspective, &.{});
+                                try em.emitDecorate(var_id, Decoration.centroid, &.{});
+                            },
+                            .linear_sample => try em.emitDecorate(var_id, Decoration.sample, &.{}),
+                            .linear_noperspective_sample => {
+                                try em.emitDecorate(var_id, Decoration.no_perspective, &.{});
+                                try em.emitDecorate(var_id, Decoration.sample, &.{});
+                            },
+                            else => {},
+                        }
+                    }
                 }
             },
         }
@@ -1660,15 +1709,22 @@ pub fn emitSpirvWithOptions(allocator: std.mem.Allocator, ir_mod: *const ir.IrMo
                         .sint => em.ty_vec4i,
                         .float => em.ty_vec4f,
                     };
-                    const off_id = if (br.kind == .sampled_image_2d or br.kind == .sampled_image_2d_array)
-                        try em.getConstImageOffset(br.kind, g.const_offset)
-                    else
-                        null;
+                    const is_2d_gather = (br.kind == .sampled_image_2d or br.kind == .sampled_image_2d_array);
                     const raw_res = em.allocId();
-                    if (off_id) |oid| {
+                    if (is_2d_gather and g.dyn_offset != null) {
                         try em.emitInst(&em.sec_func, .image_gather, &.{
-                            raw_ty, raw_res, si_val, val_ids[g.coord], comp_c, ImageOperands.const_offset, oid,
+                            raw_ty, raw_res, si_val, val_ids[g.coord], comp_c, ImageOperands.offset, val_ids[g.dyn_offset.?],
                         });
+                    } else if (is_2d_gather) {
+                        if (try em.getConstImageOffset(br.kind, g.const_offset)) |oid| {
+                            try em.emitInst(&em.sec_func, .image_gather, &.{
+                                raw_ty, raw_res, si_val, val_ids[g.coord], comp_c, ImageOperands.const_offset, oid,
+                            });
+                        } else {
+                            try em.emitInst(&em.sec_func, .image_gather, &.{
+                                raw_ty, raw_res, si_val, val_ids[g.coord], comp_c,
+                            });
+                        }
                     } else {
                         try em.emitInst(&em.sec_func, .image_gather, &.{
                             raw_ty, raw_res, si_val, val_ids[g.coord], comp_c,
@@ -1685,15 +1741,22 @@ pub fn emitSpirvWithOptions(allocator: std.mem.Allocator, ir_mod: *const ir.IrMo
                 .gather4_c => |g| {
                     const br = binding_res[g.texture_binding];
                     const si_val = try em.loadSampledImageForKind(br.var_id, binding_res[g.sampler_binding].var_id, br.kind, br.ret_type);
-                    const off_id = if (br.kind == .sampled_image_2d or br.kind == .sampled_image_2d_array)
-                        try em.getConstImageOffset(br.kind, g.const_offset)
-                    else
-                        null;
+                    const is_2d_gather = (br.kind == .sampled_image_2d or br.kind == .sampled_image_2d_array);
                     const res = em.allocId();
-                    if (off_id) |oid| {
+                    if (is_2d_gather and g.dyn_offset != null) {
                         try em.emitInst(&em.sec_func, .image_dref_gather, &.{
-                            em.ty_vec4f, res, si_val, val_ids[g.coord], val_ids[g.dref], ImageOperands.const_offset, oid,
+                            em.ty_vec4f, res, si_val, val_ids[g.coord], val_ids[g.dref], ImageOperands.offset, val_ids[g.dyn_offset.?],
                         });
+                    } else if (is_2d_gather) {
+                        if (try em.getConstImageOffset(br.kind, g.const_offset)) |oid| {
+                            try em.emitInst(&em.sec_func, .image_dref_gather, &.{
+                                em.ty_vec4f, res, si_val, val_ids[g.coord], val_ids[g.dref], ImageOperands.const_offset, oid,
+                            });
+                        } else {
+                            try em.emitInst(&em.sec_func, .image_dref_gather, &.{
+                                em.ty_vec4f, res, si_val, val_ids[g.coord], val_ids[g.dref],
+                            });
+                        }
                     } else {
                         try em.emitInst(&em.sec_func, .image_dref_gather, &.{
                             em.ty_vec4f, res, si_val, val_ids[g.coord], val_ids[g.dref],

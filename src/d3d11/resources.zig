@@ -173,6 +173,7 @@ pub const BufferBacking = extern struct {
 
 pub var g_buffer_release_hook: ?*const fn (*Buffer) void = null;
 pub var g_tex_release_hook: ?*const fn (*Texture2D) void = null;
+pub var g_tex3d_release_hook: ?*const fn (*Texture3D) void = null;
 
 pub const Buffer = extern struct {
     lpVtbl: *const ID3D11BufferVtbl = &buffer_vtbl,
@@ -705,6 +706,10 @@ pub const Texture3D = extern struct {
     depth_pitch: u32 = 0,
     vk_image: vk.Image = vk.NULL_HANDLE,
     vk_mem: vk.DeviceMemory = vk.NULL_HANDLE,
+    vk_chunk_id: u32 = 0,
+    vk_alloc_offset: u64 = 0,
+    vk_alloc_size: u64 = 0,
+    owner_gpu_id: u32 = 0,
     vk_view: vk.ImageView = vk.NULL_HANDLE,
     vk_fmt: vk.Format = .undefined,
     vk_usage: u32 = 0,
@@ -795,6 +800,7 @@ pub const Texture3D = extern struct {
         const self = fromOpaque(self_raw);
         const n = self.refs.release();
         if (n == 0) {
+            if (g_tex3d_release_hook) |hook| hook(self);
             if (self.data_ptr) |p| abi.heapAllocator().free(p[0..self.data_len]);
             abi.heapAllocator().destroy(self);
         }
@@ -1151,6 +1157,33 @@ pub const Shader = extern struct {
     bindings_len: usize = 0,
     vk_module: vk.ShaderModule = vk.NULL_HANDLE,
 
+    const ShaderCacheKey = struct {
+        kind: ShaderKind,
+        blake3: [32]u8,
+    };
+    const CachedSpirv = struct {
+        words: []u32,
+        bindings: []shader_compiler.BindingReflection,
+    };
+    const MAX_SHADER_CACHE_ENTRIES: usize = 4096;
+    var g_shader_cache_lock = std.atomic.Value(u8).init(0);
+    var g_shader_cache: std.AutoHashMapUnmanaged(ShaderCacheKey, CachedSpirv) = .{};
+    var g_shader_cache_hits = std.atomic.Value(u32).init(0);
+
+    pub fn shaderCacheHits() u32 {
+        return g_shader_cache_hits.load(.monotonic);
+    }
+
+    fn lockShaderCache() void {
+        while (g_shader_cache_lock.cmpxchgWeak(0, 1, .acquire, .monotonic) != null) {
+            std.atomic.spinLoopHint();
+        }
+    }
+
+    fn unlockShaderCache() void {
+        g_shader_cache_lock.store(0, .release);
+    }
+
     pub fn create(kind: ShaderKind, bytecode: []const u8) ?*Shader {
         const self = abi.heapAllocator().create(Shader) catch return null;
         const copy = abi.heapAllocator().alloc(u8, bytecode.len) catch {
@@ -1159,19 +1192,65 @@ pub const Shader = extern struct {
         };
         @memcpy(copy, bytecode);
 
+        const blake3_key = simd_hash.hashBytecodeBlake3(bytecode);
+
         // Compile DXBC -> SSA IR -> SPIR-V 1.6 when valid DXBC container bytecode is supplied
-        // for vertex, pixel, compute, and geometry stages.
+        // for vertex, pixel, compute, and geometry stages. Reuse cached SPIR-V by BLAKE3 digest.
         var spv_ptr: ?[*]u32 = null;
         var spv_len: usize = 0;
         var refl_ptr: ?[*]shader_compiler.BindingReflection = null;
         var refl_len: usize = 0;
         const compilable_stage = (kind == .vertex or kind == .pixel or kind == .compute or kind == .geometry);
         if (compilable_stage and bytecode.len >= 32 and std.mem.eql(u8, bytecode[0..4], "DXBC")) {
-            if (shader_compiler.compileDxbcWithReflection(abi.heapAllocator(), bytecode, .{})) |compiled| {
+            const cache_key = ShaderCacheKey{ .kind = kind, .blake3 = blake3_key };
+            var cache_hit = false;
+            lockShaderCache();
+            if (g_shader_cache.get(cache_key)) |hit| {
+                if (abi.heapAllocator().dupe(u32, hit.words)) |dup_words| {
+                    if (hit.bindings.len > 0) {
+                        if (abi.heapAllocator().dupe(shader_compiler.BindingReflection, hit.bindings)) |dup_b| {
+                            spv_ptr = dup_words.ptr;
+                            spv_len = dup_words.len;
+                            refl_ptr = dup_b.ptr;
+                            refl_len = dup_b.len;
+                            cache_hit = true;
+                        } else |_| {
+                            abi.heapAllocator().free(dup_words);
+                        }
+                    } else {
+                        spv_ptr = dup_words.ptr;
+                        spv_len = dup_words.len;
+                        cache_hit = true;
+                    }
+                } else |_| {}
+            }
+            unlockShaderCache();
+
+            if (cache_hit) {
+                _ = g_shader_cache_hits.fetchAdd(1, .monotonic);
+            } else if (shader_compiler.compileDxbcWithReflection(abi.heapAllocator(), bytecode, .{})) |compiled| {
                 spv_ptr = compiled.words.ptr;
                 spv_len = compiled.words.len;
                 refl_ptr = if (compiled.bindings.len > 0) compiled.bindings.ptr else null;
                 refl_len = compiled.bindings.len;
+                lockShaderCache();
+                if (g_shader_cache.count() < MAX_SHADER_CACHE_ENTRIES and !g_shader_cache.contains(cache_key)) {
+                    if (abi.heapAllocator().dupe(u32, compiled.words)) |cw| {
+                        const cb: []shader_compiler.BindingReflection = if (compiled.bindings.len > 0)
+                            abi.heapAllocator().dupe(shader_compiler.BindingReflection, compiled.bindings) catch &.{}
+                        else
+                            &.{};
+                        if (compiled.bindings.len == 0 or cb.len == compiled.bindings.len) {
+                            g_shader_cache.put(abi.heapAllocator(), cache_key, .{ .words = cw, .bindings = cb }) catch {
+                                abi.heapAllocator().free(cw);
+                                if (cb.len > 0) abi.heapAllocator().free(cb);
+                            };
+                        } else {
+                            abi.heapAllocator().free(cw);
+                        }
+                    } else |_| {}
+                }
+                unlockShaderCache();
                 if (trace.dumpSpvDir()) |dir| {
                     const seq = g_spv_dump_seq.fetchAdd(1, .monotonic);
                     var spv_path: [320]u8 = undefined;
@@ -1209,7 +1288,7 @@ pub const Shader = extern struct {
 
         self.* = .{
             .kind = kind,
-            .blake3_key = simd_hash.hashBytecodeBlake3(bytecode),
+            .blake3_key = blake3_key,
             .bytecode_ptr = copy.ptr,
             .bytecode_len = copy.len,
             .spirv_ptr = spv_ptr,

@@ -87,6 +87,7 @@ pub const IoVar = struct {
     ty: Type,
     semantic_name: []const u8,
     semantic_index: u32,
+    interp: dxbc.InterpolationMode = .undefined,
 };
 
 pub const ResourceReturnType = enum(u8) {
@@ -203,8 +204,8 @@ pub const IrOp = union(enum) {
     sample_2d_dref_lz: SampleDrefOp,
     texel_fetch_2d: struct { texture_binding: u32, coord: ValueId, lod: ValueId, const_offset: ?[3]i8 = null },
     resinfo_2d: struct { texture_binding: u32, mip_level: ValueId, return_type: dxbc.ResinfoReturnType },
-    gather4: struct { texture_binding: u32, sampler_binding: u32, coord: ValueId, component: u32, const_offset: ?[3]i8 = null },
-    gather4_c: struct { texture_binding: u32, sampler_binding: u32, coord: ValueId, dref: ValueId, const_offset: ?[3]i8 = null },
+    gather4: struct { texture_binding: u32, sampler_binding: u32, coord: ValueId, component: u32, const_offset: ?[3]i8 = null, dyn_offset: ?ValueId = null },
+    gather4_c: struct { texture_binding: u32, sampler_binding: u32, coord: ValueId, dref: ValueId, const_offset: ?[3]i8 = null, dyn_offset: ?ValueId = null },
     lod_query: struct { texture_binding: u32, sampler_binding: u32, coord: ValueId },
     load_uav_typed: struct { binding_index: u32, coord: ValueId },
     store_uav_typed: struct { binding_index: u32, coord: ValueId, value: ValueId },
@@ -1608,8 +1609,20 @@ pub fn lowerDxbcToIr(allocator: std.mem.Allocator, mod: *const dxbc.DxbcModule) 
         // Declarations can occur at top of shader; ignore dead code after unconditional terminator.
         switch (inst.opcode) {
             .dcl_global_flags, .dcl_input, .dcl_input_sgv, .dcl_input_siv, .dcl_input_ps, .dcl_input_ps_sgv, .dcl_input_ps_siv, .dcl_output, .dcl_output_sgv, .dcl_output_siv => {
-                if (inst.operand_count >= 1 and inst.operands[0].operand_type == .input_thread_id) {
-                    _ = try ctx.ensureThreadIdIo();
+                if (inst.operand_count >= 1) {
+                    const op0 = inst.operands[0];
+                    if (op0.operand_type == .input_thread_id) {
+                        _ = try ctx.ensureThreadIdIo();
+                    } else if ((inst.opcode == .dcl_input_ps or inst.opcode == .dcl_input_ps_sgv or inst.opcode == .dcl_input_ps_siv) and
+                        op0.operand_type == .input and inst.interpolation_mode != .undefined)
+                    {
+                        const reg = op0.indices[0];
+                        for (ir.io_vars.items) |*io| {
+                            if (io.direction == .input and io.register == reg) {
+                                io.interp = inst.interpolation_mode;
+                            }
+                        }
+                    }
                 }
                 continue;
             },
@@ -2186,7 +2199,8 @@ pub fn lowerDxbcToIr(allocator: std.mem.Allocator, mod: *const dxbc.DxbcModule) 
                         .write_mask_merge = .{ .dst = ddy_v4, .src = zero_v, .mask = 0b0110 },
                     });
                 }
-                const ddx_c = if (tb.kind == .sampled_image_2d)
+                const is_2d_grad = (tb.kind == .sampled_image_2d or tb.kind == .sampled_image_2d_array);
+                const ddx_c = if (is_2d_grad)
                     try ir.emit(allocator, ctx.cur_block, Type.vec2f, .{
                         .swizzle = .{ .src = ddx_v4, .swizzle = .{ 0, 1, 0, 0 }, .out_count = 2 },
                     })
@@ -2194,7 +2208,7 @@ pub fn lowerDxbcToIr(allocator: std.mem.Allocator, mod: *const dxbc.DxbcModule) 
                     try ir.emit(allocator, ctx.cur_block, Type.vec3f, .{
                         .swizzle = .{ .src = ddx_v4, .swizzle = .{ 0, 1, 2, 0 }, .out_count = 3 },
                     });
-                const ddy_c = if (tb.kind == .sampled_image_2d)
+                const ddy_c = if (is_2d_grad)
                     try ir.emit(allocator, ctx.cur_block, Type.vec2f, .{
                         .swizzle = .{ .src = ddy_v4, .swizzle = .{ 0, 1, 0, 0 }, .out_count = 2 },
                     })
@@ -2378,12 +2392,18 @@ pub fn lowerDxbcToIr(allocator: std.mem.Allocator, mod: *const dxbc.DxbcModule) 
                 const t_idx: usize = if (is_po) 3 else 2;
                 const s_idx: usize = if (is_po) 4 else 3;
                 const addr = try ctx.readSourceVec4(inst.operands[1]);
+                const dyn_off: ?ValueId = if (is_po) blk: {
+                    const off_i4 = try ctx.readSourceVec4I32(inst.operands[2]);
+                    break :blk try ir.emit(allocator, ctx.cur_block, Type.vec2i, .{
+                        .swizzle = .{ .src = off_i4, .swizzle = .{ 0, 1, 0, 0 }, .out_count = 2 },
+                    });
+                } else null;
                 const tex_b = try ctx.findOrCreateSrvTexture(inst.operands[t_idx].indices[0]);
                 const coord = try ctx.extractSampleCoord(addr, ir.bindings.items[tex_b]);
                 const samp_b = try ctx.findOrCreateBinding(.sampler, inst.operands[s_idx].indices[0], 0, 0);
                 const comp: u32 = inst.operands[s_idx].swizzle[0];
                 const gathered = try ir.emit(allocator, ctx.cur_block, Type.vec4f, .{
-                    .gather4 = .{ .texture_binding = tex_b, .sampler_binding = samp_b, .coord = coord, .component = comp, .const_offset = inst.texel_offset },
+                    .gather4 = .{ .texture_binding = tex_b, .sampler_binding = samp_b, .coord = coord, .component = comp, .const_offset = inst.texel_offset, .dyn_offset = dyn_off },
                 });
                 const swizzled = try ctx.applySwizzle(gathered, inst.operands[t_idx].swizzle);
                 try ctx.writeDest(inst.operands[0], swizzled, inst.saturate);
@@ -2394,13 +2414,19 @@ pub fn lowerDxbcToIr(allocator: std.mem.Allocator, mod: *const dxbc.DxbcModule) 
                 const s_idx: usize = if (is_po) 4 else 3;
                 const r_idx: usize = if (is_po) 5 else 4;
                 const addr = try ctx.readSourceVec4(inst.operands[1]);
+                const dyn_off: ?ValueId = if (is_po) blk: {
+                    const off_i4 = try ctx.readSourceVec4I32(inst.operands[2]);
+                    break :blk try ir.emit(allocator, ctx.cur_block, Type.vec2i, .{
+                        .swizzle = .{ .src = off_i4, .swizzle = .{ 0, 1, 0, 0 }, .out_count = 2 },
+                    });
+                } else null;
                 const tex_b = try ctx.findOrCreateSrvTexture(inst.operands[t_idx].indices[0]);
                 ir.bindings.items[tex_b].is_depth_compare = true;
                 const coord = try ctx.extractSampleCoord(addr, ir.bindings.items[tex_b]);
                 const samp_b = try ctx.findOrCreateBinding(.sampler, inst.operands[s_idx].indices[0], 0, 0);
                 const dref = try ctx.readSourceScalarF32(inst.operands[r_idx]);
                 const gathered = try ir.emit(allocator, ctx.cur_block, Type.vec4f, .{
-                    .gather4_c = .{ .texture_binding = tex_b, .sampler_binding = samp_b, .coord = coord, .dref = dref, .const_offset = inst.texel_offset },
+                    .gather4_c = .{ .texture_binding = tex_b, .sampler_binding = samp_b, .coord = coord, .dref = dref, .const_offset = inst.texel_offset, .dyn_offset = dyn_off },
                 });
                 const swizzled = try ctx.applySwizzle(gathered, inst.operands[t_idx].swizzle);
                 try ctx.writeDest(inst.operands[0], swizzled, inst.saturate);
@@ -3160,11 +3186,15 @@ fn markValueRefs(op: IrOp, worklist: *std.ArrayList(ValueId), live: []bool, allo
             try push(s.lod, worklist, live, allocator);
         },
         .resinfo_2d => |s| try push(s.mip_level, worklist, live, allocator),
-        .gather4 => |s| try push(s.coord, worklist, live, allocator),
+        .gather4 => |s| {
+            try push(s.coord, worklist, live, allocator);
+            if (s.dyn_offset) |off| try push(off, worklist, live, allocator);
+        },
         .lod_query => |s| try push(s.coord, worklist, live, allocator),
         .gather4_c => |s| {
             try push(s.coord, worklist, live, allocator);
             try push(s.dref, worklist, live, allocator);
+            if (s.dyn_offset) |off| try push(off, worklist, live, allocator);
         },
         .load_uav_typed => |s| try push(s.coord, worklist, live, allocator),
         .store_uav_typed => |s| {

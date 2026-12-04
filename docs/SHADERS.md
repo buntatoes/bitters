@@ -48,6 +48,8 @@ Bitters includes a zero-dependency shader compiler built from scratch in **Zig**
    - Emits valid SPIR-V header (magic 0x07230203, version 1.6)
    - Generates Capability, MemoryModel, EntryPoint, ExecutionMode, Decoration,
      Type, Constant, Global Variable, and Function sections in strict spec order
+   - Emits SPIR-V `Invariant` on `SV_Position` and lowers pixel shader
+     interpolation qualifiers (`NoPerspective`, `Flat`, `Centroid`, `Sample`)
    - Clamps out-of-stride `.load_structured` vector lanes to preserve valid
      structured buffer element boundaries
 ```
@@ -75,6 +77,7 @@ Bitters maps Direct3D shader resource slots onto a predictable Vulkan descriptor
 3. **Half-Pixel Offset (D3D9)**: Compensated cleanly in the vertex shader epilogue for D3D9/D3D8 titles.
 4. **Clip/Cull Distances & Point Size**: Lowered to `BuiltIn ClipDistance`, `BuiltIn CullDistance`, and `BuiltIn PointSize`.
 5. **Fragment Discard (`OpDemoteToHelperInvocation` vs `OpKill`)**: Uses `OpDemoteToHelperInvocation` when `shaderDemoteToHelperInvocation` is negotiated on the host Vulkan device, falling back cleanly to `OpKill` on ICDs/hardware that do not expose helper-invocation demotion.
+6. **Position Invariance & Interpolation Qualifiers (`SV_Position` & PS Inputs)**: Decorates vertex `SV_Position` outputs with SPIR-V `Invariant` to prevent Z-fighting across multi-pass depth pre-passes, and lowers DXBC pixel shader input interpolation modes (`nointerpolation`, `noperspective`, `centroid`, `sample`) to matching SPIR-V decorations.
 
 ---
 

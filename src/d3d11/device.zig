@@ -679,7 +679,7 @@ pub const Context = extern struct {
             },
         }
     }
-    fn unmap(self_raw: *anyopaque, resource_raw: ?*anyopaque, _: u32) callconv(win_cc) void {
+    fn unmap(self_raw: *anyopaque, resource_raw: ?*anyopaque, subresource: u32) callconv(win_cc) void {
         const self = fromOpaque(self_raw);
         const r = resource_raw orelse return;
         const Header = extern struct { lpVtbl: usize, tag: res.ResourceTag };
@@ -701,6 +701,23 @@ pub const Context = extern struct {
             },
             .texture2d => {
                 const t: *res.Texture2D = @ptrCast(@alignCast(r));
+                if (t.desc.Usage != .STAGING and (subresource > 0 or t.desc.MipLevels > 1 or t.desc.ArraySize > 1)) {
+                    const mips = @max(t.desc.MipLevels, 1);
+                    const mip = subresource % mips;
+                    const slice_idx = subresource / mips;
+                    if (self.parent_device) |dev| {
+                        if (dev.gpu_dev) |gp| {
+                            const gpu: *executor.GpuDevice = @ptrCast(@alignCast(gp));
+                            if (t.subresourceInfo(subresource)) |si| {
+                                if (t.data_ptr) |base_p| {
+                                    if (gpu.uploadTexture2DSubresource(t, mip, slice_idx, null, base_p + si.offset, si.row_pitch)) |_| {
+                                        return;
+                                    } else |_| {}
+                                }
+                            }
+                        }
+                    }
+                }
                 t.has_contents = true;
                 t.gpu_dirty = true;
                 t.cpu_stale = false;
@@ -801,12 +818,12 @@ pub const Context = extern struct {
     fn resolveSubresource(
         self_raw: *anyopaque,
         dst_raw: ?*anyopaque,
-        _: u32,
+        dst_sub: u32,
         src_raw: ?*anyopaque,
-        _: u32,
+        src_sub: u32,
         _: u32,
     ) callconv(win_cc) void {
-        copyResource(self_raw, dst_raw, src_raw);
+        copySubresourceRegion(self_raw, dst_raw, dst_sub, 0, 0, 0, src_raw, src_sub, null);
     }
     fn omSetBlendState(self_raw: *anyopaque, state_raw: ?*anyopaque, blend_factor: ?*const [4]f32, sample_mask: u32) callconv(win_cc) void {
         const self = fromOpaque(self_raw);
@@ -848,7 +865,8 @@ pub const Context = extern struct {
         const hdr: *const Header = @ptrCast(@alignCast(res_unk));
         if (hdr.tag == .texture2d) {
             const tex: *res.Texture2D = @ptrCast(@alignCast(res_unk));
-            const is_sub_view = (view.rtv_desc.ViewDimension == 5) or (view.rtv_desc.u0 > 0);
+            const is_sub_view = (view.rtv_desc.ViewDimension == 3 or view.rtv_desc.ViewDimension == 5 or view.rtv_desc.ViewDimension == 7) or
+                (view.rtv_desc.u0 > 0) or (tex.desc.MipLevels > 1) or (tex.desc.ArraySize > 1);
             if (is_sub_view) {
                 if (game_fixes.activeHooks().on_clear != null) {
                     var clr_hook = game_fixes.ClearHookInfo{
@@ -925,7 +943,8 @@ pub const Context = extern struct {
         const hdr: *const Header = @ptrCast(@alignCast(res_unk));
         if (hdr.tag == .texture2d) {
             const tex: *res.Texture2D = @ptrCast(@alignCast(res_unk));
-            const is_sub_view = (view.dsv_desc.ViewDimension == 4 or view.dsv_desc.ViewDimension == 6) or (view.dsv_desc.u0 > 0);
+            const is_sub_view = (view.dsv_desc.ViewDimension == 2 or view.dsv_desc.ViewDimension == 4 or view.dsv_desc.ViewDimension == 6) or
+                (view.dsv_desc.u0 > 0) or (tex.desc.MipLevels > 1) or (tex.desc.ArraySize > 1);
             if (is_sub_view) {
                 if (game_fixes.activeHooks().on_clear != null) {
                     var clr_hook = game_fixes.ClearHookInfo{
@@ -1466,7 +1485,7 @@ pub const Context = extern struct {
                             }
                         }
                     }
-                    if (dt.desc.Usage == .STAGING and dst_sub == 0 and src_sub == 0 and dst_x == 0 and dst_y == 0 and gpu.recordStagingReadback(dt, st, sx, sy, copy_w, copy_h)) return;
+                    if (dt.desc.Usage == .STAGING and dst_sub == 0 and dst_x == 0 and dst_y == 0 and gpu.recordStagingReadbackSubresource(dt, st, src_mip, src_slice, sx, sy, copy_w, copy_h)) return;
                 }
             }
             if (st.cpu_stale and src_sub == 0) {

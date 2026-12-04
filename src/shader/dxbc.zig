@@ -551,6 +551,24 @@ pub const OpcodeToken = packed struct(u32) {
         // Bit 11 overall = bit 0 of `controls`.
         return (self.controls & 1) != 0;
     }
+
+    pub fn interpolationMode(self: OpcodeToken) InterpolationMode {
+        // Bits 11..14 overall = bits 0..3 of `controls` (`D3D10_SB_INTERPOLATION_MODE`).
+        return @enumFromInt(@as(u4, @truncate(self.controls & 0xF)));
+    }
+};
+
+/// Pixel shader input interpolation mode (`D3D10_SB_INTERPOLATION_MODE`).
+pub const InterpolationMode = enum(u4) {
+    undefined = 0,
+    constant = 1,
+    linear = 2,
+    linear_centroid = 3,
+    linear_noperspective = 4,
+    linear_noperspective_centroid = 5,
+    linear_sample = 6,
+    linear_noperspective_sample = 7,
+    _,
 };
 
 /// Extended opcode token bitfield.
@@ -727,6 +745,7 @@ pub const Instruction = struct {
     resinfo_return_type: ResinfoReturnType = .float,
     resource_return_type: [4]u4 = .{ 0, 0, 0, 0 },
     cb_dynamic_indexed: bool = false,
+    interpolation_mode: InterpolationMode = .undefined,
     texel_offset: ?[3]i8 = null,
     temp_count: u32 = 0,
     indexable_temp_reg: u32 = 0,
@@ -1004,6 +1023,7 @@ pub fn decodeModule(allocator: std.mem.Allocator, bytes: []const u8) ParseError!
             .resource_dim = op_tok.resourceDim(),
             .resinfo_return_type = op_tok.resinfoReturnType(),
             .cb_dynamic_indexed = op_tok.cbDynamicIndexed(),
+            .interpolation_mode = op_tok.interpolationMode(),
             .texel_offset = texel_offset,
         };
 
