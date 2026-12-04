@@ -309,8 +309,8 @@ const Emitter = struct {
     ty_img_2d: u32 = 0,
     ty_sampler: u32 = 0,
     ty_sampled_img_2d: u32 = 0,
-    img_kind_types: [14][3]u32 = @splat(@splat(0)),
-    sampled_img_kind_types: [14][3]u32 = @splat(@splat(0)),
+    img_kind_types: [16][3]u32 = @splat(@splat(0)),
+    sampled_img_kind_types: [16][3]u32 = @splat(@splat(0)),
     ty_fn_void: u32 = 0,
 
     // Deduplication caches
@@ -977,7 +977,7 @@ pub fn emitSpirvWithOptions(allocator: std.mem.Allocator, ir_mod: *const ir.IrMo
                 try em.emitInst(&em.sec_types_globals, .variable, &.{ ptr_ty, v, @intFromEnum(StorageClass.uniform_constant) });
                 break :blk v;
             },
-            .storage_buffer_ro, .storage_buffer_rw => blk: {
+            .storage_buffer_ro, .storage_buffer_rw, .uav_counter => blk: {
                 const rta_ty = em.allocId();
                 try em.emitInst(&em.sec_types_globals, .type_runtime_array, &.{ rta_ty, em.ty_u32 });
                 try em.emitDecorate(rta_ty, Decoration.array_stride, &.{4});
@@ -1886,6 +1886,29 @@ pub fn emitSpirvWithOptions(allocator: std.mem.Allocator, ir_mod: *const ir.IrMo
                         try em.emitInst(&em.sec_func, .control_barrier, &.{ exec_scope, mem_scope, sem_c });
                     } else {
                         try em.emitInst(&em.sec_func, .memory_barrier, &.{ mem_scope, sem_c });
+                    }
+                },
+                .uav_counter_op => |uc| {
+                    const br = binding_res[uc.counter_binding];
+                    const c0 = try em.getConstU32(0);
+                    const ptr_ssbo_u32 = try em.getPtrType(.storage_buffer, em.ty_u32);
+                    const ptr = em.allocId();
+                    try em.emitInst(&em.sec_func, .access_chain, &.{ ptr_ssbo_u32, ptr, br.var_id, c0, c0 });
+                    const scope_dev = try em.getConstU32(1);
+                    const sem0 = try em.getConstU32(0);
+                    if (uc.is_consume) {
+                        const neg1 = try em.getConstU32(0xFFFF_FFFF);
+                        const c1 = try em.getConstU32(1);
+                        const old_u = em.allocId();
+                        try em.emitInst(&em.sec_func, .atomic_i_add, &.{ em.ty_u32, old_u, ptr, scope_dev, sem0, neg1 });
+                        const new_u = em.allocId();
+                        try em.emitInst(&em.sec_func, .i_sub, &.{ em.ty_u32, new_u, old_u, c1 });
+                        val_ids[vid] = new_u;
+                    } else {
+                        const c1 = try em.getConstU32(1);
+                        const old_u = em.allocId();
+                        try em.emitInst(&em.sec_func, .atomic_i_add, &.{ em.ty_u32, old_u, ptr, scope_dev, sem0, c1 });
+                        val_ids[vid] = old_u;
                     }
                 },
                 .atomic_uav => |au| {

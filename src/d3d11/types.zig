@@ -119,6 +119,17 @@ pub const D3D11_BUFFER_DESC = extern struct {
     StructureByteStride: u32 = 0,
 };
 
+pub const D3D11_TEXTURE1D_DESC = extern struct {
+    Width: u32 = 0,
+    MipLevels: u32 = 1,
+    ArraySize: u32 = 1,
+    Format: dxgi.DXGI_FORMAT = .R8G8B8A8_UNORM,
+    Usage: D3D11_USAGE = .DEFAULT,
+    BindFlags: u32 = 0,
+    CPUAccessFlags: u32 = 0,
+    MiscFlags: u32 = 0,
+};
+
 pub const D3D11_TEXTURE2D_DESC = extern struct {
     Width: u32 = 0,
     Height: u32 = 0,
@@ -329,6 +340,7 @@ pub fn formatBytesPerPixel(fmt: dxgi.DXGI_FORMAT) u32 {
 test "D3D11 ABI struct sizes and format BPP" {
     try std.testing.expectEqual(@as(usize, 24), @sizeOf(D3D11_VIEWPORT));
     try std.testing.expectEqual(@as(usize, 24), @sizeOf(D3D11_BUFFER_DESC));
+    try std.testing.expectEqual(@as(usize, 32), @sizeOf(D3D11_TEXTURE1D_DESC));
     try std.testing.expectEqual(@as(u32, 4), formatBytesPerPixel(.R8G8B8A8_UNORM));
     try std.testing.expectEqual(@as(u32, 16), formatBytesPerPixel(.R32G32B32A32_FLOAT));
     // Typeless and 16-bit/64-bit formats used by UE4 cubemaps, shadow maps, and LUTs

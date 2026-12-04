@@ -755,6 +755,26 @@ pub const Context = extern struct {
         self.bound_om_uavs = @splat(null);
         self.om_uav_mask = 0;
     }
+    fn applyUavInitialCounts(self: *Context, num_uavs: u32, uavs: ?[*]const ?*anyopaque, init_counts: ?[*]const u32) void {
+        const ic = init_counts orelse return;
+        const ua = uavs orelse return;
+        const count = @min(num_uavs, executor.MAX_BOUND_UAVS);
+        for (0..count) |i| {
+            const val = ic[i];
+            if (val == 0xFFFF_FFFF) continue;
+            const vp = ua[i] orelse continue;
+            const v: *res.View = @ptrCast(@alignCast(vp));
+            const cb = v.ensureCounterBuffer() orelse continue;
+            std.mem.writeInt(u32, cb.slice()[0..4], val, .little);
+            if (self.parent_device) |dev| {
+                if (dev.ensureGpuDevice()) |gpu| {
+                    if (gpu.recordFillBufferUav(cb, val)) |_| continue else |_| {}
+                }
+            }
+            cb.gpu_dirty = true;
+            cb.vk_stale = true;
+        }
+    }
     fn omSetRenderTargetsAndUavs(
         self_raw: *anyopaque,
         num_rtvs: u32,
@@ -763,7 +783,7 @@ pub const Context = extern struct {
         uav_start_slot: u32,
         num_uavs: u32,
         uavs: ?[*]const ?*anyopaque,
-        _: ?*const u32,
+        init_counts: ?*const u32,
     ) callconv(win_cc) void {
         const self = fromOpaque(self_raw);
         if (num_rtvs != 0xFFFF_FFFF) { // D3D11_KEEP_RENDER_TARGETS_AND_DEPTH_STENCIL
@@ -774,6 +794,7 @@ pub const Context = extern struct {
             self.om_uav_mask = 0;
             if (num_uavs != 0xFFFF_FFFF and uav_start_slot < executor.MAX_BOUND_UAVS) {
                 setSlotArrayCommon(res.View, executor.MAX_BOUND_UAVS, u8, &self.bound_om_uavs, &self.om_uav_mask, uav_start_slot, num_uavs, uavs);
+                if (init_counts) |ic| applyUavInitialCounts(self, num_uavs, uavs, @ptrCast(ic));
             }
         }
     }
@@ -892,7 +913,8 @@ pub const Context = extern struct {
         }
     }
     fn clearDepthStencilView(self_raw: *anyopaque, dsv_raw: ?*anyopaque, clear_flags: u32, depth: f32, stencil: u8) callconv(win_cc) void {
-        fromOpaque(self_raw).clear_calls += 1;
+        const self = fromOpaque(self_raw);
+        self.clear_calls += 1;
         const clear_d = (clear_flags & 1) != 0;
         const clear_s = (clear_flags & 2) != 0;
         if (!clear_d and !clear_s) return;
@@ -903,6 +925,27 @@ pub const Context = extern struct {
         const hdr: *const Header = @ptrCast(@alignCast(res_unk));
         if (hdr.tag == .texture2d) {
             const tex: *res.Texture2D = @ptrCast(@alignCast(res_unk));
+            const is_sub_view = (view.dsv_desc.ViewDimension == 4 or view.dsv_desc.ViewDimension == 6) or (view.dsv_desc.u0 > 0);
+            if (is_sub_view) {
+                if (game_fixes.activeHooks().on_clear != null) {
+                    var clr_hook = game_fixes.ClearHookInfo{
+                        .is_depth = true,
+                        .width = tex.desc.Width,
+                        .height = tex.desc.Height,
+                        .format = @intFromEnum(tex.desc.Format),
+                        .flags = clear_flags | 0x100,
+                        .depth = depth,
+                        .stencil = stencil,
+                    };
+                    game_fixes.onClear(&clr_hook);
+                }
+                if (self.parent_device) |dev| {
+                    if (dev.ensureGpuDevice()) |gpu| {
+                        gpu.recordClearDsvView(view, clear_flags, depth, stencil) catch {};
+                        return;
+                    }
+                }
+            }
             if (clear_d) {
                 tex.pending_clear = true;
                 tex.clear_depth = depth;
@@ -1160,17 +1203,19 @@ pub const Context = extern struct {
             b.vk_stale = true;
         } else if (hdr.tag == .texture2d) {
             const t: *res.Texture2D = @ptrCast(@alignCast(d));
-            if (dst_sub != 0) {
-                const mips = @max(t.desc.MipLevels, 1);
-                const mip = dst_sub % mips;
-                const slice_idx = dst_sub / mips;
+            const mips = @max(t.desc.MipLevels, 1);
+            const mip = dst_sub % mips;
+            const slice_idx = dst_sub / mips;
+            if (t.desc.Usage != .STAGING) {
                 if (self.parent_device) |dev| {
                     if (dev.ensureGpuDevice()) |gpu| {
-                        gpu.uploadTexture2DSubresource(t, mip, slice_idx, dst_box, @ptrCast(s), src_row_pitch) catch {};
+                        if (gpu.uploadTexture2DSubresource(t, mip, slice_idx, dst_box, @ptrCast(s), src_row_pitch)) |_| {
+                            return;
+                        } else |_| {}
                     }
                 }
-                return;
             }
+            if (dst_sub != 0) return;
             const src: [*]const u8 = @ptrCast(s);
             const dst = t.slice();
             const full_layout = d3d.formatRowPitchAndRows(t.desc.Format, t.desc.Width, t.desc.Height);
@@ -1490,6 +1535,17 @@ pub const Context = extern struct {
             db.vk_stale = true;
         }
     }
+    fn copyStructureCount(self_raw: *anyopaque, dst_buf_raw: ?*anyopaque, dst_aligned_byte_offset: u32, src_view_raw: ?*anyopaque) callconv(win_cc) void {
+        const d = dst_buf_raw orelse return;
+        const sv = src_view_raw orelse return;
+        const Header = extern struct { lpVtbl: usize, tag: res.ResourceTag };
+        const dh: *const Header = @ptrCast(@alignCast(d));
+        if (dh.tag != .buffer) return;
+        const view: *res.View = @ptrCast(@alignCast(sv));
+        const cb = view.ensureCounterBuffer() orelse return;
+        const box = d3d.D3D11_BOX{ .left = 0, .top = 0, .front = 0, .right = 4, .bottom = 1, .back = 1 };
+        copySubresourceRegion(self_raw, d, 0, dst_aligned_byte_offset, 0, 0, cb, 0, &box);
+    }
     fn csSetShader(self_raw: *anyopaque, cs: ?*anyopaque, _: ?*const anyopaque, _: u32) callconv(win_cc) void {
         fromOpaque(self_raw).bound_cs = if (cs) |p| @ptrCast(@alignCast(p)) else null;
     }
@@ -1497,9 +1553,10 @@ pub const Context = extern struct {
         const self = fromOpaque(self_raw);
         setSlotArrayCommon(res.View, executor.MAX_BOUND_SRVS, u32, &self.bound_cs_srvs, &self.cs_srv_mask, start_slot, num_views, views);
     }
-    fn csSetUnorderedAccessViews(self_raw: *anyopaque, start_slot: u32, num_uavs: u32, uavs: ?[*]const ?*anyopaque, _: ?*const u32) callconv(win_cc) void {
+    fn csSetUnorderedAccessViews(self_raw: *anyopaque, start_slot: u32, num_uavs: u32, uavs: ?[*]const ?*anyopaque, init_counts: ?*const u32) callconv(win_cc) void {
         const self = fromOpaque(self_raw);
         setSlotArrayCommon(res.View, executor.MAX_BOUND_UAVS, u8, &self.bound_cs_uavs, &self.cs_uav_mask, start_slot, num_uavs, uavs);
+        if (init_counts) |ic| applyUavInitialCounts(self, num_uavs, uavs, @ptrCast(ic));
     }
     fn csSetSamplers(self_raw: *anyopaque, start_slot: u32, num_samplers: u32, samplers: ?[*]const ?*anyopaque) callconv(win_cc) void {
         const self = fromOpaque(self_raw);
@@ -2057,7 +2114,7 @@ pub const ContextVtbl = extern struct {
     CopySubresourceRegion: *const fn (*anyopaque, ?*anyopaque, u32, u32, u32, u32, ?*anyopaque, u32, ?*const d3d.D3D11_BOX) callconv(win_cc) void,
     CopyResource: *const fn (*anyopaque, ?*anyopaque, ?*anyopaque) callconv(win_cc) void,
     UpdateSubresource: *const fn (*anyopaque, ?*anyopaque, u32, ?*const d3d.D3D11_BOX, ?*const anyopaque, u32, u32) callconv(win_cc) void,
-    CopyStructureCount: *const fn (*anyopaque, usize, usize, usize) callconv(win_cc) void,
+    CopyStructureCount: *const fn (*anyopaque, ?*anyopaque, u32, ?*anyopaque) callconv(win_cc) void,
     ClearRenderTargetView: *const fn (*anyopaque, ?*anyopaque, *const [4]f32) callconv(win_cc) void,
     ClearUnorderedAccessViewUint: *const fn (*anyopaque, ?*anyopaque, ?*const [4]u32) callconv(win_cc) void,
     ClearUnorderedAccessViewFloat: *const fn (*anyopaque, ?*anyopaque, ?*const [4]f32) callconv(win_cc) void,
@@ -2221,7 +2278,7 @@ const context_vtbl = ContextVtbl{
     .CopySubresourceRegion = Context.copySubresourceRegion,
     .CopyResource = Context.copyResource,
     .UpdateSubresource = Context.updateSubresource,
-    .CopyStructureCount = Context.noopArgs3,
+    .CopyStructureCount = Context.copyStructureCount,
     .ClearRenderTargetView = Context.clearRenderTargetView,
     .ClearUnorderedAccessViewUint = Context.clearUavUint,
     .ClearUnorderedAccessViewFloat = Context.clearUavFloat,
@@ -2451,7 +2508,7 @@ pub const VulkanBridgeSub = extern struct {
             .Format = if (fmt == .UNKNOWN) .B8G8R8A8_UNORM else fmt,
             .SampleDesc = .{ .Count = @max(sample_count, 1), .Quality = sample_quality },
             .Usage = .DEFAULT,
-            .BindFlags = d3d.D3D11_BIND_FLAG.RENDER_TARGET,
+            .BindFlags = d3d.D3D11_BIND_FLAG.RENDER_TARGET | d3d.D3D11_BIND_FLAG.SHADER_RESOURCE | d3d.D3D11_BIND_FLAG.UNORDERED_ACCESS,
         };
         const bb = res.Texture2D.create(bb_desc, null) orelse {
             out_info.* = .{};
@@ -2669,9 +2726,13 @@ pub const Device = extern struct {
         out.?.* = b;
         return HResult.S_OK;
     }
-    fn createTexture1D(_: *anyopaque, _: *const anyopaque, _: ?*const anyopaque, out: ?*?*anyopaque) callconv(win_cc) i32 {
-        if (out) |o| o.* = null;
-        return HResult.E_NOTIMPL;
+    fn createTexture1D(_: *anyopaque, desc_raw: *const anyopaque, init_raw: ?*const anyopaque, out: ?*?*anyopaque) callconv(win_cc) i32 {
+        if (out == null) return HResult.S_FALSE;
+        const desc: *const d3d.D3D11_TEXTURE1D_DESC = @ptrCast(@alignCast(desc_raw));
+        const init_data: ?*const d3d.D3D11_SUBRESOURCE_DATA = if (init_raw) |p| @ptrCast(@alignCast(p)) else null;
+        const t = res.Texture2D.create1D(desc.*, init_data) orelse return HResult.E_OUTOFMEMORY;
+        out.?.* = t;
+        return HResult.S_OK;
     }
     fn createTexture2D(_: *anyopaque, desc: *const d3d.D3D11_TEXTURE2D_DESC, init_data: ?*const d3d.D3D11_SUBRESOURCE_DATA, out: ?*?*anyopaque) callconv(win_cc) i32 {
         if (out == null) return HResult.S_FALSE;
@@ -2690,28 +2751,40 @@ pub const Device = extern struct {
     fn createSrv(_: *anyopaque, r: ?*anyopaque, desc_opt: ?*const d3d.D3D11_SHADER_RESOURCE_VIEW_DESC, out: ?*?*anyopaque) callconv(win_cc) i32 {
         if (out == null) return HResult.S_FALSE;
         const v = res.View.create(.srv, r) orelse return HResult.E_OUTOFMEMORY;
-        if (desc_opt) |d| v.srv_desc = d.*;
+        if (desc_opt) |d| {
+            v.srv_desc = d.*;
+            v.normalizeDesc();
+        }
         out.?.* = v;
         return HResult.S_OK;
     }
     fn createUav(_: *anyopaque, r: ?*anyopaque, desc_opt: ?*const d3d.D3D11_UNORDERED_ACCESS_VIEW_DESC, out: ?*?*anyopaque) callconv(win_cc) i32 {
         if (out == null) return HResult.S_FALSE;
         const v = res.View.create(.uav, r) orelse return HResult.E_OUTOFMEMORY;
-        if (desc_opt) |d| v.uav_desc = d.*;
+        if (desc_opt) |d| {
+            v.uav_desc = d.*;
+            v.normalizeDesc();
+        }
         out.?.* = v;
         return HResult.S_OK;
     }
     fn createRtv(_: *anyopaque, r: ?*anyopaque, desc_opt: ?*const d3d.D3D11_RENDER_TARGET_VIEW_DESC, out: ?*?*anyopaque) callconv(win_cc) i32 {
         if (out == null) return HResult.S_FALSE;
         const v = res.View.create(.rtv, r) orelse return HResult.E_OUTOFMEMORY;
-        if (desc_opt) |d| v.rtv_desc = d.*;
+        if (desc_opt) |d| {
+            v.rtv_desc = d.*;
+            v.normalizeDesc();
+        }
         out.?.* = v;
         return HResult.S_OK;
     }
     fn createDsv(_: *anyopaque, r: ?*anyopaque, desc_opt: ?*const d3d.D3D11_DEPTH_STENCIL_VIEW_DESC, out: ?*?*anyopaque) callconv(win_cc) i32 {
         if (out == null) return HResult.S_FALSE;
         const v = res.View.create(.dsv, r) orelse return HResult.E_OUTOFMEMORY;
-        if (desc_opt) |d| v.dsv_desc = d.*;
+        if (desc_opt) |d| {
+            v.dsv_desc = d.*;
+            v.normalizeDesc();
+        }
         out.?.* = v;
         return HResult.S_OK;
     }

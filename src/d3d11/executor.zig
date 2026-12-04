@@ -254,6 +254,29 @@ pub fn isSrgbVkFormat(fmt: vk.Format) bool {
     };
 }
 
+/// Normalizes sRGB/signed-block format variants into their canonical copy-compatible Vulkan format.
+pub fn canonicalCopyVkFormat(fmt: vk.Format) vk.Format {
+    return switch (fmt) {
+        .r8g8b8a8_srgb => .r8g8b8a8_unorm,
+        .b8g8r8a8_srgb => .b8g8r8a8_unorm,
+        .bc1_rgba_srgb_block => .bc1_rgba_unorm_block,
+        .bc2_srgb_block => .bc2_unorm_block,
+        .bc3_srgb_block => .bc3_unorm_block,
+        .bc4_snorm_block => .bc4_unorm_block,
+        .bc5_snorm_block => .bc5_unorm_block,
+        .bc6h_sfloat_block => .bc6h_ufloat_block,
+        .bc7_srgb_block => .bc7_unorm_block,
+        else => fmt,
+    };
+}
+
+/// Returns true when `vkCmdCopyImage` can copy texels/blocks directly between `a` and `b`
+/// without channel swizzling (identical formats, typeless/typed views, or sRGB/linear pairs).
+pub fn vkFormatsCopyCompatible(a: vk.Format, b: vk.Format) bool {
+    if (a == .undefined or b == .undefined) return false;
+    return canonicalCopyVkFormat(a) == canonicalCopyVkFormat(b);
+}
+
 pub fn d3dBlendOpToVk(op: u32) u32 {
     return switch (op) {
         1 => 0, // ADD
@@ -1429,6 +1452,7 @@ pub const GpuDevice = struct {
             const item = self.retired_buffers.items[i];
             if (force_all or item.last_use_epoch < oldest) {
                 if (item.buf != vk.NULL_HANDLE) {
+                    self.frame_tracker.forgetBuffer(item.buf);
                     if (self.loader.vkDestroyBuffer) |db| db(dev, item.buf, null);
                 }
                 if (item.sub_alloc.size != 0) {
@@ -1508,6 +1532,7 @@ pub const GpuDevice = struct {
                     if (self.loader.vkDestroyImageView) |dv| dv(dev, item.view, null);
                 }
                 if (item.img != vk.NULL_HANDLE) {
+                    self.frame_tracker.forgetImage(item.img);
                     if (self.loader.vkDestroyImage) |di| di(dev, item.img, null);
                 }
                 if (item.sub_alloc.size != 0) {
@@ -1998,6 +2023,7 @@ pub const GpuDevice = struct {
 
         const bci = vk.BufferCreateInfo{ .size = size, .usage = usage };
         if (create_buf(self.dev, &bci, null, &tb.buf) != .success) return error.VkBufferFailed;
+        self.frame_tracker.forgetBuffer(tb.buf);
         errdefer self.destroyTempBuffer(&tb);
 
         var req = vk.MemoryRequirements{};
@@ -2040,6 +2066,7 @@ pub const GpuDevice = struct {
 
     fn destroyTempBuffer(self: *GpuDevice, tb: *TempBuffer) void {
         if (tb.buf != vk.NULL_HANDLE) {
+            self.frame_tracker.forgetBuffer(tb.buf);
             if (self.loader.vkDestroyBuffer) |d| d(self.dev, tb.buf, null);
             tb.buf = vk.NULL_HANDLE;
         }
@@ -2078,6 +2105,7 @@ pub const GpuDevice = struct {
         var vk_buf: vk.Buffer = vk.NULL_HANDLE;
         const bci = vk.BufferCreateInfo{ .size = size, .usage = all_usage };
         if (create_buf(self.dev, &bci, null, &vk_buf) != .success) return error.VkBufferFailed;
+        self.frame_tracker.forgetBuffer(vk_buf);
         errdefer if (self.loader.vkDestroyBuffer) |db| db(self.dev, vk_buf, null);
 
         var req = vk.MemoryRequirements{};
@@ -2524,6 +2552,7 @@ pub const GpuDevice = struct {
         };
         var img: vk.Image = vk.NULL_HANDLE;
         if (create_img(self.dev, &ici, null, &img) != .success) return error.VkImageFailed;
+        self.frame_tracker.forgetImage(img);
 
         var req = vk.MemoryRequirements{};
         get_req(self.dev, img, &req);
@@ -2625,6 +2654,7 @@ pub const GpuDevice = struct {
         };
         var img: vk.Image = vk.NULL_HANDLE;
         if (create_img(self.dev, &ici, null, &img) != .success) return error.VkImageFailed;
+        self.frame_tracker.forgetImage(img);
         var req = vk.MemoryRequirements{};
         get_req(self.dev, img, &req);
         const mt = findMemoryType(&self.mem_props, req.memoryTypeBits, vk.MemoryPropertyFlags.DEVICE_LOCAL) orelse
@@ -2746,7 +2776,7 @@ pub const GpuDevice = struct {
                             out.layer_count = 1;
                         }
                     },
-                    5 => { // TEXTURE2DARRAY
+                    3, 5 => { // TEXTURE1DARRAY / TEXTURE2DARRAY
                         out.view_type = 5;
                         out.base_layer = @min(v.srv_desc.u2, tex_layers - 1);
                         const rem = tex_layers - out.base_layer;
@@ -2812,7 +2842,7 @@ pub const GpuDevice = struct {
                 const dim = v.rtv_desc.ViewDimension;
                 out.base_mip = @min(v.rtv_desc.u0, tex_mips - 1);
                 out.level_count = 1;
-                if (dim == 5) { // TEXTURE2DARRAY
+                if (dim == 3 or dim == 5) { // TEXTURE1DARRAY / TEXTURE2DARRAY
                     out.base_layer = @min(v.rtv_desc.u1, tex_layers - 1);
                     const rem = tex_layers - out.base_layer;
                     out.layer_count = if (v.rtv_desc.u2 == 0 or v.rtv_desc.u2 == 0xFFFF_FFFF) rem else @max(@min(v.rtv_desc.u2, rem), 1);
@@ -2834,7 +2864,7 @@ pub const GpuDevice = struct {
                 const dim = v.uav_desc.ViewDimension;
                 out.base_mip = @min(v.uav_desc.u0, tex_mips - 1);
                 out.level_count = 1;
-                if (dim == 5) { // TEXTURE2DARRAY
+                if (dim == 3 or dim == 5) { // TEXTURE1DARRAY / TEXTURE2DARRAY
                     out.view_type = 5;
                     out.base_layer = @min(v.uav_desc.u1, tex_layers - 1);
                     const rem = tex_layers - out.base_layer;
@@ -2850,7 +2880,7 @@ pub const GpuDevice = struct {
                 const dim = v.dsv_desc.ViewDimension;
                 out.base_mip = @min(v.dsv_desc.u0, tex_mips - 1);
                 out.level_count = 1;
-                if (dim == 4) { // TEXTURE2DARRAY
+                if (dim == 2 or dim == 4) { // TEXTURE1DARRAY / TEXTURE2DARRAY
                     out.base_layer = @min(v.dsv_desc.u1, tex_layers - 1);
                     const rem = tex_layers - out.base_layer;
                     out.layer_count = if (v.dsv_desc.u2 == 0 or v.dsv_desc.u2 == 0xFFFF_FFFF) rem else @max(@min(v.dsv_desc.u2, rem), 1);
@@ -2890,9 +2920,11 @@ pub const GpuDevice = struct {
 
         const params = resolveTexture2DViewParams(v, tex, base_fmt, self.features.image_cube_array);
         const is_depth_tex = (base_fmt == .d32_sfloat or base_fmt == .d32_sfloat_s8_uint or base_fmt == .d24_unorm_s8_uint or base_fmt == .d16_unorm);
+        // `tex.vk_view` is created with baseMipLevel=0, levelCount=1, layerCount=1 (safe for single-mip RTVs/DSVs).
+        // Multi-mip SRVs (`level_count > 1`) must allocate their own view covering all requested mip levels.
         const matches_default = !is_depth_tex and !is_depth and
             params.view_type == 1 and
-            params.base_mip == 0 and params.level_count == @max(tex.vk_mip_levels, 1) and
+            params.base_mip == 0 and params.level_count == 1 and
             params.base_layer == 0 and params.layer_count == 1 and
             params.format == base_fmt;
         const matches_default_dsv = is_depth and
@@ -3366,37 +3398,44 @@ pub const GpuDevice = struct {
                             const hdr: *const Header = @ptrCast(@alignCast(r_unk));
                             if (hdr.tag == .texture2d) {
                                 const tex: *res.Texture2D = @ptrCast(@alignCast(r_unk));
-                                var shared = false;
+                                var shared_rtv = false;
+                                var shared_dsv = false;
+                                var shared_uav = false;
                                 if (rtv_texs) |rts| {
                                     for (0..rtv_count) |ri| {
                                         if (rts[ri] == tex) {
                                             if (rtv_is_srv) |flags| flags[ri] = true;
-                                            shared = true;
+                                            shared_rtv = true;
                                         }
                                     }
                                 }
                                 if (dsv_tex != null and dsv_tex.? == tex) {
                                     if (dsv_is_srv) |df| df.* = true;
-                                    shared = true;
+                                    shared_dsv = true;
                                 }
                                 for (uav_res_ptrs) |up| {
                                     if (up != null and up.? == @as(*anyopaque, @ptrCast(r_unk))) {
-                                        shared = true;
+                                        shared_uav = true;
                                         break;
                                     }
                                 }
+                                const shared = shared_rtv or shared_dsv or shared_uav;
                                 const desired_layout: vk.ImageLayout = if (shared) .general else .shader_read_only_optimal;
                                 const promote_r16_depth = is_dref and tex.vk_image == vk.NULL_HANDLE and
                                     (tex.desc.Format == .R16_UNORM or tex.desc.Format == .R16_TYPELESS) and
                                     (tex.desc.BindFlags & (0x20 | 0x80)) == 0;
                                 const is_d = promote_r16_depth or (tex.desc.BindFlags & 0x40) != 0 or isStencilFormat(tex.desc.Format) or tex.desc.Format == .D32_FLOAT or tex.desc.Format == .D16_UNORM;
                                 const needs_prep = (tex.vk_image == vk.NULL_HANDLE) or
-                                    (!is_d and (tex.pending_clear or tex.gpu_dirty)) or
+                                    (if (is_d) (tex.pending_clear or tex.pending_stencil_clear) else (tex.pending_clear or tex.gpu_dirty)) or
                                     (tex.vk_layout != desired_layout) or
                                     (!shared and self.isImageActiveAttachment(tex.vk_image));
                                 if (needs_prep) self.endActiveRendering();
                                 try self.ensurePersistentImage(tex, is_d, false);
-                                if (!is_d) {
+                                if (is_d) {
+                                    if (tex.pending_clear or tex.pending_stencil_clear) {
+                                        try self.clearDepthTextureIfPending(tex);
+                                    }
+                                } else {
                                     if (tex.pending_clear) {
                                         try self.clearTextureIfPending(tex);
                                     } else if (tex.gpu_dirty) {
@@ -3409,10 +3448,20 @@ pub const GpuDevice = struct {
                                     vk.ImageAspectFlags.DEPTH
                                 else
                                     vk.ImageAspectFlags.COLOR;
+                                var dst_stage = stage2;
+                                var dst_access = vk.AccessFlags2.SHADER_SAMPLED_READ;
+                                if (shared_dsv) {
+                                    dst_stage |= vk.PipelineStageFlags2.EARLY_FRAGMENT_TESTS | vk.PipelineStageFlags2.LATE_FRAGMENT_TESTS;
+                                    dst_access |= vk.AccessFlags2.DEPTH_STENCIL_ATTACHMENT_READ;
+                                }
+                                if (shared_rtv) {
+                                    dst_stage |= vk.PipelineStageFlags2.COLOR_ATTACHMENT_OUTPUT;
+                                    dst_access |= vk.AccessFlags2.COLOR_ATTACHMENT_READ | vk.AccessFlags2.COLOR_ATTACHMENT_WRITE;
+                                }
                                 if (try self.frame_tracker.transitionImage(tex.vk_image, aspect, .{
                                     .layout = desired_layout,
-                                    .stage = stage2,
-                                    .access = vk.AccessFlags2.SHADER_SAMPLED_READ,
+                                    .stage = dst_stage,
+                                    .access = dst_access,
                                     .is_write = false,
                                 })) {
                                     self.endActiveRendering();
@@ -3783,6 +3832,37 @@ pub const GpuDevice = struct {
                     out.write_count.* += 1;
                     out.desc_hash.* = mixHash(out.desc_hash.*, (@as(u64, b) << 16) | (@as(u64, stage_flag) << 8) | 6);
                 },
+                .uav_counter => {
+                    if (out.buf_count.* >= MAX_DESCS) break;
+                    const bi = out.buf_count.*;
+                    out.buf_count.* += 1;
+                    out.buf_infos[bi] = .{ .buffer = self.dummy_buf, .offset = 0, .range = 16 };
+                    if (uavs_opt) |uavs| {
+                        if (slot < MAX_BOUND_UAVS and uavs[slot] != null) {
+                            const uav = uavs[slot].?;
+                            if (uav.ensureCounterBuffer()) |cbuf| {
+                                const resolved = try self.resolveBufferForDraw(cbuf);
+                                if (try self.frame_tracker.accessBuffer(resolved.buffer, .{
+                                    .stage = stage2,
+                                    .access = vk.AccessFlags2.SHADER_STORAGE_READ | vk.AccessFlags2.SHADER_STORAGE_WRITE,
+                                    .is_write = true,
+                                })) {
+                                    self.endActiveRendering();
+                                }
+                                out.buf_infos[bi] = .{
+                                    .buffer = resolved.buffer,
+                                    .offset = resolved.base_offset,
+                                    .range = @max(@min(resolved.capacity, 16), 4),
+                                };
+                            }
+                        }
+                    }
+                    out.dsl_bindings[out.dsl_count.*] = .{ .binding = b, .descriptorType = .storage_buffer, .descriptorCount = 1, .stageFlags = stage_flag };
+                    out.dsl_count.* += 1;
+                    out.writes[out.write_count.*] = .{ .dstBinding = b, .descriptorCount = 1, .descriptorType = .storage_buffer, .pBufferInfo = @ptrCast(&out.buf_infos[bi]) };
+                    out.write_count.* += 1;
+                    out.desc_hash.* = mixHash(out.desc_hash.*, (@as(u64, b) << 16) | (@as(u64, stage_flag) << 8) | 12);
+                },
                 .storage_image_2d => {
                     if (out.img_count.* >= MAX_DESCS) break;
                     const ii = out.img_count.*;
@@ -3989,12 +4069,14 @@ pub const GpuDevice = struct {
         const sd = so.sampler_desc;
         const flt = d3dFilterToVk(sd.Filter);
         const is_cmp = (sd.Filter & 0x80) != 0;
-        const want_aniso = (sd.Filter & 0x40) != 0 or sd.MaxAnisotropy > 1;
+        // Per D3D11 spec, MaxAnisotropy applies only to ANISOTROPIC / COMPARISON_ANISOTROPIC filters (bit 0x40).
+        const want_aniso = (sd.Filter & 0x40) != 0;
         const enable_aniso = self.features.sampler_anisotropy and want_aniso;
         const max_aniso: f32 = if (enable_aniso)
             std.math.clamp(@as(f32, @floatFromInt(@max(sd.MaxAnisotropy, 1))), 1.0, self.features.max_sampler_anisotropy)
         else
             1.0;
+        const mip_lod_bias: f32 = if (std.math.isNan(sd.MipLODBias)) 0.0 else std.math.clamp(sd.MipLODBias, -15.0, 15.0);
         const min_lod: f32 = if (std.math.isNan(sd.MinLOD)) 0.0 else std.math.clamp(sd.MinLOD, 0.0, 1000.0);
         const max_lod: f32 = if (std.math.isNan(sd.MaxLOD)) 1000.0 else std.math.clamp(sd.MaxLOD, min_lod, 1000.0);
         const sci = vk.SamplerCreateInfo{
@@ -4004,7 +4086,7 @@ pub const GpuDevice = struct {
             .addressModeU = d3dAddressModeToVk(sd.AddressU),
             .addressModeV = d3dAddressModeToVk(sd.AddressV),
             .addressModeW = d3dAddressModeToVk(sd.AddressW),
-            .mipLodBias = sd.MipLODBias,
+            .mipLodBias = mip_lod_bias,
             .anisotropyEnable = if (enable_aniso) vk.TRUE else vk.FALSE,
             .maxAnisotropy = max_aniso,
             .compareEnable = if (is_cmp) vk.TRUE else vk.FALSE,
@@ -4323,7 +4405,11 @@ pub const GpuDevice = struct {
         try self.ensurePersistentImage(tex, false, false);
         if (mip >= tex.vk_mip_levels or array_slice >= tex.vk_array_layers) return;
 
-        if (tex.gpu_dirty) try self.uploadTextureData(tex);
+        if (tex.pending_clear) {
+            try self.clearTextureIfPending(tex);
+        } else if (tex.gpu_dirty) {
+            try self.uploadTextureData(tex);
+        }
 
         const mw = res.mipDim(tex.desc.Width, mip);
         const mh = res.mipDim(tex.desc.Height, mip);
@@ -4385,6 +4471,7 @@ pub const GpuDevice = struct {
         cmd_copy_b2i(self.frame_cmd, src_buf, tex.vk_image, .transfer_dst_optimal, 1, &region);
         tex.vk_layout = .transfer_dst_optimal;
         tex.has_contents = true;
+        tex.cpu_stale = true;
     }
 
     /// GPU-ordered UAV buffer fill (`vkCmdFillBuffer`) matching ClearUnorderedAccessViewUint/Float.
@@ -4986,6 +5073,129 @@ pub const GpuDevice = struct {
         tex.gpu_dirty = false;
     }
 
+    /// GPU-ordered clear of a specific DSV view (array slice, cubemap face, or mip > 0).
+    pub fn recordClearDsvView(self: *GpuDevice, view: *res.View, clear_flags: u32, depth: f32, stencil: u8) !void {
+        const clear_d = (clear_flags & 1) != 0;
+        const clear_s = (clear_flags & 2) != 0;
+        if (!clear_d and !clear_s) return;
+        const cmd_begin_rend = self.loader.vkCmdBeginRendering orelse return error.MissingVulkanFn;
+        const cmd_end_rend = self.loader.vkCmdEndRendering orelse return error.MissingVulkanFn;
+        const cmd_barrier2 = self.loader.vkCmdPipelineBarrier2 orelse return error.MissingVulkanFn;
+        const res_unk = view.resource orelse return;
+        const Header = extern struct { lpVtbl: usize, tag: res.ResourceTag };
+        const hdr: *const Header = @ptrCast(@alignCast(res_unk));
+        if (hdr.tag != .texture2d) return;
+        const tex: *res.Texture2D = @ptrCast(@alignCast(res_unk));
+
+        try self.ensureFrameActive();
+        self.endActiveRendering();
+        try self.ensurePersistentImage(tex, true, false);
+        const iv = self.ensureViewImageView(view, tex, true);
+
+        const aspect: u32 = if (tex.has_stencil) (vk.ImageAspectFlags.DEPTH | vk.ImageAspectFlags.STENCIL) else vk.ImageAspectFlags.DEPTH;
+        _ = try self.frame_tracker.transitionImage(tex.vk_image, aspect, .{
+            .layout = .depth_stencil_attachment_optimal,
+            .stage = vk.PipelineStageFlags2.EARLY_FRAGMENT_TESTS | vk.PipelineStageFlags2.LATE_FRAGMENT_TESTS,
+            .access = vk.AccessFlags2.DEPTH_STENCIL_ATTACHMENT_READ | vk.AccessFlags2.DEPTH_STENCIL_ATTACHMENT_WRITE,
+            .is_write = true,
+        });
+        self.frame_tracker.flush(self.frame_cmd, cmd_barrier2);
+
+        const depth_att = vk.RenderingAttachmentInfo{
+            .imageView = iv.view,
+            .imageLayout = .depth_stencil_attachment_optimal,
+            .loadOp = if (clear_d or tex.vk_layout == .undefined) .clear else .load,
+            .storeOp = .store,
+            .clearValue = .{ .depthStencil = .{ .depth = if (clear_d) depth else tex.clear_depth, .stencil = if (clear_s) stencil else tex.clear_stencil } },
+        };
+        const stencil_att = vk.RenderingAttachmentInfo{
+            .imageView = iv.view,
+            .imageLayout = .depth_stencil_attachment_optimal,
+            .loadOp = if (clear_s or tex.vk_layout == .undefined) .clear else .load,
+            .storeOp = .store,
+            .clearValue = .{ .depthStencil = .{ .depth = if (clear_d) depth else tex.clear_depth, .stencil = if (clear_s) stencil else tex.clear_stencil } },
+        };
+        const rend_info = vk.RenderingInfo{
+            .renderArea = .{
+                .offset = .{ .x = 0, .y = 0 },
+                .extent = .{ .width = res.mipDim(tex.desc.Width, iv.base_mip), .height = res.mipDim(tex.desc.Height, iv.base_mip) },
+            },
+            .layerCount = @max(iv.layer_count, 1),
+            .colorAttachmentCount = 0,
+            .pColorAttachments = null,
+            .pDepthAttachment = &depth_att,
+            .pStencilAttachment = if (tex.has_stencil) &stencil_att else null,
+        };
+        cmd_begin_rend(self.frame_cmd, &rend_info);
+        cmd_end_rend(self.frame_cmd);
+
+        tex.vk_layout = .depth_stencil_attachment_optimal;
+        if (clear_d) {
+            tex.clear_depth = depth;
+            tex.pending_clear = false;
+        }
+        if (clear_s) {
+            tex.clear_stencil = stencil;
+            tex.pending_stencil_clear = false;
+        }
+        tex.has_contents = true;
+        tex.cpu_stale = true;
+        tex.gpu_dirty = false;
+        self.pending_draws += 1;
+    }
+
+    /// Executes a deferred depth/stencil clear before a depth texture is sampled as SRV or copied
+    /// without an intervening draw pass (e.g., shadow cascades with zero casters).
+    fn clearDepthTextureIfPending(self: *GpuDevice, tex: *res.Texture2D) !void {
+        if (!tex.pending_clear and !tex.pending_stencil_clear) return;
+        self.endActiveRendering();
+        const cmd_begin_rend = self.loader.vkCmdBeginRendering orelse return error.MissingVulkanFn;
+        const cmd_end_rend = self.loader.vkCmdEndRendering orelse return error.MissingVulkanFn;
+        const cmd_barrier2 = self.loader.vkCmdPipelineBarrier2 orelse return error.MissingVulkanFn;
+
+        try self.ensurePersistentImage(tex, true, false);
+        const aspect: u32 = if (tex.has_stencil) (vk.ImageAspectFlags.DEPTH | vk.ImageAspectFlags.STENCIL) else vk.ImageAspectFlags.DEPTH;
+        _ = try self.frame_tracker.transitionImage(tex.vk_image, aspect, .{
+            .layout = .depth_stencil_attachment_optimal,
+            .stage = vk.PipelineStageFlags2.EARLY_FRAGMENT_TESTS | vk.PipelineStageFlags2.LATE_FRAGMENT_TESTS,
+            .access = vk.AccessFlags2.DEPTH_STENCIL_ATTACHMENT_READ | vk.AccessFlags2.DEPTH_STENCIL_ATTACHMENT_WRITE,
+            .is_write = true,
+        });
+        self.frame_tracker.flush(self.frame_cmd, cmd_barrier2);
+
+        const depth_att = vk.RenderingAttachmentInfo{
+            .imageView = tex.vk_view,
+            .imageLayout = .depth_stencil_attachment_optimal,
+            .loadOp = if (tex.pending_clear or tex.vk_layout == .undefined) .clear else .load,
+            .storeOp = .store,
+            .clearValue = .{ .depthStencil = .{ .depth = tex.clear_depth, .stencil = tex.clear_stencil } },
+        };
+        const stencil_att = vk.RenderingAttachmentInfo{
+            .imageView = tex.vk_view,
+            .imageLayout = .depth_stencil_attachment_optimal,
+            .loadOp = if (tex.pending_stencil_clear or tex.vk_layout == .undefined) .clear else .load,
+            .storeOp = .store,
+            .clearValue = .{ .depthStencil = .{ .depth = tex.clear_depth, .stencil = tex.clear_stencil } },
+        };
+        const rend_info = vk.RenderingInfo{
+            .renderArea = .{ .offset = .{ .x = 0, .y = 0 }, .extent = .{ .width = tex.desc.Width, .height = tex.desc.Height } },
+            .layerCount = 1,
+            .colorAttachmentCount = 0,
+            .pColorAttachments = null,
+            .pDepthAttachment = &depth_att,
+            .pStencilAttachment = if (tex.has_stencil) &stencil_att else null,
+        };
+        cmd_begin_rend(self.frame_cmd, &rend_info);
+        cmd_end_rend(self.frame_cmd);
+
+        tex.vk_layout = .depth_stencil_attachment_optimal;
+        tex.pending_clear = false;
+        tex.pending_stencil_clear = false;
+        tex.has_contents = true;
+        tex.cpu_stale = true;
+        tex.gpu_dirty = false;
+    }
+
     /// Direct GPU-to-GPU blit from a D3D11 backbuffer Texture2D into a Vulkan swapchain image,
     /// submitting the entire frame + blit in a single async queue submit with zero CPU readback.
     pub fn presentBackbufferToImage(
@@ -5028,7 +5238,7 @@ pub const GpuDevice = struct {
         self.frame_tracker.flush(self.frame_cmd, cmd_barrier2);
 
         const dst_pre = [_]vk.ImageMemoryBarrier2{.{
-            .srcStageMask = vk.PipelineStageFlags2.TOP_OF_PIPE,
+            .srcStageMask = vk.PipelineStageFlags2.BLIT,
             .srcAccessMask = vk.AccessFlags2.NONE,
             .dstStageMask = vk.PipelineStageFlags2.BLIT,
             .dstAccessMask = vk.AccessFlags2.TRANSFER_WRITE,
@@ -5191,18 +5401,28 @@ pub const GpuDevice = struct {
         const dst_layout = d3d.formatRowPitchAndRows(dst.desc.Format, dst.desc.Width, dst.desc.Height);
         const is_d = (src.desc.BindFlags & 0x40) != 0 or (dst.desc.BindFlags & 0x40) != 0 or
             isStencilFormat(src.desc.Format) or src.desc.Format == .D32_FLOAT or src.desc.Format == .D16_UNORM;
-        const same_fmt = (src.desc.Format == dst.desc.Format);
-        if (src_layout.block_dim != 1 or dst_layout.block_dim != 1 or is_d or same_fmt) {
-            if (!same_fmt) return false;
+        const src_vk_guess = if (src.vk_fmt != .undefined) src.vk_fmt else dxgi.toVkFormat(src.desc.Format);
+        const dst_vk_guess = if (dst.vk_fmt != .undefined) dst.vk_fmt else dxgi.toVkFormat(dst.desc.Format);
+        const copy_compat = (src.desc.Format == dst.desc.Format) or vkFormatsCopyCompatible(src_vk_guess, dst_vk_guess);
+        if (src_layout.block_dim != 1 or dst_layout.block_dim != 1 or is_d or copy_compat) {
+            if (!copy_compat) return false;
             const cmd_copy_img = self.loader.vkCmdCopyImage orelse return false;
             const cmd_barrier2 = self.loader.vkCmdPipelineBarrier2 orelse return false;
             self.ensureFrameActive() catch return false;
             self.endActiveRendering();
             self.ensurePersistentImage(src, is_d, !is_d and (src.desc.BindFlags & 0x20) != 0) catch return false;
             self.ensurePersistentImage(dst, is_d, !is_d and (dst.desc.BindFlags & 0x20) != 0) catch return false;
+            if (!vkFormatsCopyCompatible(src.vk_fmt, dst.vk_fmt)) return false;
             if (src_mip >= src.vk_mip_levels or src_slice >= src.vk_array_layers) return false;
             if (dst_mip >= dst.vk_mip_levels or dst_slice >= dst.vk_array_layers) return false;
-            if (!is_d) {
+            if (is_d) {
+                if (src.pending_clear or src.pending_stencil_clear) {
+                    self.clearDepthTextureIfPending(src) catch return false;
+                }
+                if (dst.pending_clear or dst.pending_stencil_clear) {
+                    self.clearDepthTextureIfPending(dst) catch return false;
+                }
+            } else {
                 if (src.pending_clear) {
                     self.clearTextureIfPending(src) catch return false;
                 } else if (src.gpu_dirty and src.has_contents) {
@@ -5220,18 +5440,30 @@ pub const GpuDevice = struct {
                 vk.ImageAspectFlags.DEPTH
             else
                 vk.ImageAspectFlags.COLOR;
-            _ = self.frame_tracker.transitionImage(src.vk_image, aspect, .{
-                .layout = .transfer_src_optimal,
-                .stage = vk.PipelineStageFlags2.COPY,
-                .access = vk.AccessFlags2.TRANSFER_READ,
-                .is_write = false,
-            }) catch return false;
-            _ = self.frame_tracker.transitionImage(dst.vk_image, aspect, .{
-                .layout = .transfer_dst_optimal,
-                .stage = vk.PipelineStageFlags2.COPY,
-                .access = vk.AccessFlags2.TRANSFER_WRITE,
-                .is_write = true,
-            }) catch return false;
+            const is_self_copy = (src.vk_image == dst.vk_image);
+            const src_copy_layout: vk.ImageLayout = if (is_self_copy) .general else .transfer_src_optimal;
+            const dst_copy_layout: vk.ImageLayout = if (is_self_copy) .general else .transfer_dst_optimal;
+            if (is_self_copy) {
+                _ = self.frame_tracker.transitionImage(src.vk_image, aspect, .{
+                    .layout = .general,
+                    .stage = vk.PipelineStageFlags2.COPY,
+                    .access = vk.AccessFlags2.TRANSFER_READ | vk.AccessFlags2.TRANSFER_WRITE,
+                    .is_write = true,
+                }) catch return false;
+            } else {
+                _ = self.frame_tracker.transitionImage(src.vk_image, aspect, .{
+                    .layout = .transfer_src_optimal,
+                    .stage = vk.PipelineStageFlags2.COPY,
+                    .access = vk.AccessFlags2.TRANSFER_READ,
+                    .is_write = false,
+                }) catch return false;
+                _ = self.frame_tracker.transitionImage(dst.vk_image, aspect, .{
+                    .layout = .transfer_dst_optimal,
+                    .stage = vk.PipelineStageFlags2.COPY,
+                    .access = vk.AccessFlags2.TRANSFER_WRITE,
+                    .is_write = true,
+                }) catch return false;
+            }
             self.frame_tracker.flush(self.frame_cmd, cmd_barrier2);
             const region = [_]vk.ImageCopy{.{
                 .srcSubresource = .{ .aspectMask = aspect, .mipLevel = src_mip, .baseArrayLayer = src_slice, .layerCount = 1 },
@@ -5240,10 +5472,11 @@ pub const GpuDevice = struct {
                 .dstOffset = .{ .x = @intCast(dst_x), .y = @intCast(dst_y), .z = 0 },
                 .extent = .{ .width = copy_w, .height = copy_h, .depth = 1 },
             }};
-            cmd_copy_img(self.frame_cmd, src.vk_image, .transfer_src_optimal, dst.vk_image, .transfer_dst_optimal, 1, &region);
-            src.vk_layout = .transfer_src_optimal;
-            dst.vk_layout = .transfer_dst_optimal;
+            cmd_copy_img(self.frame_cmd, src.vk_image, src_copy_layout, dst.vk_image, dst_copy_layout, 1, &region);
+            src.vk_layout = src_copy_layout;
+            dst.vk_layout = dst_copy_layout;
             dst.pending_clear = false;
+            dst.pending_stencil_clear = false;
             dst.has_contents = true;
             dst.gpu_dirty = false;
             dst.cpu_stale = true;
@@ -5276,18 +5509,30 @@ pub const GpuDevice = struct {
             }
         }
 
-        _ = self.frame_tracker.transitionImage(src.vk_image, vk.ImageAspectFlags.COLOR, .{
-            .layout = .transfer_src_optimal,
-            .stage = vk.PipelineStageFlags2.BLIT,
-            .access = vk.AccessFlags2.TRANSFER_READ,
-            .is_write = false,
-        }) catch return false;
-        _ = self.frame_tracker.transitionImage(dst.vk_image, vk.ImageAspectFlags.COLOR, .{
-            .layout = .transfer_dst_optimal,
-            .stage = vk.PipelineStageFlags2.BLIT,
-            .access = vk.AccessFlags2.TRANSFER_WRITE,
-            .is_write = true,
-        }) catch return false;
+        const is_self_blit = (src.vk_image == dst.vk_image);
+        const src_blit_layout: vk.ImageLayout = if (is_self_blit) .general else .transfer_src_optimal;
+        const dst_blit_layout: vk.ImageLayout = if (is_self_blit) .general else .transfer_dst_optimal;
+        if (is_self_blit) {
+            _ = self.frame_tracker.transitionImage(src.vk_image, vk.ImageAspectFlags.COLOR, .{
+                .layout = .general,
+                .stage = vk.PipelineStageFlags2.BLIT,
+                .access = vk.AccessFlags2.TRANSFER_READ | vk.AccessFlags2.TRANSFER_WRITE,
+                .is_write = true,
+            }) catch return false;
+        } else {
+            _ = self.frame_tracker.transitionImage(src.vk_image, vk.ImageAspectFlags.COLOR, .{
+                .layout = .transfer_src_optimal,
+                .stage = vk.PipelineStageFlags2.BLIT,
+                .access = vk.AccessFlags2.TRANSFER_READ,
+                .is_write = false,
+            }) catch return false;
+            _ = self.frame_tracker.transitionImage(dst.vk_image, vk.ImageAspectFlags.COLOR, .{
+                .layout = .transfer_dst_optimal,
+                .stage = vk.PipelineStageFlags2.BLIT,
+                .access = vk.AccessFlags2.TRANSFER_WRITE,
+                .is_write = true,
+            }) catch return false;
+        }
         self.frame_tracker.flush(self.frame_cmd, cmd_barrier2);
 
         const region = [_]vk.ImageBlit{.{
@@ -5302,9 +5547,9 @@ pub const GpuDevice = struct {
                 .{ .x = @intCast(dst_x + copy_w), .y = @intCast(dst_y + copy_h), .z = 1 },
             },
         }};
-        cmd_blit(self.frame_cmd, src.vk_image, .transfer_src_optimal, dst.vk_image, .transfer_dst_optimal, 1, &region, 0);
-        src.vk_layout = .transfer_src_optimal;
-        dst.vk_layout = .transfer_dst_optimal;
+        cmd_blit(self.frame_cmd, src.vk_image, src_blit_layout, dst.vk_image, dst_blit_layout, 1, &region, 0);
+        src.vk_layout = src_blit_layout;
+        dst.vk_layout = dst_blit_layout;
         dst.pending_clear = false;
         dst.has_contents = true;
         dst.gpu_dirty = false;
@@ -6192,11 +6437,15 @@ pub const GpuDevice = struct {
                 else
                     vk.ImageAspectFlags.DEPTH;
                 const d_layout: vk.ImageLayout = if (dsv_is_srv) .general else .depth_stencil_attachment_optimal;
+                const dsv_ro_stencil = if (state.dsv_view) |dv| (dv.dsv_desc.Flags & 2) != 0 else false;
+                const ds_writes_stencil = has_stencil and !dsv_ro_stencil and
+                    (if (state.depth_stencil) |d| (d.depth_stencil_desc.StencilEnable != 0 and d.depth_stencil_desc.StencilWriteMask != 0) else false);
+                const dsv_is_write = !dsv_is_srv or ds_writes_stencil;
                 _ = try self.frame_tracker.transitionImage(dtex.vk_image, d_aspect, .{
                     .layout = d_layout,
                     .stage = vk.PipelineStageFlags2.EARLY_FRAGMENT_TESTS | vk.PipelineStageFlags2.LATE_FRAGMENT_TESTS | (if (dsv_is_srv) vk.PipelineStageFlags2.FRAGMENT_SHADER else 0),
-                    .access = vk.AccessFlags2.DEPTH_STENCIL_ATTACHMENT_WRITE | vk.AccessFlags2.DEPTH_STENCIL_ATTACHMENT_READ | (if (dsv_is_srv) vk.AccessFlags2.SHADER_SAMPLED_READ else 0),
-                    .is_write = !dsv_is_srv,
+                    .access = (if (dsv_is_write) vk.AccessFlags2.DEPTH_STENCIL_ATTACHMENT_WRITE else 0) | vk.AccessFlags2.DEPTH_STENCIL_ATTACHMENT_READ | (if (dsv_is_srv) vk.AccessFlags2.SHADER_SAMPLED_READ else 0),
+                    .is_write = dsv_is_write,
                 });
             }
             self.frame_tracker.flush(self.frame_cmd, cmd_barrier2);

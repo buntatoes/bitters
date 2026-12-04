@@ -33,6 +33,24 @@ pub const ID3D11BufferVtbl = extern struct {
     GetDesc: *const fn (*anyopaque, *d3d.D3D11_BUFFER_DESC) callconv(win_cc) void,
 };
 
+pub const ID3D11Texture1DVtbl = extern struct {
+    // IUnknown (0..2)
+    QueryInterface: *const fn (*anyopaque, *const abi.Guid, *?*anyopaque) callconv(win_cc) i32,
+    AddRef: *const fn (*anyopaque) callconv(win_cc) u32,
+    Release: *const fn (*anyopaque) callconv(win_cc) u32,
+    // ID3D11DeviceChild (3..6)
+    GetDevice: *const fn (*anyopaque, *?*anyopaque) callconv(win_cc) void,
+    GetPrivateData: *const fn (*anyopaque, *const abi.Guid, *u32, ?*anyopaque) callconv(win_cc) i32,
+    SetPrivateData: *const fn (*anyopaque, *const abi.Guid, u32, ?*const anyopaque) callconv(win_cc) i32,
+    SetPrivateDataInterface: *const fn (*anyopaque, *const abi.Guid, ?*const anyopaque) callconv(win_cc) i32,
+    // ID3D11Resource (7..9)
+    GetType: *const fn (*anyopaque, *d3d.D3D11_RESOURCE_DIMENSION) callconv(win_cc) void,
+    SetEvictionPriority: *const fn (*anyopaque, u32) callconv(win_cc) void,
+    GetEvictionPriority: *const fn (*anyopaque) callconv(win_cc) u32,
+    // ID3D11Texture1D (10)
+    GetDesc: *const fn (*anyopaque, *d3d.D3D11_TEXTURE1D_DESC) callconv(win_cc) void,
+};
+
 pub const ID3D11Texture2DVtbl = extern struct {
     // IUnknown (0..2)
     QueryInterface: *const fn (*anyopaque, *const abi.Guid, *?*anyopaque) callconv(win_cc) i32,
@@ -115,6 +133,10 @@ comptime {
     abi.assertVtableCount(ID3D11BufferVtbl, 11);
     abi.assertVtableSlot(ID3D11BufferVtbl, "GetType", 7);
     abi.assertVtableSlot(ID3D11BufferVtbl, "GetDesc", 10);
+
+    abi.assertVtableCount(ID3D11Texture1DVtbl, 11);
+    abi.assertVtableSlot(ID3D11Texture1DVtbl, "GetType", 7);
+    abi.assertVtableSlot(ID3D11Texture1DVtbl, "GetDesc", 10);
 
     abi.assertVtableCount(ID3D11Texture2DVtbl, 11);
     abi.assertVtableSlot(ID3D11Texture2DVtbl, "GetDesc", 10);
@@ -349,6 +371,26 @@ pub const Texture2D = extern struct {
     rb_copy_rows: u32 = 0,
     rb_epoch: u64 = 0,
     rb_pending: bool = false,
+    is_1d: bool = false,
+
+    pub fn create1D(desc1d: d3d.D3D11_TEXTURE1D_DESC, init_data: ?*const d3d.D3D11_SUBRESOURCE_DATA) ?*Texture2D {
+        const desc2d = d3d.D3D11_TEXTURE2D_DESC{
+            .Width = desc1d.Width,
+            .Height = 1,
+            .MipLevels = desc1d.MipLevels,
+            .ArraySize = desc1d.ArraySize,
+            .Format = desc1d.Format,
+            .SampleDesc = .{ .Count = 1, .Quality = 0 },
+            .Usage = desc1d.Usage,
+            .BindFlags = desc1d.BindFlags,
+            .CPUAccessFlags = desc1d.CPUAccessFlags,
+            .MiscFlags = desc1d.MiscFlags,
+        };
+        const self = create(desc2d, init_data) orelse return null;
+        self.lpVtbl = @ptrCast(&tex1d_vtbl);
+        self.is_1d = true;
+        return self;
+    }
 
     pub fn create(desc_in: d3d.D3D11_TEXTURE2D_DESC, init_data: ?*const d3d.D3D11_SUBRESOURCE_DATA) ?*Texture2D {
         const self = abi.heapAllocator().create(Texture2D) catch return null;
@@ -596,6 +638,47 @@ pub const Texture2D = extern struct {
     fn getDesc(self_raw: *anyopaque, out: *d3d.D3D11_TEXTURE2D_DESC) callconv(win_cc) void {
         out.* = fromOpaque(self_raw).desc;
     }
+
+    fn qi1d(self_raw: *anyopaque, riid: *const abi.Guid, ppv: *?*anyopaque) callconv(win_cc) i32 {
+        const self = fromOpaque(self_raw);
+        if (riid.eql(abi.IID.IUnknown) or riid.eql(abi.IID.ID3D11Resource) or riid.eql(abi.IID.ID3D11Texture1D)) {
+            _ = self.refs.addRef();
+            ppv.* = self;
+            return HResult.S_OK;
+        }
+        ppv.* = null;
+        return HResult.E_NOINTERFACE;
+    }
+    fn getType1d(_: *anyopaque, out: *d3d.D3D11_RESOURCE_DIMENSION) callconv(win_cc) void {
+        out.* = .TEXTURE1D;
+    }
+    fn getDesc1d(self_raw: *anyopaque, out: *d3d.D3D11_TEXTURE1D_DESC) callconv(win_cc) void {
+        const d = fromOpaque(self_raw).desc;
+        out.* = .{
+            .Width = d.Width,
+            .MipLevels = d.MipLevels,
+            .ArraySize = d.ArraySize,
+            .Format = d.Format,
+            .Usage = d.Usage,
+            .BindFlags = d.BindFlags,
+            .CPUAccessFlags = d.CPUAccessFlags,
+            .MiscFlags = d.MiscFlags,
+        };
+    }
+};
+
+const tex1d_vtbl = ID3D11Texture1DVtbl{
+    .QueryInterface = Texture2D.qi1d,
+    .AddRef = Texture2D.addRef,
+    .Release = Texture2D.release,
+    .GetDevice = Texture2D.getDevice,
+    .GetPrivateData = Texture2D.getPriv,
+    .SetPrivateData = Texture2D.setPriv,
+    .SetPrivateDataInterface = Texture2D.setPrivIface,
+    .GetType = Texture2D.getType1d,
+    .SetEvictionPriority = Texture2D.setEvict,
+    .GetEvictionPriority = Texture2D.getEvict,
+    .GetDesc = Texture2D.getDesc1d,
 };
 
 const tex2d_vtbl = ID3D11Texture2DVtbl{
@@ -779,6 +862,19 @@ pub const View = extern struct {
     vk_buf_view_off: u64 = 0,
     vk_buf_view_range: u64 = 0,
     vk_buf_view_fmt: vk.Format = .undefined,
+    counter_buf: ?*Buffer = null,
+
+    pub fn ensureCounterBuffer(self: *View) ?*Buffer {
+        if (self.counter_buf) |cb| return cb;
+        const b = Buffer.create(.{
+            .ByteWidth = 16,
+            .Usage = .DEFAULT,
+            .BindFlags = d3d.D3D11_BIND_FLAG.UNORDERED_ACCESS | d3d.D3D11_BIND_FLAG.SHADER_RESOURCE,
+            .StructureByteStride = 4,
+        }, null) orelse return null;
+        self.counter_buf = b;
+        return b;
+    }
 
     pub fn create(kind: ViewKind, resource_raw: ?*anyopaque) ?*View {
         const self = abi.heapAllocator().create(View) catch return null;
@@ -792,27 +888,46 @@ pub const View = extern struct {
             if (hdr.tag == .texture2d) {
                 const t: *const Texture2D = @ptrCast(@alignCast(r));
                 const is_array = t.desc.ArraySize > 1;
-                const is_cube = (t.desc.MiscFlags & 0x4) != 0 and t.desc.ArraySize >= 6;
-                self.rtv_desc = if (is_array)
-                    .{ .Format = t.desc.Format, .ViewDimension = 5, .u0 = 0, .u1 = 0, .u2 = t.desc.ArraySize }
-                else
-                    .{ .Format = t.desc.Format, .ViewDimension = 4, .u0 = 0 };
-                self.dsv_desc = if (is_array)
-                    .{ .Format = t.desc.Format, .ViewDimension = 4, .u0 = 0, .u1 = 0, .u2 = t.desc.ArraySize }
-                else
-                    .{ .Format = t.desc.Format, .ViewDimension = 3, .u0 = 0 };
-                self.srv_desc = if (is_cube and t.desc.ArraySize > 6)
-                    .{ .Format = t.desc.Format, .ViewDimension = 10, .u0 = 0, .u1 = t.desc.MipLevels, .u2 = 0, .u3 = t.desc.ArraySize / 6 }
-                else if (is_cube)
-                    .{ .Format = t.desc.Format, .ViewDimension = 9, .u0 = 0, .u1 = t.desc.MipLevels }
-                else if (is_array)
-                    .{ .Format = t.desc.Format, .ViewDimension = 5, .u0 = 0, .u1 = t.desc.MipLevels, .u2 = 0, .u3 = t.desc.ArraySize }
-                else
-                    .{ .Format = t.desc.Format, .ViewDimension = 4, .u0 = 0, .u1 = t.desc.MipLevels };
-                self.uav_desc = if (is_array)
-                    .{ .Format = t.desc.Format, .ViewDimension = 5, .u0 = 0, .u1 = 0, .u2 = t.desc.ArraySize }
-                else
-                    .{ .Format = t.desc.Format, .ViewDimension = 4, .u0 = 0 };
+                if (t.is_1d) {
+                    self.rtv_desc = if (is_array)
+                        .{ .Format = t.desc.Format, .ViewDimension = 3, .u0 = 0, .u1 = 0, .u2 = t.desc.ArraySize }
+                    else
+                        .{ .Format = t.desc.Format, .ViewDimension = 2, .u0 = 0 };
+                    self.dsv_desc = if (is_array)
+                        .{ .Format = t.desc.Format, .ViewDimension = 2, .u0 = 0, .u1 = 0, .u2 = t.desc.ArraySize }
+                    else
+                        .{ .Format = t.desc.Format, .ViewDimension = 1, .u0 = 0 };
+                    self.srv_desc = if (is_array)
+                        .{ .Format = t.desc.Format, .ViewDimension = 3, .u0 = 0, .u1 = t.desc.MipLevels, .u2 = 0, .u3 = t.desc.ArraySize }
+                    else
+                        .{ .Format = t.desc.Format, .ViewDimension = 2, .u0 = 0, .u1 = t.desc.MipLevels };
+                    self.uav_desc = if (is_array)
+                        .{ .Format = t.desc.Format, .ViewDimension = 3, .u0 = 0, .u1 = 0, .u2 = t.desc.ArraySize }
+                    else
+                        .{ .Format = t.desc.Format, .ViewDimension = 2, .u0 = 0 };
+                } else {
+                    const is_cube = (t.desc.MiscFlags & 0x4) != 0 and t.desc.ArraySize >= 6;
+                    self.rtv_desc = if (is_array)
+                        .{ .Format = t.desc.Format, .ViewDimension = 5, .u0 = 0, .u1 = 0, .u2 = t.desc.ArraySize }
+                    else
+                        .{ .Format = t.desc.Format, .ViewDimension = 4, .u0 = 0 };
+                    self.dsv_desc = if (is_array)
+                        .{ .Format = t.desc.Format, .ViewDimension = 4, .u0 = 0, .u1 = 0, .u2 = t.desc.ArraySize }
+                    else
+                        .{ .Format = t.desc.Format, .ViewDimension = 3, .u0 = 0 };
+                    self.srv_desc = if (is_cube and t.desc.ArraySize > 6)
+                        .{ .Format = t.desc.Format, .ViewDimension = 10, .u0 = 0, .u1 = t.desc.MipLevels, .u2 = 0, .u3 = t.desc.ArraySize / 6 }
+                    else if (is_cube)
+                        .{ .Format = t.desc.Format, .ViewDimension = 9, .u0 = 0, .u1 = t.desc.MipLevels }
+                    else if (is_array)
+                        .{ .Format = t.desc.Format, .ViewDimension = 5, .u0 = 0, .u1 = t.desc.MipLevels, .u2 = 0, .u3 = t.desc.ArraySize }
+                    else
+                        .{ .Format = t.desc.Format, .ViewDimension = 4, .u0 = 0, .u1 = t.desc.MipLevels };
+                    self.uav_desc = if (is_array)
+                        .{ .Format = t.desc.Format, .ViewDimension = 5, .u0 = 0, .u1 = 0, .u2 = t.desc.ArraySize }
+                    else
+                        .{ .Format = t.desc.Format, .ViewDimension = 4, .u0 = 0 };
+                }
             } else if (hdr.tag == .texture3d) {
                 const t3: *const Texture3D = @ptrCast(@alignCast(r));
                 self.rtv_desc = .{ .Format = t3.desc.Format, .ViewDimension = 8, .u0 = 0, .u1 = 0, .u2 = t3.desc.Depth };
@@ -824,6 +939,120 @@ pub const View = extern struct {
             }
         }
         return self;
+    }
+
+    /// Resolves `DXGI_FORMAT_UNKNOWN` and `-1` (`0xFFFF_FFFF`) mip/slice counts against
+    /// the underlying resource per Microsoft Direct3D 11 view creation rules so `GetDesc`
+    /// returns concrete resolved values.
+    pub fn normalizeDesc(self: *View) void {
+        const res_unk = self.resource orelse return;
+        const Header = extern struct { lpVtbl: usize, tag: ResourceTag };
+        const hdr: *const Header = @ptrCast(@alignCast(res_unk));
+        if (hdr.tag != .texture2d and hdr.tag != .texture3d) return;
+
+        var res_fmt = self.srv_desc.Format;
+        var res_mips: u32 = 1;
+        var res_slices: u32 = 1;
+        var res_depth: u32 = 1;
+        if (hdr.tag == .texture2d) {
+            const t: *const Texture2D = @ptrCast(@alignCast(res_unk));
+            res_fmt = t.desc.Format;
+            res_mips = @max(t.desc.MipLevels, 1);
+            res_slices = @max(t.desc.ArraySize, 1);
+        } else {
+            const t3: *const Texture3D = @ptrCast(@alignCast(res_unk));
+            res_fmt = t3.desc.Format;
+            res_mips = @max(t3.desc.MipLevels, 1);
+            res_depth = @max(t3.desc.Depth, 1);
+        }
+
+        switch (self.kind) {
+            .srv => {
+                if (self.srv_desc.Format == .UNKNOWN) self.srv_desc.Format = res_fmt;
+                switch (self.srv_desc.ViewDimension) {
+                    2, 4, 8, 9 => { // TEXTURE1D, TEXTURE2D, TEXTURE3D, TEXTURECUBE
+                        if (self.srv_desc.u1 == 0xFFFF_FFFF) {
+                            self.srv_desc.u1 = @max(res_mips -| self.srv_desc.u0, 1);
+                        }
+                    },
+                    3, 5 => { // TEXTURE1DARRAY, TEXTURE2DARRAY
+                        if (self.srv_desc.u1 == 0xFFFF_FFFF) {
+                            self.srv_desc.u1 = @max(res_mips -| self.srv_desc.u0, 1);
+                        }
+                        if (self.srv_desc.u3 == 0xFFFF_FFFF) {
+                            self.srv_desc.u3 = @max(res_slices -| self.srv_desc.u2, 1);
+                        }
+                    },
+                    7 => { // TEXTURE2DMSARRAY
+                        if (self.srv_desc.u1 == 0xFFFF_FFFF) {
+                            self.srv_desc.u1 = @max(res_slices -| self.srv_desc.u0, 1);
+                        }
+                    },
+                    10 => { // TEXTURECUBEARRAY
+                        if (self.srv_desc.u1 == 0xFFFF_FFFF) {
+                            self.srv_desc.u1 = @max(res_mips -| self.srv_desc.u0, 1);
+                        }
+                        if (self.srv_desc.u3 == 0xFFFF_FFFF) {
+                            self.srv_desc.u3 = @max((res_slices -| self.srv_desc.u2) / 6, 1);
+                        }
+                    },
+                    else => {},
+                }
+            },
+            .rtv => {
+                if (self.rtv_desc.Format == .UNKNOWN) self.rtv_desc.Format = res_fmt;
+                switch (self.rtv_desc.ViewDimension) {
+                    3, 5 => { // TEXTURE1DARRAY, TEXTURE2DARRAY
+                        if (self.rtv_desc.u2 == 0xFFFF_FFFF) {
+                            self.rtv_desc.u2 = @max(res_slices -| self.rtv_desc.u1, 1);
+                        }
+                    },
+                    7 => { // TEXTURE2DMSARRAY
+                        if (self.rtv_desc.u1 == 0xFFFF_FFFF) {
+                            self.rtv_desc.u1 = @max(res_slices -| self.rtv_desc.u0, 1);
+                        }
+                    },
+                    8 => { // TEXTURE3D
+                        if (self.rtv_desc.u2 == 0xFFFF_FFFF) {
+                            self.rtv_desc.u2 = @max(mipDim(res_depth, self.rtv_desc.u0) -| self.rtv_desc.u1, 1);
+                        }
+                    },
+                    else => {},
+                }
+            },
+            .uav => {
+                if (self.uav_desc.Format == .UNKNOWN) self.uav_desc.Format = res_fmt;
+                switch (self.uav_desc.ViewDimension) {
+                    3, 5 => { // TEXTURE1DARRAY, TEXTURE2DARRAY
+                        if (self.uav_desc.u2 == 0xFFFF_FFFF) {
+                            self.uav_desc.u2 = @max(res_slices -| self.uav_desc.u1, 1);
+                        }
+                    },
+                    8 => { // TEXTURE3D
+                        if (self.uav_desc.u2 == 0xFFFF_FFFF) {
+                            self.uav_desc.u2 = @max(mipDim(res_depth, self.uav_desc.u0) -| self.uav_desc.u1, 1);
+                        }
+                    },
+                    else => {},
+                }
+            },
+            .dsv => {
+                if (self.dsv_desc.Format == .UNKNOWN) self.dsv_desc.Format = res_fmt;
+                switch (self.dsv_desc.ViewDimension) {
+                    2, 4 => { // TEXTURE1DARRAY, TEXTURE2DARRAY
+                        if (self.dsv_desc.u2 == 0xFFFF_FFFF) {
+                            self.dsv_desc.u2 = @max(res_slices -| self.dsv_desc.u1, 1);
+                        }
+                    },
+                    6 => { // TEXTURE2DMSARRAY
+                        if (self.dsv_desc.u1 == 0xFFFF_FFFF) {
+                            self.dsv_desc.u1 = @max(res_slices -| self.dsv_desc.u0, 1);
+                        }
+                    },
+                    else => {},
+                }
+            },
+        }
     }
 
     fn fromOpaque(p: *anyopaque) *View {
@@ -853,6 +1082,7 @@ pub const View = extern struct {
         const self = fromOpaque(self_raw);
         const rem = self.refs.release();
         if (rem == 0) {
+            if (self.counter_buf) |cb| _ = Buffer.release(cb);
             if (self.resource) |u| _ = u.lpVtbl.Release(u);
             abi.heapAllocator().destroy(self);
         }

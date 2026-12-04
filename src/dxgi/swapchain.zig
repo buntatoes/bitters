@@ -610,7 +610,7 @@ pub const SwapChain = extern struct {
                 .Quality = self.desc1.SampleDesc.Quality,
             },
             .Usage = 0,
-            .BindFlags = 0x20,
+            .BindFlags = 0x20 | 0x08 | 0x80,
         };
         var tex_raw: ?*anyopaque = null;
         if (HResult.succeeded(dev.lpVtbl.CreateTexture2D(dev, &tex_desc, null, &tex_raw)) and tex_raw != null) {

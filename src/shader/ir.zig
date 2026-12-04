@@ -109,6 +109,7 @@ pub const DescriptorKind = enum {
     storage_image_2d,
     storage_image_3d,
     storage_texel_buffer,
+    uav_counter,
 };
 
 /// Flat Vulkan descriptor set 0 binding layout bases:
@@ -119,6 +120,7 @@ pub const BindingBase = struct {
     pub const srv: u32 = 16;
     pub const sampler: u32 = 144;
     pub const uav: u32 = 160;
+    pub const uav_counter: u32 = 224;
     pub const fragment_offset: u32 = 256;
     pub const geometry_offset: u32 = 512;
 
@@ -143,6 +145,7 @@ pub const BindingBase = struct {
             => srv + slot,
             .sampler => sampler + slot,
             .storage_buffer_rw, .storage_image_2d, .storage_image_3d, .storage_texel_buffer => uav + slot,
+            .uav_counter => uav_counter + slot,
         };
     }
 };
@@ -158,6 +161,7 @@ pub const DescriptorBinding = struct {
     is_typed_uav_buf: bool = false,
     is_structured: bool = false,
     is_depth_compare: bool = false,
+    is_1d: bool = false,
 };
 
 pub const BinaryOp = struct { lhs: ValueId, rhs: ValueId };
@@ -209,6 +213,7 @@ pub const IrOp = union(enum) {
     load_tgsm_structured: struct { tgsm_index: u32, elem_index: ValueId, byte_offset: ValueId },
     store_tgsm_structured: struct { tgsm_index: u32, elem_index: ValueId, byte_offset: ValueId, value: ValueId, write_mask: u4 },
     sync_barrier: u4,
+    uav_counter_op: struct { counter_binding: u32, is_consume: bool },
     atomic_uav: struct {
         binding_index: u32,
         elem_index: ValueId,
@@ -1283,8 +1288,27 @@ const LowerCtx = struct {
         return null;
     }
 
-    fn extractSampleCoord(self: *LowerCtx, addr: ValueId, kind: DescriptorKind) LowerError!ValueId {
-        return switch (kind) {
+    fn extractSampleCoord(self: *LowerCtx, addr: ValueId, b: DescriptorBinding) LowerError!ValueId {
+        if (b.is_1d) {
+            const half_v = try self.ir.emit(self.allocator, self.cur_block, Type.vec4f, .{
+                .const_vec4f = .{ 0.5, 0.5, 0.5, 0.5 },
+            });
+            if (b.kind == .sampled_image_2d_array) {
+                const merged = try self.ir.emit(self.allocator, self.cur_block, Type.vec4f, .{
+                    .write_mask_merge = .{ .dst = addr, .src = half_v, .mask = 0b0100 },
+                });
+                return self.ir.emit(self.allocator, self.cur_block, Type.vec3f, .{
+                    .swizzle = .{ .src = merged, .swizzle = .{ 0, 2, 1, 0 }, .out_count = 3 },
+                });
+            }
+            const merged = try self.ir.emit(self.allocator, self.cur_block, Type.vec4f, .{
+                .write_mask_merge = .{ .dst = addr, .src = half_v, .mask = 0b0010 },
+            });
+            return self.ir.emit(self.allocator, self.cur_block, Type.vec2f, .{
+                .swizzle = .{ .src = merged, .swizzle = .{ 0, 1, 0, 0 }, .out_count = 2 },
+            });
+        }
+        return switch (b.kind) {
             .sampled_image_2d => self.ir.emit(self.allocator, self.cur_block, Type.vec2f, .{
                 .swizzle = .{ .src = addr, .swizzle = .{ 0, 1, 0, 0 }, .out_count = 2 },
             }),
@@ -1294,6 +1318,41 @@ const LowerCtx = struct {
             .sampled_image_cube_array => addr,
             else => addr,
         };
+    }
+
+    fn sanitize1dOffset(b: DescriptorBinding, off_opt: ?[3]i8) ?[3]i8 {
+        if (!b.is_1d) return off_opt;
+        const off = off_opt orelse return null;
+        return .{ off[0], 0, 0 };
+    }
+
+    fn extract1dIntCoord(self: *LowerCtx, addr_i4: ValueId, is_array_3d: bool) LowerError!ValueId {
+        const as_f = try self.ir.emit(self.allocator, self.cur_block, Type.vec4f, .{
+            .bitcast_vec4i_to_vec4f = addr_i4,
+        });
+        const zero_f = try self.ir.emit(self.allocator, self.cur_block, Type.vec4f, .{
+            .const_vec4f = .{ 0.0, 0.0, 0.0, 0.0 },
+        });
+        if (is_array_3d) {
+            const merged_f = try self.ir.emit(self.allocator, self.cur_block, Type.vec4f, .{
+                .write_mask_merge = .{ .dst = as_f, .src = zero_f, .mask = 0b0100 },
+            });
+            const merged_i = try self.ir.emit(self.allocator, self.cur_block, Type.vec4i, .{
+                .bitcast_vec4f_to_vec4i = merged_f,
+            });
+            return self.ir.emit(self.allocator, self.cur_block, Type.vec3i, .{
+                .swizzle = .{ .src = merged_i, .swizzle = .{ 0, 2, 1, 0 }, .out_count = 3 },
+            });
+        }
+        const merged_f = try self.ir.emit(self.allocator, self.cur_block, Type.vec4f, .{
+            .write_mask_merge = .{ .dst = as_f, .src = zero_f, .mask = 0b0010 },
+        });
+        const merged_i = try self.ir.emit(self.allocator, self.cur_block, Type.vec4i, .{
+            .bitcast_vec4f_to_vec4i = merged_f,
+        });
+        return self.ir.emit(self.allocator, self.cur_block, Type.vec2i, .{
+            .swizzle = .{ .src = merged_i, .swizzle = .{ 0, 1, 0, 0 }, .out_count = 2 },
+        });
     }
 };
 
@@ -1580,11 +1639,12 @@ pub fn lowerDxbcToIr(allocator: std.mem.Allocator, mod: *const dxbc.DxbcModule) 
                     .buffer => .uniform_texel_buffer,
                     .texture3d => .sampled_image_3d,
                     .texturecube => .sampled_image_cube,
-                    .texture2d_array => .sampled_image_2d_array,
+                    .texture1d_array, .texture2d_array => .sampled_image_2d_array,
                     .texturecube_array => .sampled_image_cube_array,
                     else => .sampled_image_2d,
                 };
                 const bi = try ctx.findOrCreateBinding(kind, slot, 0, 4);
+                ir.bindings.items[bi].is_1d = (inst.resource_dim == .texture1d or inst.resource_dim == .texture1d_array);
                 ir.bindings.items[bi].ret_type = switch (inst.resource_return_type[0]) {
                     3 => .sint,
                     4 => .uint,
@@ -1618,13 +1678,14 @@ pub fn lowerDxbcToIr(allocator: std.mem.Allocator, mod: *const dxbc.DxbcModule) 
                 const slot = inst.operands[0].indices[0];
                 const is_atomic_buf = (inst.resource_dim == .buffer and slot < 64 and (uav_has_atomic & (@as(u64, 1) << @intCast(slot))) != 0);
                 const kind: DescriptorKind = switch (inst.resource_dim) {
-                    .texture2d, .texture2d_array => .storage_image_2d,
+                    .texture1d, .texture1d_array, .texture2d, .texture2d_array => .storage_image_2d,
                     .texture3d => .storage_image_3d,
                     .buffer => if (is_atomic_buf) .storage_buffer_rw else .storage_texel_buffer,
                     else => .storage_buffer_rw,
                 };
                 const stride: u32 = if (is_atomic_buf) 4 else 16;
                 const bi = try ctx.findOrCreateBinding(kind, slot, 0, stride);
+                ir.bindings.items[bi].is_1d = (inst.resource_dim == .texture1d or inst.resource_dim == .texture1d_array);
                 ir.bindings.items[bi].ret_type = switch (inst.resource_return_type[0]) {
                     3 => .sint,
                     4 => .uint,
@@ -2051,14 +2112,15 @@ pub fn lowerDxbcToIr(allocator: std.mem.Allocator, mod: *const dxbc.DxbcModule) 
                 const tex_slot = inst.operands[2].indices[0];
                 const samp_slot = inst.operands[3].indices[0];
                 const tex_b = try ctx.findOrCreateSrvTexture(tex_slot);
-                const coord = try ctx.extractSampleCoord(addr, ir.bindings.items[tex_b].kind);
+                const tb = ir.bindings.items[tex_b];
+                const coord = try ctx.extractSampleCoord(addr, tb);
                 const samp_b = try ctx.findOrCreateBinding(.sampler, samp_slot, 0, 0);
                 const sampled = try ir.emit(allocator, ctx.cur_block, Type.vec4f, .{
                     .sample_2d = .{
                         .texture_binding = tex_b,
                         .sampler_binding = samp_b,
                         .coord = coord,
-                        .const_offset = inst.texel_offset,
+                        .const_offset = LowerCtx.sanitize1dOffset(tb, inst.texel_offset),
                     },
                 });
                 const swizzled = try ctx.applySwizzle(sampled, inst.operands[2].swizzle);
@@ -2068,7 +2130,8 @@ pub fn lowerDxbcToIr(allocator: std.mem.Allocator, mod: *const dxbc.DxbcModule) 
                 // sample_l dst, srcAddress, srcResource(t#), srcSampler(s#), srcLOD
                 const addr = try ctx.readSourceVec4(inst.operands[1]);
                 const tex_b = try ctx.findOrCreateSrvTexture(inst.operands[2].indices[0]);
-                const coord = try ctx.extractSampleCoord(addr, ir.bindings.items[tex_b].kind);
+                const tb = ir.bindings.items[tex_b];
+                const coord = try ctx.extractSampleCoord(addr, tb);
                 const samp_b = try ctx.findOrCreateBinding(.sampler, inst.operands[3].indices[0], 0, 0);
                 const lod = try ctx.readSourceScalarF32(inst.operands[4]);
                 const sampled = try ir.emit(allocator, ctx.cur_block, Type.vec4f, .{
@@ -2077,7 +2140,7 @@ pub fn lowerDxbcToIr(allocator: std.mem.Allocator, mod: *const dxbc.DxbcModule) 
                         .sampler_binding = samp_b,
                         .coord = coord,
                         .lod = lod,
-                        .const_offset = inst.texel_offset,
+                        .const_offset = LowerCtx.sanitize1dOffset(tb, inst.texel_offset),
                     },
                 });
                 const swizzled = try ctx.applySwizzle(sampled, inst.operands[2].swizzle);
@@ -2087,7 +2150,8 @@ pub fn lowerDxbcToIr(allocator: std.mem.Allocator, mod: *const dxbc.DxbcModule) 
                 // sample_b dst, srcAddress, srcResource(t#), srcSampler(s#), srcLODBias
                 const addr = try ctx.readSourceVec4(inst.operands[1]);
                 const tex_b = try ctx.findOrCreateSrvTexture(inst.operands[2].indices[0]);
-                const coord = try ctx.extractSampleCoord(addr, ir.bindings.items[tex_b].kind);
+                const tb = ir.bindings.items[tex_b];
+                const coord = try ctx.extractSampleCoord(addr, tb);
                 const samp_b = try ctx.findOrCreateBinding(.sampler, inst.operands[3].indices[0], 0, 0);
                 const bias = try ctx.readSourceScalarF32(inst.operands[4]);
                 const sampled = try ir.emit(allocator, ctx.cur_block, Type.vec4f, .{
@@ -2096,7 +2160,7 @@ pub fn lowerDxbcToIr(allocator: std.mem.Allocator, mod: *const dxbc.DxbcModule) 
                         .sampler_binding = samp_b,
                         .coord = coord,
                         .bias = bias,
-                        .const_offset = inst.texel_offset,
+                        .const_offset = LowerCtx.sanitize1dOffset(tb, inst.texel_offset),
                     },
                 });
                 const swizzled = try ctx.applySwizzle(sampled, inst.operands[2].swizzle);
@@ -2106,11 +2170,23 @@ pub fn lowerDxbcToIr(allocator: std.mem.Allocator, mod: *const dxbc.DxbcModule) 
                 // sample_d dst, srcAddress, srcResource(t#), srcSampler(s#), srcXDerivatives, srcYDerivatives
                 const addr = try ctx.readSourceVec4(inst.operands[1]);
                 const tex_b = try ctx.findOrCreateSrvTexture(inst.operands[2].indices[0]);
-                const coord = try ctx.extractSampleCoord(addr, ir.bindings.items[tex_b].kind);
+                const tb = ir.bindings.items[tex_b];
+                const coord = try ctx.extractSampleCoord(addr, tb);
                 const samp_b = try ctx.findOrCreateBinding(.sampler, inst.operands[3].indices[0], 0, 0);
-                const ddx_v4 = try ctx.readSourceVec4(inst.operands[4]);
-                const ddy_v4 = try ctx.readSourceVec4(inst.operands[5]);
-                const ddx_c = if (ir.bindings.items[tex_b].kind == .sampled_image_2d)
+                var ddx_v4 = try ctx.readSourceVec4(inst.operands[4]);
+                var ddy_v4 = try ctx.readSourceVec4(inst.operands[5]);
+                if (tb.is_1d) {
+                    const zero_v = try ir.emit(allocator, ctx.cur_block, Type.vec4f, .{
+                        .const_vec4f = .{ 0.0, 0.0, 0.0, 0.0 },
+                    });
+                    ddx_v4 = try ir.emit(allocator, ctx.cur_block, Type.vec4f, .{
+                        .write_mask_merge = .{ .dst = ddx_v4, .src = zero_v, .mask = 0b0110 },
+                    });
+                    ddy_v4 = try ir.emit(allocator, ctx.cur_block, Type.vec4f, .{
+                        .write_mask_merge = .{ .dst = ddy_v4, .src = zero_v, .mask = 0b0110 },
+                    });
+                }
+                const ddx_c = if (tb.kind == .sampled_image_2d)
                     try ir.emit(allocator, ctx.cur_block, Type.vec2f, .{
                         .swizzle = .{ .src = ddx_v4, .swizzle = .{ 0, 1, 0, 0 }, .out_count = 2 },
                     })
@@ -2118,7 +2194,7 @@ pub fn lowerDxbcToIr(allocator: std.mem.Allocator, mod: *const dxbc.DxbcModule) 
                     try ir.emit(allocator, ctx.cur_block, Type.vec3f, .{
                         .swizzle = .{ .src = ddx_v4, .swizzle = .{ 0, 1, 2, 0 }, .out_count = 3 },
                     });
-                const ddy_c = if (ir.bindings.items[tex_b].kind == .sampled_image_2d)
+                const ddy_c = if (tb.kind == .sampled_image_2d)
                     try ir.emit(allocator, ctx.cur_block, Type.vec2f, .{
                         .swizzle = .{ .src = ddy_v4, .swizzle = .{ 0, 1, 0, 0 }, .out_count = 2 },
                     })
@@ -2133,7 +2209,7 @@ pub fn lowerDxbcToIr(allocator: std.mem.Allocator, mod: *const dxbc.DxbcModule) 
                         .coord = coord,
                         .ddx = ddx_c,
                         .ddy = ddy_c,
-                        .const_offset = inst.texel_offset,
+                        .const_offset = LowerCtx.sanitize1dOffset(tb, inst.texel_offset),
                     },
                 });
                 const swizzled = try ctx.applySwizzle(sampled, inst.operands[2].swizzle);
@@ -2144,16 +2220,18 @@ pub fn lowerDxbcToIr(allocator: std.mem.Allocator, mod: *const dxbc.DxbcModule) 
                 const addr = try ctx.readSourceVec4(inst.operands[1]);
                 const tex_b = try ctx.findOrCreateSrvTexture(inst.operands[2].indices[0]);
                 ir.bindings.items[tex_b].is_depth_compare = true;
-                const coord = try ctx.extractSampleCoord(addr, ir.bindings.items[tex_b].kind);
+                const tb = ir.bindings.items[tex_b];
+                const coord = try ctx.extractSampleCoord(addr, tb);
                 const samp_b = try ctx.findOrCreateBinding(.sampler, inst.operands[3].indices[0], 0, 0);
                 const dref = try ctx.readSourceScalarF32(inst.operands[4]);
+                const off = LowerCtx.sanitize1dOffset(tb, inst.texel_offset);
                 const cmp_op: IrOp = if (inst.opcode == .sample_c_lz)
                     .{ .sample_2d_dref_lz = .{
                         .texture_binding = tex_b,
                         .sampler_binding = samp_b,
                         .coord = coord,
                         .dref = dref,
-                        .const_offset = inst.texel_offset,
+                        .const_offset = off,
                     } }
                 else
                     .{ .sample_2d_dref = .{
@@ -2161,7 +2239,7 @@ pub fn lowerDxbcToIr(allocator: std.mem.Allocator, mod: *const dxbc.DxbcModule) 
                         .sampler_binding = samp_b,
                         .coord = coord,
                         .dref = dref,
-                        .const_offset = inst.texel_offset,
+                        .const_offset = off,
                     } };
                 const scalar = try ir.emit(allocator, ctx.cur_block, Type.f32_ty, cmp_op);
                 const splat = try ir.emit(allocator, ctx.cur_block, Type.vec4f, .{ .splat_f32_to_vec4 = scalar });
@@ -2196,7 +2274,10 @@ pub fn lowerDxbcToIr(allocator: std.mem.Allocator, mod: *const dxbc.DxbcModule) 
                 } else {
                     const addr_i4 = try ctx.readSourceVec4I32(inst.operands[1]);
                     const tex_b = try ctx.findOrCreateSrvTexture(res_slot);
-                    const coord_i = switch (ir.bindings.items[tex_b].kind) {
+                    const tb = ir.bindings.items[tex_b];
+                    const coord_i = if (tb.is_1d)
+                        try ctx.extract1dIntCoord(addr_i4, tb.kind == .sampled_image_2d_array)
+                    else switch (tb.kind) {
                         .uniform_texel_buffer => try ir.emit(allocator, ctx.cur_block, Type.i32_ty, .{
                             .extract = .{ .src = addr_i4, .index = 0 },
                         }),
@@ -2215,7 +2296,7 @@ pub fn lowerDxbcToIr(allocator: std.mem.Allocator, mod: *const dxbc.DxbcModule) 
                             .texture_binding = tex_b,
                             .coord = coord_i,
                             .lod = lod_i,
-                            .const_offset = inst.texel_offset,
+                            .const_offset = LowerCtx.sanitize1dOffset(tb, inst.texel_offset),
                         },
                     });
                     const swizzled = try ctx.applySwizzle(fetched, inst.operands[2].swizzle);
@@ -2244,13 +2325,31 @@ pub fn lowerDxbcToIr(allocator: std.mem.Allocator, mod: *const dxbc.DxbcModule) 
                     try ctx.findUavBinding(inst.operands[2].indices[0])
                 else
                     try ctx.findOrCreateSrvTexture(inst.operands[2].indices[0]);
-                const info = try ir.emit(allocator, ctx.cur_block, Type.vec4f, .{
+                var info = try ir.emit(allocator, ctx.cur_block, Type.vec4f, .{
                     .resinfo_2d = .{
                         .texture_binding = tex_b,
                         .mip_level = mip_level,
                         .return_type = inst.resinfo_return_type,
                     },
                 });
+                const rb = ir.bindings.items[tex_b];
+                if (rb.is_1d) {
+                    if (rb.kind == .sampled_image_2d_array) {
+                        const shuf = try ir.emit(allocator, ctx.cur_block, Type.vec4f, .{
+                            .swizzle = .{ .src = info, .swizzle = .{ 0, 2, 1, 3 }, .out_count = 4 },
+                        });
+                        const zero_v = try ir.emit(allocator, ctx.cur_block, Type.vec4f, .{
+                            .const_vec4f = .{ 0.0, 0.0, 0.0, 0.0 },
+                        });
+                        info = try ir.emit(allocator, ctx.cur_block, Type.vec4f, .{
+                            .write_mask_merge = .{ .dst = shuf, .src = zero_v, .mask = 0b0100 },
+                        });
+                    } else {
+                        info = try ir.emit(allocator, ctx.cur_block, Type.vec4f, .{
+                            .swizzle = .{ .src = info, .swizzle = .{ 0, 2, 2, 3 }, .out_count = 4 },
+                        });
+                    }
+                }
                 const swizzled = try ctx.applySwizzle(info, inst.operands[2].swizzle);
                 try ctx.writeDest(inst.operands[0], swizzled, inst.saturate);
             },
@@ -2280,7 +2379,7 @@ pub fn lowerDxbcToIr(allocator: std.mem.Allocator, mod: *const dxbc.DxbcModule) 
                 const s_idx: usize = if (is_po) 4 else 3;
                 const addr = try ctx.readSourceVec4(inst.operands[1]);
                 const tex_b = try ctx.findOrCreateSrvTexture(inst.operands[t_idx].indices[0]);
-                const coord = try ctx.extractSampleCoord(addr, ir.bindings.items[tex_b].kind);
+                const coord = try ctx.extractSampleCoord(addr, ir.bindings.items[tex_b]);
                 const samp_b = try ctx.findOrCreateBinding(.sampler, inst.operands[s_idx].indices[0], 0, 0);
                 const comp: u32 = inst.operands[s_idx].swizzle[0];
                 const gathered = try ir.emit(allocator, ctx.cur_block, Type.vec4f, .{
@@ -2297,7 +2396,7 @@ pub fn lowerDxbcToIr(allocator: std.mem.Allocator, mod: *const dxbc.DxbcModule) 
                 const addr = try ctx.readSourceVec4(inst.operands[1]);
                 const tex_b = try ctx.findOrCreateSrvTexture(inst.operands[t_idx].indices[0]);
                 ir.bindings.items[tex_b].is_depth_compare = true;
-                const coord = try ctx.extractSampleCoord(addr, ir.bindings.items[tex_b].kind);
+                const coord = try ctx.extractSampleCoord(addr, ir.bindings.items[tex_b]);
                 const samp_b = try ctx.findOrCreateBinding(.sampler, inst.operands[s_idx].indices[0], 0, 0);
                 const dref = try ctx.readSourceScalarF32(inst.operands[r_idx]);
                 const gathered = try ir.emit(allocator, ctx.cur_block, Type.vec4f, .{
@@ -2309,7 +2408,7 @@ pub fn lowerDxbcToIr(allocator: std.mem.Allocator, mod: *const dxbc.DxbcModule) 
             .lod => {
                 const addr = try ctx.readSourceVec4(inst.operands[1]);
                 const tex_b = try ctx.findOrCreateSrvTexture(inst.operands[2].indices[0]);
-                const coord = try ctx.extractSampleCoord(addr, ir.bindings.items[tex_b].kind);
+                const coord = try ctx.extractSampleCoord(addr, ir.bindings.items[tex_b]);
                 const samp_b = try ctx.findOrCreateBinding(.sampler, inst.operands[3].indices[0], 0, 0);
                 const queried = try ir.emit(allocator, ctx.cur_block, Type.vec4f, .{
                     .lod_query = .{ .texture_binding = tex_b, .sampler_binding = samp_b, .coord = coord },
@@ -2319,10 +2418,13 @@ pub fn lowerDxbcToIr(allocator: std.mem.Allocator, mod: *const dxbc.DxbcModule) 
             },
             .ld_uav_typed => {
                 const b_idx = try ctx.findUavBinding(inst.operands[2].indices[0]);
-                const kind = ir.bindings.items[b_idx].kind;
+                const ub = ir.bindings.items[b_idx];
+                const kind = ub.kind;
                 if (kind == .storage_image_2d or kind == .storage_image_3d or kind == .storage_texel_buffer) {
                     const addr_i4 = try ctx.readSourceVec4I32(inst.operands[1]);
-                    const coord = switch (kind) {
+                    const coord = if (ub.is_1d and kind == .storage_image_2d)
+                        try ctx.extract1dIntCoord(addr_i4, false)
+                    else switch (kind) {
                         .storage_texel_buffer => try ir.emit(allocator, ctx.cur_block, Type.i32_ty, .{
                             .extract = .{ .src = addr_i4, .index = 0 },
                         }),
@@ -2350,11 +2452,14 @@ pub fn lowerDxbcToIr(allocator: std.mem.Allocator, mod: *const dxbc.DxbcModule) 
             },
             .store_uav_typed => {
                 const b_idx = try ctx.findUavBinding(inst.operands[0].indices[0]);
-                const kind = ir.bindings.items[b_idx].kind;
+                const ub = ir.bindings.items[b_idx];
+                const kind = ub.kind;
                 const val = try ctx.readSourceVec4(inst.operands[2]);
                 if (kind == .storage_image_2d or kind == .storage_image_3d or kind == .storage_texel_buffer) {
                     const addr_i4 = try ctx.readSourceVec4I32(inst.operands[1]);
-                    const coord = switch (kind) {
+                    const coord = if (ub.is_1d and kind == .storage_image_2d)
+                        try ctx.extract1dIntCoord(addr_i4, false)
+                    else switch (kind) {
                         .storage_texel_buffer => try ir.emit(allocator, ctx.cur_block, Type.i32_ty, .{
                             .extract = .{ .src = addr_i4, .index = 0 },
                         }),
@@ -2613,6 +2718,31 @@ pub fn lowerDxbcToIr(allocator: std.mem.Allocator, mod: *const dxbc.DxbcModule) 
                 try ctx.writeDest(inst.operands[0], v, inst.saturate);
             },
             .abort_op, .debug_break => {},
+            .sample_pos => {
+                const zero = try ir.emit(allocator, ctx.cur_block, Type.vec4f, .{ .const_vec4f = .{ 0, 0, 0, 0 } });
+                try ctx.writeDest(inst.operands[0], zero, inst.saturate);
+            },
+            .sample_info => {
+                const one_val: f32 = if (inst.resinfo_return_type == .uint) @bitCast(@as(u32, 1)) else 1.0;
+                const info = try ir.emit(allocator, ctx.cur_block, Type.vec4f, .{ .const_vec4f = .{ one_val, 0, 0, 0 } });
+                const swizzled = if (inst.operand_count >= 2) try ctx.applySwizzle(info, inst.operands[1].swizzle) else info;
+                try ctx.writeDest(inst.operands[0], swizzled, inst.saturate);
+            },
+            .imm_atomic_alloc, .imm_atomic_consume => {
+                const uav_slot = inst.operands[1].indices[0];
+                const cnt_b = try ctx.findOrCreateBinding(.uav_counter, uav_slot, 0, 4);
+                const cnt_u = try ir.emit(allocator, ctx.cur_block, Type.u32_ty, .{
+                    .uav_counter_op = .{
+                        .counter_binding = cnt_b,
+                        .is_consume = (inst.opcode == .imm_atomic_consume),
+                    },
+                });
+                if (inst.operands[0].operand_type != .null_reg) {
+                    const rf = try ir.emit(allocator, ctx.cur_block, Type.f32_ty, .{ .bitcast_u32_to_f32 = cnt_u });
+                    const rv = try ir.emit(allocator, ctx.cur_block, Type.vec4f, .{ .splat_f32_to_vec4 = rf });
+                    try ctx.writeDest(inst.operands[0], rv, false);
+                }
+            },
             .atomic_and,
             .atomic_or,
             .atomic_xor,
@@ -2958,6 +3088,7 @@ fn isSideEffecting(op: IrOp) bool {
         .store_tgsm_raw,
         .store_tgsm_structured,
         .sync_barrier,
+        .uav_counter_op,
         .atomic_uav,
         .atomic_tgsm,
         .demote,
@@ -3055,6 +3186,7 @@ fn markValueRefs(op: IrOp, worklist: *std.ArrayList(ValueId), live: []bool, allo
             try push(s.value, worklist, live, allocator);
         },
         .sync_barrier => {},
+        .uav_counter_op => {},
         .atomic_uav => |s| {
             try push(s.elem_index, worklist, live, allocator);
             try push(s.byte_offset, worklist, live, allocator);
