@@ -17,6 +17,9 @@
 
 ---
 
+> [!NOTE]
+> **Developer's Note:** I am currently in college for Computer Science and learning programming, with an understanding of the core concepts behind low-level languages and other programming languages. I personally designed this project and bounced ideas off of AI (Google Gemini / Antigravity), which assisted in its development.
+
 ## Overview
 
 **Bitters** is a from-scratch implementation of **DXGI**, **Direct3D 12** (`d3d12.dll` + `d3d12core.dll`), **Direct3D 11**, **Direct3D 10**, **Direct3D 9**, and **Direct3D 8** on top of **Vulkan 1.4** (`VK_KHR_dynamic_rendering`, `VK_KHR_synchronization2`, `VK_EXT_graphics_pipeline_library`, and timeline semaphores).
