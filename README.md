@@ -18,7 +18,7 @@
 ---
 
 > [!NOTE]
-> **Developer's Note:** Generative AI—specifically Google's Gemini—was used to generate portions of the code in this project. Everything generated is heavily audited by me and verified to ensure it works as intended. It won't always be perfect, but it enables a much faster turnaround time than standard manual coding.
+> **Developer's Note:** I am currently in college for Computer Science and learning programming, with an understanding of the core concepts behind low-level languages and other programming languages. I personally designed this project and bounced ideas off of AI (Google Gemini / Antigravity), which assisted in its development.
 
 ## Overview
 
