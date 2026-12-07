@@ -373,6 +373,8 @@ pub const Texture2D = extern struct {
     rb_epoch: u64 = 0,
     rb_pending: bool = false,
     is_1d: bool = false,
+    min_lod: f32 = 0.0,
+    min_lod_gen: u32 = 0,
 
     pub fn create1D(desc1d: d3d.D3D11_TEXTURE1D_DESC, init_data: ?*const d3d.D3D11_SUBRESOURCE_DATA) ?*Texture2D {
         const desc2d = d3d.D3D11_TEXTURE2D_DESC{
@@ -718,6 +720,8 @@ pub const Texture3D = extern struct {
     has_contents: bool = false,
     gpu_dirty: bool = false,
     cpu_stale: bool = false,
+    min_lod: f32 = 0.0,
+    min_lod_gen: u32 = 0,
     data_ptr: ?[*]u8 = null,
     data_len: usize = 0,
 
@@ -860,9 +864,11 @@ pub const View = extern struct {
     uav_desc: d3d.D3D11_UNORDERED_ACCESS_VIEW_DESC = .{},
     vk_view: vk.ImageView = vk.NULL_HANDLE,
     vk_view_fmt: vk.Format = .undefined,
+    vk_view_min_lod_gen: u32 = 0,
     vk_view_alt: vk.ImageView = vk.NULL_HANDLE,
     vk_view_alt_type: u32 = 0,
     vk_view_alt_fmt: vk.Format = .undefined,
+    vk_view_alt_min_lod_gen: u32 = 0,
     vk_buf_view: vk.BufferView = vk.NULL_HANDLE,
     vk_buf_view_buf: vk.Buffer = vk.NULL_HANDLE,
     vk_buf_view_off: u64 = 0,

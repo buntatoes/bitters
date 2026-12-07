@@ -347,6 +347,7 @@ pub const NegotiatedDeviceFeatures = struct {
     robustness2: bool = false,
     custom_border_color: bool = false,
     depth_clip_enable: bool = false,
+    image_view_min_lod: bool = false,
     max_sampler_anisotropy: f32 = 1.0,
     dynamic_ring_align: u64 = DYNAMIC_RING_ALIGN,
     buffer_image_granularity: u64 = 1,
@@ -427,6 +428,7 @@ pub fn negotiateDeviceFeatures(
     out.robustness2 = hasExtInList(available_exts, "VK_EXT_robustness2");
     out.custom_border_color = hasExtInList(available_exts, "VK_EXT_custom_border_color");
     out.depth_clip_enable = hasExtInList(available_exts, "VK_EXT_depth_clip_enable");
+    out.image_view_min_lod = hasExtInList(available_exts, "VK_EXT_image_view_min_lod");
 
     out.max_sampler_anisotropy = if (out.sampler_anisotropy and limits.maxSamplerAnisotropy >= 1.0)
         limits.maxSamplerAnisotropy
@@ -1188,7 +1190,9 @@ pub const GpuDevice = struct {
             }
         }
 
+        var sup_min_lod = vk.PhysicalDeviceImageViewMinLodFeaturesEXT{};
         var sup_vk13 = vk.PhysicalDeviceVulkan13Features{
+            .pNext = if (hasExtInList(avail_ext_slices[0..avail_ext_count], "VK_EXT_image_view_min_lod")) &sup_min_lod else null,
             .synchronization2 = vk.FALSE,
             .dynamicRendering = vk.FALSE,
         };
@@ -1212,6 +1216,9 @@ pub const GpuDevice = struct {
             avail_ext_slices[0..avail_ext_count],
             best_props.limits,
         );
+        if (self.features.image_view_min_lod and sup_min_lod.minLod == 0) {
+            self.features.image_view_min_lod = false;
+        }
         self.dynamic_ring_align = self.features.dynamic_ring_align;
 
         var gfx_qfamily: u32 = 0;
@@ -1242,12 +1249,26 @@ pub const GpuDevice = struct {
         var en_gpl = vk.PhysicalDeviceGraphicsPipelineLibraryFeaturesEXT{
             .graphicsPipelineLibrary = vk.TRUE,
         };
+        var en_min_lod = vk.PhysicalDeviceImageViewMinLodFeaturesEXT{
+            .minLod = vk.TRUE,
+        };
         var en_vk13 = self.features.vk13_features;
         en_vk13.synchronization2 = vk.TRUE;
         en_vk13.dynamicRendering = vk.TRUE;
-        if (self.features.graphics_pipeline_library) {
-            en_vk13.pNext = &en_gpl;
+        var ext_feat_chain: ?*anyopaque = null;
+        if (self.features.image_view_min_lod) {
+            en_min_lod.pNext = ext_feat_chain;
+            ext_feat_chain = &en_min_lod;
         }
+        const enable_gpl = self.features.graphics_pipeline_library and
+            hasExtInList(avail_ext_slices[0..avail_ext_count], "VK_KHR_pipeline_library");
+        if (enable_gpl) {
+            en_gpl.pNext = ext_feat_chain;
+            ext_feat_chain = &en_gpl;
+        } else {
+            self.features.graphics_pipeline_library = false;
+        }
+        en_vk13.pNext = ext_feat_chain;
         var en_vk12 = self.features.vk12_features;
         en_vk12.pNext = &en_vk13;
         var en_feats2 = vk.PhysicalDeviceFeatures2{
@@ -1267,16 +1288,11 @@ pub const GpuDevice = struct {
             enabled_exts[enabled_ext_count] = "VK_EXT_memory_budget";
             enabled_ext_count += 1;
         }
-        if (self.features.graphics_pipeline_library and
-            hasExtInList(avail_ext_slices[0..avail_ext_count], "VK_KHR_pipeline_library"))
-        {
+        if (enable_gpl) {
             enabled_exts[enabled_ext_count] = "VK_KHR_pipeline_library";
             enabled_ext_count += 1;
             enabled_exts[enabled_ext_count] = "VK_EXT_graphics_pipeline_library";
             enabled_ext_count += 1;
-        } else {
-            self.features.graphics_pipeline_library = false;
-            en_vk13.pNext = null;
         }
         if (self.features.robustness2) {
             enabled_exts[enabled_ext_count] = "VK_EXT_robustness2";
@@ -1288,6 +1304,10 @@ pub const GpuDevice = struct {
         }
         if (self.features.depth_clip_enable) {
             enabled_exts[enabled_ext_count] = "VK_EXT_depth_clip_enable";
+            enabled_ext_count += 1;
+        }
+        if (self.features.image_view_min_lod) {
+            enabled_exts[enabled_ext_count] = "VK_EXT_image_view_min_lod";
             enabled_ext_count += 1;
         }
 
@@ -1310,6 +1330,7 @@ pub const GpuDevice = struct {
             en_vk13.pNext = null;
             self.features.graphics_pipeline_library = false;
             self.features.memory_budget = false;
+            self.features.image_view_min_lod = false;
             const sw_exts = [_][*:0]const u8{"VK_KHR_swapchain"};
             const dci_min = vk.DeviceCreateInfo{
                 .pNext = &en_feats2,
@@ -1583,6 +1604,18 @@ pub const GpuDevice = struct {
             tex.vk_alloc_size = 0;
         }
         tex.owner_gpu_id = 0;
+    }
+
+    fn enqueueRetiredImageView(self: *GpuDevice, view: vk.ImageView) void {
+        if (view == vk.NULL_HANDLE) return;
+        while (self.retired_lock.cmpxchgWeak(0, 1, .acquire, .monotonic) != null) {
+            std.atomic.spinLoopHint();
+        }
+        defer self.retired_lock.store(0, .release);
+        self.retired_images.append(std.heap.page_allocator, .{
+            .view = view,
+            .last_use_epoch = self.submit_epoch,
+        }) catch {};
     }
 
     fn drainRetiredImagesLocked(self: *GpuDevice, force_all: bool, oldest: u64) void {
@@ -2826,6 +2859,11 @@ pub const GpuDevice = struct {
         self.endActiveRendering();
         const cmd_copy_b2i = self.loader.vkCmdCopyBufferToImage orelse return error.MissingVulkanFn;
         const cmd_barrier2 = self.loader.vkCmdPipelineBarrier2 orelse return error.MissingVulkanFn;
+        // A stale CPU mirror must not replace a GPU-filled volume.
+        if (tex.cpu_stale) {
+            tex.gpu_dirty = false;
+            return;
+        }
         const data = tex.slice();
         if (data.len == 0) {
             tex.gpu_dirty = false;
@@ -2870,6 +2908,7 @@ pub const GpuDevice = struct {
         aspect_mask: u32 = vk.ImageAspectFlags.COLOR,
         format: vk.Format = .r8g8b8a8_unorm,
         is_a8: bool = false,
+        min_lod_clamp: f32 = 0.0,
     };
 
     pub fn resolveTexture2DViewParams(
@@ -2895,6 +2934,10 @@ pub const GpuDevice = struct {
                 const req_levels = if (v.srv_desc.u1 == 0 or v.srv_desc.u1 == 0xFFFF_FFFF) rem_mips else @min(v.srv_desc.u1, rem_mips);
                 out.base_mip = req_base;
                 out.level_count = @max(req_levels, 1);
+                if (tex.min_lod > 0.0 and out.level_count > 1) {
+                    const max_rel: f32 = @floatFromInt(out.level_count - 1);
+                    out.min_lod_clamp = std.math.clamp(tex.min_lod - @as(f32, @floatFromInt(out.base_mip)), 0.0, max_rel);
+                }
 
                 switch (dim) {
                     0 => { // UNKNOWN (default SRV created with pDesc == NULL): infer from resource desc
@@ -3066,7 +3109,8 @@ pub const GpuDevice = struct {
             params.view_type == 1 and
             params.base_mip == 0 and params.level_count == 1 and
             params.base_layer == 0 and params.layer_count == 1 and
-            params.format == base_fmt;
+            params.format == base_fmt and
+            (v.kind != .srv or params.min_lod_clamp == 0.0);
         const matches_default_dsv = is_depth and
             params.view_type == 1 and
             params.base_mip == 0 and params.level_count == 1 and
@@ -3074,7 +3118,8 @@ pub const GpuDevice = struct {
         if (matches_default or matches_default_dsv) {
             return .{ .view = tex.vk_view, .fmt = base_fmt, .base_mip = 0, .layer_count = 1, .view_type = 1 };
         }
-        if (v.vk_view != vk.NULL_HANDLE and v.vk_view_fmt == params.format) {
+        const lod_gen_ok = (v.kind != .srv) or (v.vk_view_min_lod_gen == tex.min_lod_gen);
+        if (v.vk_view != vk.NULL_HANDLE and v.vk_view_fmt == params.format and lod_gen_ok) {
             return .{ .view = v.vk_view, .fmt = params.format, .base_mip = params.base_mip, .layer_count = params.layer_count, .view_type = params.view_type };
         }
 
@@ -3086,30 +3131,76 @@ pub const GpuDevice = struct {
         // Strip VK_IMAGE_USAGE_STORAGE_BIT for sRGB views on STORAGE-capable images
         // (Vulkan VUID-VkImageViewCreateInfo-image-01762) so sRGB RTV/SRV creation succeeds.
         const need_usage_override = isSrgbVkFormat(params.format) and (tex.vk_usage & vk.ImageUsageFlags.STORAGE) != 0;
-        const view_usage_ci = vk.ImageViewUsageCreateInfo{
+        var next_ptr: ?*const anyopaque = null;
+        var view_usage_ci = vk.ImageViewUsageCreateInfo{
             .usage = tex.vk_usage & ~vk.ImageUsageFlags.STORAGE,
         };
+        if (need_usage_override) {
+            view_usage_ci.pNext = next_ptr;
+            next_ptr = &view_usage_ci;
+        }
+        var eff_base_mip = params.base_mip;
+        var eff_level_count = params.level_count;
+        var min_lod_ci = vk.ImageViewMinLodCreateInfoEXT{
+            .minLod = params.min_lod_clamp,
+        };
+        if (v.kind == .srv and params.min_lod_clamp > 0.0) {
+            if (self.features.image_view_min_lod) {
+                min_lod_ci.pNext = next_ptr;
+                next_ptr = &min_lod_ci;
+            } else {
+                const shift: u32 = @min(@as(u32, @intFromFloat(@floor(params.min_lod_clamp))), eff_level_count - 1);
+                eff_base_mip += shift;
+                eff_level_count -= shift;
+            }
+        }
         const ivci = vk.ImageViewCreateInfo{
-            .pNext = if (need_usage_override) &view_usage_ci else null,
+            .pNext = next_ptr,
             .image = tex.vk_image,
             .viewType = params.view_type,
             .format = params.format,
             .components = comps,
             .subresourceRange = .{
                 .aspectMask = params.aspect_mask,
-                .baseMipLevel = params.base_mip,
-                .levelCount = params.level_count,
+                .baseMipLevel = eff_base_mip,
+                .levelCount = eff_level_count,
                 .baseArrayLayer = params.base_layer,
                 .layerCount = params.layer_count,
             },
         };
         var iv: vk.ImageView = vk.NULL_HANDLE;
-        if (create_iv(self.dev, &ivci, null, &iv) == .success and iv != vk.NULL_HANDLE) {
-            v.vk_view = iv;
-            v.vk_view_fmt = params.format;
-            return .{ .view = iv, .fmt = params.format, .base_mip = params.base_mip, .layer_count = params.layer_count, .view_type = params.view_type };
+        if (create_iv(self.dev, &ivci, null, &iv) != .success or iv == vk.NULL_HANDLE) {
+            // A rejected min-lod view must not collapse the chain onto the single-mip default view.
+            if (!(v.kind == .srv and params.min_lod_clamp > 0.0)) {
+                return .{ .view = tex.vk_view, .fmt = base_fmt, .base_mip = params.base_mip, .layer_count = 1, .view_type = 1 };
+            }
+            const shift: u32 = @min(@as(u32, @intFromFloat(@floor(params.min_lod_clamp))), params.level_count - 1);
+            const fallback_next: ?*const anyopaque = if (need_usage_override) &view_usage_ci else null;
+            const ivci_fb = vk.ImageViewCreateInfo{
+                .pNext = fallback_next,
+                .image = tex.vk_image,
+                .viewType = params.view_type,
+                .format = params.format,
+                .components = comps,
+                .subresourceRange = .{
+                    .aspectMask = params.aspect_mask,
+                    .baseMipLevel = params.base_mip + shift,
+                    .levelCount = params.level_count - shift,
+                    .baseArrayLayer = params.base_layer,
+                    .layerCount = params.layer_count,
+                },
+            };
+            iv = vk.NULL_HANDLE;
+            if (create_iv(self.dev, &ivci_fb, null, &iv) != .success or iv == vk.NULL_HANDLE) {
+                return .{ .view = tex.vk_view, .fmt = base_fmt, .base_mip = params.base_mip, .layer_count = 1, .view_type = 1 };
+            }
+            eff_base_mip = params.base_mip + shift;
         }
-        return .{ .view = tex.vk_view, .fmt = base_fmt, .base_mip = params.base_mip, .layer_count = params.layer_count, .view_type = 1 };
+        if (v.vk_view != vk.NULL_HANDLE) self.enqueueRetiredImageView(v.vk_view);
+        v.vk_view = iv;
+        v.vk_view_fmt = params.format;
+        v.vk_view_min_lod_gen = tex.min_lod_gen;
+        return .{ .view = iv, .fmt = params.format, .base_mip = eff_base_mip, .layer_count = params.layer_count, .view_type = params.view_type };
     }
 
     /// Creates or retrieves an alternate VkImageView when a shader expects a compatible
@@ -3146,34 +3237,57 @@ pub const GpuDevice = struct {
             return null;
         }
 
-        if (v.vk_view_alt != vk.NULL_HANDLE and v.vk_view_alt_type == want_vt and v.vk_view_alt_fmt == params.format) {
+        const alt_lod_ok = (v.kind != .srv) or (v.vk_view_alt_min_lod_gen == tex.min_lod_gen);
+        if (v.vk_view_alt != vk.NULL_HANDLE and v.vk_view_alt_type == want_vt and v.vk_view_alt_fmt == params.format and alt_lod_ok) {
             return v.vk_view_alt;
         }
         const create_iv = self.loader.vkCreateImageView orelse return null;
         const comps: vk.ComponentMapping = if (params.is_a8) .{ .r = 1, .g = 1, .b = 1, .a = 3 } else .{};
         const need_usage_override = isSrgbVkFormat(params.format) and (tex.vk_usage & vk.ImageUsageFlags.STORAGE) != 0;
-        const view_usage_ci = vk.ImageViewUsageCreateInfo{
+        var next_ptr: ?*const anyopaque = null;
+        var view_usage_ci = vk.ImageViewUsageCreateInfo{
             .usage = tex.vk_usage & ~vk.ImageUsageFlags.STORAGE,
         };
+        if (need_usage_override) {
+            view_usage_ci.pNext = next_ptr;
+            next_ptr = &view_usage_ci;
+        }
+        var eff_base_mip = params.base_mip;
+        var eff_level_count = params.level_count;
+        var min_lod_ci = vk.ImageViewMinLodCreateInfoEXT{
+            .minLod = params.min_lod_clamp,
+        };
+        if (v.kind == .srv and params.min_lod_clamp > 0.0) {
+            if (self.features.image_view_min_lod) {
+                min_lod_ci.pNext = next_ptr;
+                next_ptr = &min_lod_ci;
+            } else {
+                const shift: u32 = @min(@as(u32, @intFromFloat(@floor(params.min_lod_clamp))), eff_level_count - 1);
+                eff_base_mip += shift;
+                eff_level_count -= shift;
+            }
+        }
         const ivci = vk.ImageViewCreateInfo{
-            .pNext = if (need_usage_override) &view_usage_ci else null,
+            .pNext = next_ptr,
             .image = tex.vk_image,
             .viewType = want_vt,
             .format = params.format,
             .components = comps,
             .subresourceRange = .{
                 .aspectMask = params.aspect_mask,
-                .baseMipLevel = params.base_mip,
-                .levelCount = params.level_count,
+                .baseMipLevel = eff_base_mip,
+                .levelCount = eff_level_count,
                 .baseArrayLayer = alt_base_layer,
                 .layerCount = alt_layers,
             },
         };
         var iv: vk.ImageView = vk.NULL_HANDLE;
         if (create_iv(self.dev, &ivci, null, &iv) == .success and iv != vk.NULL_HANDLE) {
+            if (v.vk_view_alt != vk.NULL_HANDLE) self.enqueueRetiredImageView(v.vk_view_alt);
             v.vk_view_alt = iv;
             v.vk_view_alt_type = want_vt;
             v.vk_view_alt_fmt = params.format;
+            v.vk_view_alt_min_lod_gen = tex.min_lod_gen;
             return iv;
         }
         return null;
@@ -4010,11 +4124,12 @@ pub const GpuDevice = struct {
                     out.write_count.* += 1;
                     out.desc_hash.* = mixHash(out.desc_hash.*, (@as(u64, b) << 16) | (@as(u64, stage_flag) << 8) | 12);
                 },
-                .storage_image_2d => {
+                .storage_image_2d, .storage_image_2d_array => {
                     if (out.img_count.* >= MAX_DESCS) break;
                     const ii = out.img_count.*;
                     out.img_count.* += 1;
-                    var bound_view: vk.ImageView = self.dummy_view_2d;
+                    const want_vt: u32 = if (kind == .storage_image_2d_array) 5 else 1;
+                    var bound_view: vk.ImageView = if (kind == .storage_image_2d_array) self.dummy_view_2d_array else self.dummy_view_2d;
                     if (uavs_opt) |uavs| {
                         if (slot < MAX_BOUND_UAVS and uavs[slot] != null) {
                             const uav = uavs[slot].?;
@@ -4042,7 +4157,11 @@ pub const GpuDevice = struct {
                                     tex.has_contents = true;
                                     tex.gpu_dirty = false;
                                     const uav_iv = self.ensureViewImageView(uav, tex, false);
-                                    if (uav_iv.view != vk.NULL_HANDLE) bound_view = uav_iv.view;
+                                    if (uav_iv.view != vk.NULL_HANDLE and uav_iv.view_type == want_vt) {
+                                        bound_view = uav_iv.view;
+                                    } else if (self.ensureCompatibleSrvView(uav, tex, want_vt)) |compat_view| {
+                                        bound_view = compat_view;
+                                    }
                                 }
                             }
                         }
@@ -4052,7 +4171,7 @@ pub const GpuDevice = struct {
                     out.dsl_count.* += 1;
                     out.writes[out.write_count.*] = .{ .dstBinding = b, .descriptorCount = 1, .descriptorType = .storage_image, .pImageInfo = @ptrCast(&out.img_infos[ii]) };
                     out.write_count.* += 1;
-                    out.desc_hash.* = mixHash(out.desc_hash.*, (@as(u64, b) << 16) | (@as(u64, stage_flag) << 8) | 7);
+                    out.desc_hash.* = mixHash(out.desc_hash.*, (@as(u64, b) << 16) | (@as(u64, stage_flag) << 8) | @as(u64, if (kind == .storage_image_2d_array) 13 else 7));
                 },
                 .storage_image_3d => {
                     if (out.img_count.* >= MAX_DESCS) break;
@@ -4122,6 +4241,7 @@ pub const GpuDevice = struct {
         var base_layer: u32 = 0;
         var layer_count: u32 = 1;
 
+        var min_lod_clamp: f32 = 0.0;
         if (v.kind == .rtv) {
             // 3D RTV binds slices as a 2D_ARRAY view on the VK_IMAGE_CREATE_2D_ARRAY_COMPATIBLE_BIT 3D image.
             view_type = 5; // VK_IMAGE_VIEW_TYPE_2D_ARRAY
@@ -4135,7 +4255,11 @@ pub const GpuDevice = struct {
             base_mip = @min(v.srv_desc.u0, tex_mips - 1);
             const rem_m = tex_mips - base_mip;
             level_count = if (v.srv_desc.u1 == 0 or v.srv_desc.u1 == 0xFFFF_FFFF) rem_m else @max(@min(v.srv_desc.u1, rem_m), 1);
-            if (desired == base_fmt and base_mip == 0 and level_count == tex_mips) {
+            if (tex.min_lod > 0.0 and level_count > 1) {
+                const max_rel: f32 = @floatFromInt(level_count - 1);
+                min_lod_clamp = std.math.clamp(tex.min_lod - @as(f32, @floatFromInt(base_mip)), 0.0, max_rel);
+            }
+            if (desired == base_fmt and base_mip == 0 and level_count == tex_mips and min_lod_clamp == 0.0) {
                 return .{ .view = tex.vk_view, .fmt = base_fmt, .base_mip = 0, .layer_count = 1 };
             }
         } else if (v.kind == .uav) {
@@ -4146,34 +4270,79 @@ pub const GpuDevice = struct {
             }
         }
 
-        if (v.vk_view != vk.NULL_HANDLE and v.vk_view_fmt == desired) {
+        const lod_gen_ok = (v.kind != .srv) or (v.vk_view_min_lod_gen == tex.min_lod_gen);
+        if (v.vk_view != vk.NULL_HANDLE and v.vk_view_fmt == desired and lod_gen_ok) {
             return .{ .view = v.vk_view, .fmt = desired, .base_mip = base_mip, .layer_count = layer_count };
         }
         const create_iv = self.loader.vkCreateImageView orelse return .{ .view = tex.vk_view, .fmt = base_fmt, .base_mip = base_mip, .layer_count = layer_count };
         const need_usage_override = isSrgbVkFormat(desired) and (tex.vk_usage & vk.ImageUsageFlags.STORAGE) != 0;
-        const view_usage_ci = vk.ImageViewUsageCreateInfo{
+        var next_ptr: ?*const anyopaque = null;
+        var view_usage_ci = vk.ImageViewUsageCreateInfo{
             .usage = tex.vk_usage & ~vk.ImageUsageFlags.STORAGE,
         };
+        if (need_usage_override) {
+            view_usage_ci.pNext = next_ptr;
+            next_ptr = &view_usage_ci;
+        }
+        var eff_base_mip = base_mip;
+        var eff_level_count = level_count;
+        var min_lod_ci = vk.ImageViewMinLodCreateInfoEXT{
+            .minLod = min_lod_clamp,
+        };
+        if (v.kind == .srv and min_lod_clamp > 0.0) {
+            if (self.features.image_view_min_lod) {
+                min_lod_ci.pNext = next_ptr;
+                next_ptr = &min_lod_ci;
+            } else {
+                const shift: u32 = @min(@as(u32, @intFromFloat(@floor(min_lod_clamp))), eff_level_count - 1);
+                eff_base_mip += shift;
+                eff_level_count -= shift;
+            }
+        }
         const ivci = vk.ImageViewCreateInfo{
-            .pNext = if (need_usage_override) &view_usage_ci else null,
+            .pNext = next_ptr,
             .image = tex.vk_image,
             .viewType = view_type,
             .format = desired,
             .subresourceRange = .{
                 .aspectMask = vk.ImageAspectFlags.COLOR,
-                .baseMipLevel = base_mip,
-                .levelCount = level_count,
+                .baseMipLevel = eff_base_mip,
+                .levelCount = eff_level_count,
                 .baseArrayLayer = base_layer,
                 .layerCount = layer_count,
             },
         };
         var iv: vk.ImageView = vk.NULL_HANDLE;
-        if (create_iv(self.dev, &ivci, null, &iv) == .success and iv != vk.NULL_HANDLE) {
-            v.vk_view = iv;
-            v.vk_view_fmt = desired;
-            return .{ .view = iv, .fmt = desired, .base_mip = base_mip, .layer_count = layer_count };
+        if (create_iv(self.dev, &ivci, null, &iv) != .success or iv == vk.NULL_HANDLE) {
+            if (!(v.kind == .srv and min_lod_clamp > 0.0)) {
+                return .{ .view = tex.vk_view, .fmt = base_fmt, .base_mip = base_mip, .layer_count = layer_count };
+            }
+            const shift: u32 = @min(@as(u32, @intFromFloat(@floor(min_lod_clamp))), level_count - 1);
+            const fallback_next: ?*const anyopaque = if (need_usage_override) &view_usage_ci else null;
+            const ivci_fb = vk.ImageViewCreateInfo{
+                .pNext = fallback_next,
+                .image = tex.vk_image,
+                .viewType = view_type,
+                .format = desired,
+                .subresourceRange = .{
+                    .aspectMask = vk.ImageAspectFlags.COLOR,
+                    .baseMipLevel = base_mip + shift,
+                    .levelCount = level_count - shift,
+                    .baseArrayLayer = base_layer,
+                    .layerCount = layer_count,
+                },
+            };
+            iv = vk.NULL_HANDLE;
+            if (create_iv(self.dev, &ivci_fb, null, &iv) != .success or iv == vk.NULL_HANDLE) {
+                return .{ .view = tex.vk_view, .fmt = base_fmt, .base_mip = base_mip, .layer_count = layer_count };
+            }
+            eff_base_mip = base_mip + shift;
         }
-        return .{ .view = tex.vk_view, .fmt = base_fmt, .base_mip = base_mip, .layer_count = layer_count };
+        if (v.vk_view != vk.NULL_HANDLE) self.enqueueRetiredImageView(v.vk_view);
+        v.vk_view = iv;
+        v.vk_view_fmt = desired;
+        v.vk_view_min_lod_gen = tex.min_lod_gen;
+        return .{ .view = iv, .fmt = desired, .base_mip = eff_base_mip, .layer_count = layer_count };
     }
 
     fn ensureShaderModule(self: *GpuDevice, sh: *res.Shader) !vk.ShaderModule {
@@ -4571,6 +4740,11 @@ pub const GpuDevice = struct {
         self.endActiveRendering();
         const cmd_copy_b2i = self.loader.vkCmdCopyBufferToImage orelse return error.MissingVulkanFn;
         const cmd_barrier2 = self.loader.vkCmdPipelineBarrier2 orelse return error.MissingVulkanFn;
+        // A stale CPU mirror must not replace GPU-resident mips.
+        if (tex.cpu_stale) {
+            tex.gpu_dirty = false;
+            return;
+        }
         const data = tex.slice();
         if (data.len == 0) {
             tex.gpu_dirty = false;
@@ -4769,6 +4943,306 @@ pub const GpuDevice = struct {
         tex.vk_layout = .transfer_dst_optimal;
         tex.has_contents = true;
         tex.cpu_stale = true;
+    }
+
+    /// Uploads a specific mip level (and optional 3D box) of a Texture3D directly to VRAM
+    /// via the active command buffer, preserving existing GPU-written regions outside `dst_box`.
+    pub fn uploadTexture3DSubresource(
+        self: *GpuDevice,
+        tex: *res.Texture3D,
+        mip: u32,
+        dst_box: ?*const d3d.D3D11_BOX,
+        src_data: [*]const u8,
+        src_row_pitch: u32,
+        src_depth_pitch: u32,
+    ) !void {
+        const cmd_copy_b2i = self.loader.vkCmdCopyBufferToImage orelse return error.MissingVulkanFn;
+        const cmd_barrier2 = self.loader.vkCmdPipelineBarrier2 orelse return error.MissingVulkanFn;
+
+        try self.ensureFrameActive();
+        self.endActiveRendering();
+        try self.ensurePersistentTexture3D(tex);
+        if (mip >= tex.vk_mip_levels) return;
+
+        const full_single_overwrite = (dst_box == null and mip == 0 and tex.vk_mip_levels == 1);
+        if (tex.gpu_dirty) {
+            if (full_single_overwrite) {
+                tex.gpu_dirty = false;
+            } else {
+                try self.uploadTexture3DData(tex);
+            }
+        }
+
+        const mw = res.mipDim(tex.desc.Width, mip);
+        const mh = res.mipDim(tex.desc.Height, mip);
+        const md = res.mipDim(tex.desc.Depth, mip);
+        const x0: u32 = if (dst_box) |b| @min(b.left, mw) else 0;
+        const y0: u32 = if (dst_box) |b| @min(b.top, mh) else 0;
+        const z0: u32 = if (dst_box) |b| @min(b.front, md) else 0;
+        const x1: u32 = if (dst_box) |b| @min(b.right, mw) else mw;
+        const y1: u32 = if (dst_box) |b| @min(b.bottom, mh) else mh;
+        const z1: u32 = if (dst_box) |b| @min(b.back, md) else md;
+        if (x1 <= x0 or y1 <= y0 or z1 <= z0) return;
+
+        const box_w = x1 - x0;
+        const box_h = y1 - y0;
+        const box_d = z1 - z0;
+        const box_layout = d3d.formatRowPitchAndRows(tex.desc.Format, box_w, box_h);
+        const row_bytes = box_layout.row_pitch;
+        const row_count = box_layout.row_count;
+        const slice_bytes = row_bytes * row_count;
+        const total_bytes = slice_bytes * box_d;
+        if (total_bytes == 0) return;
+        const sp: usize = if (src_row_pitch > 0) src_row_pitch else row_bytes;
+        const sdp: usize = if (src_depth_pitch > 0) src_depth_pitch else sp * row_count;
+        const copy_w = @min(row_bytes, sp);
+
+        var src_buf: vk.Buffer = vk.NULL_HANDLE;
+        var src_off: u64 = 0;
+        if (total_bytes <= 4 * 1024 * 1024) {
+            if (self.allocRingSliceRaw(total_bytes)) |sl| {
+                if (sp == row_bytes and sdp == slice_bytes) {
+                    @memcpy(sl.mapped[0..total_bytes], src_data[0..total_bytes]);
+                } else {
+                    for (0..box_d) |dz| {
+                        for (0..row_count) |y| {
+                            const dst_row = sl.mapped[dz * slice_bytes + y * row_bytes ..][0..row_bytes];
+                            @memcpy(dst_row[0..copy_w], src_data[dz * sdp + y * sp ..][0..copy_w]);
+                            if (copy_w < row_bytes) @memset(dst_row[copy_w..], 0);
+                        }
+                    }
+                }
+                src_buf = sl.buf;
+                src_off = sl.offset;
+            }
+        }
+        if (src_buf == vk.NULL_HANDLE) {
+            var stg = try self.createHostBuffer(vk.BufferUsageFlags.TRANSFER_SRC, null, total_bytes);
+            errdefer self.destroyTempBuffer(&stg);
+            var unmap_after = false;
+            const dst: [*]u8 = if (stg.mapped) |m| m else blk: {
+                const map_mem = self.loader.vkMapMemory orelse return error.MissingVulkanFn;
+                var mapped: ?*anyopaque = null;
+                if (map_mem(self.dev, stg.mem, 0, total_bytes, 0, &mapped) != .success or mapped == null) {
+                    return error.VkMapFailed;
+                }
+                unmap_after = true;
+                break :blk @ptrCast(mapped.?);
+            };
+            if (sp == row_bytes and sdp == slice_bytes) {
+                @memcpy(dst[0..total_bytes], src_data[0..total_bytes]);
+            } else {
+                for (0..box_d) |dz| {
+                    for (0..row_count) |y| {
+                        const dst_row = dst[dz * slice_bytes + y * row_bytes ..][0..row_bytes];
+                        @memcpy(dst_row[0..copy_w], src_data[dz * sdp + y * sp ..][0..copy_w]);
+                        if (copy_w < row_bytes) @memset(dst_row[copy_w..], 0);
+                    }
+                }
+            }
+            if (unmap_after) {
+                if (self.loader.vkUnmapMemory) |um| um(self.dev, stg.mem);
+            }
+            try self.slots[self.cur_slot].deferred_staging.append(std.heap.page_allocator, stg);
+            src_buf = stg.buf;
+            src_off = 0;
+        }
+
+        _ = try self.frame_tracker.transitionImage(tex.vk_image, vk.ImageAspectFlags.COLOR, .{
+            .layout = .transfer_dst_optimal,
+            .stage = vk.PipelineStageFlags2.COPY,
+            .access = vk.AccessFlags2.TRANSFER_WRITE,
+            .is_write = true,
+        });
+        self.frame_tracker.flush(self.frame_cmd, cmd_barrier2);
+        const region = [_]vk.BufferImageCopy{.{
+            .bufferOffset = src_off,
+            .imageSubresource = .{
+                .aspectMask = vk.ImageAspectFlags.COLOR,
+                .mipLevel = mip,
+                .baseArrayLayer = 0,
+                .layerCount = 1,
+            },
+            .imageOffset = .{ .x = @intCast(x0), .y = @intCast(y0), .z = @intCast(z0) },
+            .imageExtent = .{ .width = box_w, .height = box_h, .depth = box_d },
+        }};
+        cmd_copy_b2i(self.frame_cmd, src_buf, tex.vk_image, .transfer_dst_optimal, 1, &region);
+        tex.vk_layout = .transfer_dst_optimal;
+        tex.has_contents = true;
+        tex.cpu_stale = true;
+        self.pending_draws += 1;
+    }
+
+    /// GPU-ordered 3D image subresource copy (`vkCmdCopyImage`) preserving VRAM contents
+    /// across Texture3D resizes, brick-pool defragmentation, and volume copies.
+    pub fn copyTexture3DSubresourceGpu(
+        self: *GpuDevice,
+        dst: *res.Texture3D,
+        dst_mip: u32,
+        dst_x: u32,
+        dst_y: u32,
+        dst_z: u32,
+        src: *res.Texture3D,
+        src_mip: u32,
+        src_x: u32,
+        src_y: u32,
+        src_z: u32,
+        copy_w: u32,
+        copy_h: u32,
+        copy_d: u32,
+    ) bool {
+        if (copy_w == 0 or copy_h == 0 or copy_d == 0) return false;
+        if (dst.desc.Usage == .STAGING or src.desc.Usage == .STAGING) return false;
+        const cmd_copy_img = self.loader.vkCmdCopyImage orelse return false;
+        const cmd_barrier2 = self.loader.vkCmdPipelineBarrier2 orelse return false;
+
+        self.ensureFrameActive() catch return false;
+        self.endActiveRendering();
+        self.ensurePersistentTexture3D(src) catch return false;
+        self.ensurePersistentTexture3D(dst) catch return false;
+        if (!vkFormatsCopyCompatible(src.vk_fmt, dst.vk_fmt)) return false;
+        if (src_mip >= src.vk_mip_levels or dst_mip >= dst.vk_mip_levels) return false;
+
+        if (src.gpu_dirty and src.has_contents) {
+            self.uploadTexture3DData(src) catch return false;
+        }
+        if (dst.gpu_dirty and dst.has_contents) {
+            self.uploadTexture3DData(dst) catch return false;
+        }
+
+        const is_self_copy = (src.vk_image == dst.vk_image);
+        const src_copy_layout: vk.ImageLayout = if (is_self_copy) .general else .transfer_src_optimal;
+        const dst_copy_layout: vk.ImageLayout = if (is_self_copy) .general else .transfer_dst_optimal;
+        if (is_self_copy) {
+            _ = self.frame_tracker.transitionImage(src.vk_image, vk.ImageAspectFlags.COLOR, .{
+                .layout = .general,
+                .stage = vk.PipelineStageFlags2.COPY,
+                .access = vk.AccessFlags2.TRANSFER_READ | vk.AccessFlags2.TRANSFER_WRITE,
+                .is_write = true,
+            }) catch return false;
+        } else {
+            _ = self.frame_tracker.transitionImage(src.vk_image, vk.ImageAspectFlags.COLOR, .{
+                .layout = .transfer_src_optimal,
+                .stage = vk.PipelineStageFlags2.COPY,
+                .access = vk.AccessFlags2.TRANSFER_READ,
+                .is_write = false,
+            }) catch return false;
+            _ = self.frame_tracker.transitionImage(dst.vk_image, vk.ImageAspectFlags.COLOR, .{
+                .layout = .transfer_dst_optimal,
+                .stage = vk.PipelineStageFlags2.COPY,
+                .access = vk.AccessFlags2.TRANSFER_WRITE,
+                .is_write = true,
+            }) catch return false;
+        }
+        self.frame_tracker.flush(self.frame_cmd, cmd_barrier2);
+
+        const region = [_]vk.ImageCopy{.{
+            .srcSubresource = .{ .aspectMask = vk.ImageAspectFlags.COLOR, .mipLevel = src_mip, .baseArrayLayer = 0, .layerCount = 1 },
+            .srcOffset = .{ .x = @intCast(src_x), .y = @intCast(src_y), .z = @intCast(src_z) },
+            .dstSubresource = .{ .aspectMask = vk.ImageAspectFlags.COLOR, .mipLevel = dst_mip, .baseArrayLayer = 0, .layerCount = 1 },
+            .dstOffset = .{ .x = @intCast(dst_x), .y = @intCast(dst_y), .z = @intCast(dst_z) },
+            .extent = .{ .width = copy_w, .height = copy_h, .depth = copy_d },
+        }};
+        cmd_copy_img(self.frame_cmd, src.vk_image, src_copy_layout, dst.vk_image, dst_copy_layout, 1, &region);
+        src.vk_layout = src_copy_layout;
+        dst.vk_layout = dst_copy_layout;
+        dst.has_contents = true;
+        dst.gpu_dirty = false;
+        dst.cpu_stale = true;
+        self.pending_draws += 1;
+        return true;
+    }
+
+    /// Synchronizes pending GPU work and reads a Texture3D subresource region into a CPU staging Texture3D.
+    pub fn readbackTexture3DSubresourceToCpu(
+        self: *GpuDevice,
+        dst: *res.Texture3D,
+        dst_x: u32,
+        dst_y: u32,
+        dst_z: u32,
+        src: *res.Texture3D,
+        src_mip: u32,
+        src_x: u32,
+        src_y: u32,
+        src_z: u32,
+        copy_w: u32,
+        copy_h: u32,
+        copy_d: u32,
+    ) bool {
+        if (copy_w == 0 or copy_h == 0 or copy_d == 0) return false;
+        const cmd_copy_i2b = self.loader.vkCmdCopyImageToBuffer orelse return false;
+        const cmd_barrier2 = self.loader.vkCmdPipelineBarrier2 orelse return false;
+        if (src.vk_image == vk.NULL_HANDLE) return false;
+        if (src_mip >= src.vk_mip_levels) return false;
+
+        const copy_layout = d3d.formatRowPitchAndRows(src.desc.Format, copy_w, copy_h);
+        const row_bytes = copy_layout.row_pitch;
+        const row_count = copy_layout.row_count;
+        const slice_bytes = row_bytes * row_count;
+        const total_bytes = slice_bytes * copy_d;
+        if (total_bytes == 0) return false;
+
+        self.ensureFrameActive() catch return false;
+        self.endActiveRendering();
+        if (src.gpu_dirty and src.has_contents) {
+            self.uploadTexture3DData(src) catch return false;
+        }
+
+        var stg = self.createHostBuffer(vk.BufferUsageFlags.TRANSFER_DST, null, total_bytes) catch return false;
+        defer self.destroyTempBuffer(&stg);
+
+        _ = self.frame_tracker.transitionImage(src.vk_image, vk.ImageAspectFlags.COLOR, .{
+            .layout = .transfer_src_optimal,
+            .stage = vk.PipelineStageFlags2.COPY,
+            .access = vk.AccessFlags2.TRANSFER_READ,
+            .is_write = false,
+        }) catch return false;
+        self.frame_tracker.flush(self.frame_cmd, cmd_barrier2);
+
+        const region = [_]vk.BufferImageCopy{.{
+            .bufferOffset = 0,
+            .imageSubresource = .{ .aspectMask = vk.ImageAspectFlags.COLOR, .mipLevel = src_mip, .baseArrayLayer = 0, .layerCount = 1 },
+            .imageOffset = .{ .x = @intCast(src_x), .y = @intCast(src_y), .z = @intCast(src_z) },
+            .imageExtent = .{ .width = copy_w, .height = copy_h, .depth = copy_d },
+        }};
+        cmd_copy_i2b(self.frame_cmd, src.vk_image, .transfer_src_optimal, stg.buf, 1, &region);
+        src.vk_layout = .transfer_src_optimal;
+        self.flushFrame();
+
+        var unmap_after = false;
+        const src_ptr: [*]const u8 = if (stg.mapped) |m| m else blk: {
+            const map_mem = self.loader.vkMapMemory orelse return false;
+            var mapped: ?*anyopaque = null;
+            if (map_mem(self.dev, stg.mem, 0, total_bytes, 0, &mapped) != .success or mapped == null) return false;
+            unmap_after = true;
+            break :blk @ptrCast(mapped.?);
+        };
+        defer if (unmap_after) {
+            if (self.loader.vkUnmapMemory) |um| um(self.dev, stg.mem);
+        };
+
+        const dst_slice = dst.slice();
+        const dst_layout = d3d.formatRowPitchAndRows(dst.desc.Format, dst.desc.Width, dst.desc.Height);
+        const bdim: u32 = dst_layout.block_dim;
+        const elem_bytes: usize = if (bdim > 1) d3d.formatBlockBytes(dst.desc.Format) else d3d.formatBytesPerPixel(dst.desc.Format);
+        const dx_off = @as(usize, dst_x / bdim) * elem_bytes;
+        const dy_row = dst_y / bdim;
+        const dst_pitch: usize = dst.row_pitch;
+        const dst_dpitch: usize = dst.depth_pitch;
+        if (dst_pitch == 0 or dst_dpitch == 0) return false;
+        for (0..copy_d) |dz| {
+            for (0..row_count) |y| {
+                const s_off = dz * slice_bytes + y * row_bytes;
+                const d_off = (dst_z + dz) * dst_dpitch + (dy_row + y) * dst_pitch + dx_off;
+                if (d_off + row_bytes <= dst_slice.len) {
+                    @memcpy(dst_slice[d_off..][0..row_bytes], src_ptr[s_off..][0..row_bytes]);
+                }
+            }
+        }
+        dst.has_contents = true;
+        dst.gpu_dirty = false;
+        dst.cpu_stale = false;
+        return true;
     }
 
     /// GPU-ordered UAV buffer fill (`vkCmdFillBuffer`) matching ClearUnorderedAccessViewUint/Float.

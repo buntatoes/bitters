@@ -4,6 +4,27 @@
 // DXBC container parser & Shader Model 4.0/5.0 bytecode decoder built from scratch in Zig.
 
 const std = @import("std");
+const dxbc_h = @import("dxbc_container_h");
+
+inline fn dxbcPtr(s: []const u8) [*c]u8 {
+    return if (s.len == 0) null else @constCast(s.ptr);
+}
+
+inline fn tagToU32Le(tag: [4]u8) u32 {
+    return std.mem.readInt(u32, &tag, .little);
+}
+
+inline fn spanToChunkView(bytes: []const u8, span: dxbc_h.T_DxbcChunkSpan) ?ChunkView {
+    if (!span.found) return null;
+    var fcc: [4]u8 = undefined;
+    std.mem.writeInt(u32, &fcc, span.fourcc_le, .little);
+    const off: usize = span.data_offset;
+    const sz: usize = span.data_size;
+    return .{
+        .fourcc = fcc,
+        .data = bytes[off .. off + sz],
+    };
+}
 
 /// Direct3D bytecode container magic ("DXBC").
 // Parsing DXBC chunks is like performing a blind colonoscopy on a haunted vending machine from 2006 — if the FourCC table smells like bullshit, bail immediately before it shits all over the allocator.
@@ -79,81 +100,54 @@ pub const DxbcContainer = struct {
     chunk_count: u32,
 
     /// Validates container magic, total size, chunk count, and every chunk offset/size
-    /// without allocating.
+    /// without allocating (implemented in dxbc_container.hln).
     pub fn parse(bytes: []const u8) ParseError!DxbcContainer {
-        if (bytes.len < 32) return error.TooShort;
-        if (!std.mem.eql(u8, bytes[0..4], &DXBC_MAGIC)) return error.InvalidMagic;
+        const info = dxbc_h.F_dxbc_parse_container(dxbcPtr(bytes), bytes.len);
+        switch (info.status) {
+            .ok => {},
+            .too_short => return error.TooShort,
+            .invalid_magic => return error.InvalidMagic,
+            .invalid_container_size => return error.InvalidContainerSize,
+            .invalid_chunk_table => return error.InvalidChunkTable,
+            .invalid_chunk_bounds => return error.InvalidChunkBounds,
+            _ => return error.InvalidChunkBounds,
+        }
 
         var checksum: [16]u8 = undefined;
         @memcpy(&checksum, bytes[4..20]);
 
-        const version = std.mem.readInt(u32, bytes[20..24], .little);
-        const total_size = std.mem.readInt(u32, bytes[24..28], .little);
-        const chunk_count = std.mem.readInt(u32, bytes[28..32], .little);
-
-        if (total_size < 32 or total_size > bytes.len) return error.InvalidContainerSize;
-
-        const table_bytes = std.math.mul(usize, chunk_count, 4) catch return error.InvalidChunkTable;
-        const table_end = std.math.add(usize, 32, table_bytes) catch return error.InvalidChunkTable;
-        if (table_end > total_size) return error.InvalidChunkTable;
-
-        // Validate every chunk offset and payload bounds up-front.
-        var i: u32 = 0;
-        while (i < chunk_count) : (i += 1) {
-            const off_pos = 32 + @as(usize, i) * 4;
-            const chunk_off = std.mem.readInt(u32, bytes[off_pos..][0..4], .little);
-            const hdr_end = std.math.add(usize, chunk_off, 8) catch return error.InvalidChunkBounds;
-            if (hdr_end > total_size) return error.InvalidChunkBounds;
-
-            const chunk_size = std.mem.readInt(u32, bytes[chunk_off + 4 ..][0..4], .little);
-            const payload_end = std.math.add(usize, hdr_end, chunk_size) catch return error.InvalidChunkBounds;
-            if (payload_end > total_size) return error.InvalidChunkBounds;
-        }
-
         return .{
-            .bytes = bytes[0..total_size],
+            .bytes = bytes[0..info.total_size],
             .checksum = checksum,
-            .version = version,
-            .total_size = total_size,
-            .chunk_count = chunk_count,
+            .version = info.version,
+            .total_size = info.total_size,
+            .chunk_count = info.chunk_count,
         };
     }
 
     /// Returns chunk at `index` (zero-copy slice into `self.bytes`).
     pub fn getChunk(self: DxbcContainer, index: u32) ?ChunkView {
-        if (index >= self.chunk_count) return null;
-        const off_pos = 32 + @as(usize, index) * 4;
-        const chunk_off = std.mem.readInt(u32, self.bytes[off_pos..][0..4], .little);
-        const chunk_size = std.mem.readInt(u32, self.bytes[chunk_off + 4 ..][0..4], .little);
-        return .{
-            .fourcc = self.bytes[chunk_off..][0..4].*,
-            .data = self.bytes[chunk_off + 8 .. chunk_off + 8 + chunk_size],
-        };
+        return spanToChunkView(self.bytes, dxbc_h.F_dxbc_get_chunk(dxbcPtr(self.bytes), self.bytes.len, self.chunk_count, index));
     }
 
     /// Finds the first chunk matching `tag`.
     pub fn findChunk(self: DxbcContainer, tag: [4]u8) ?ChunkView {
-        var i: u32 = 0;
-        while (i < self.chunk_count) : (i += 1) {
-            const c = self.getChunk(i).?;
-            if (c.is(tag)) return c;
-        }
-        return null;
+        return spanToChunkView(self.bytes, dxbc_h.F_dxbc_find_chunk(dxbcPtr(self.bytes), self.bytes.len, self.chunk_count, tagToU32Le(tag)));
     }
 
     /// Returns the shader bytecode chunk (`SHEX` preferred over `SHDR`).
     pub fn shaderChunk(self: DxbcContainer) ?ChunkView {
-        return self.findChunk(FourCC.SHEX) orelse self.findChunk(FourCC.SHDR);
+        return spanToChunkView(self.bytes, dxbc_h.F_dxbc_find_shader_chunk(dxbcPtr(self.bytes), self.bytes.len, self.chunk_count));
     }
 
     /// Returns the input signature chunk (`ISG1` preferred over `ISGN`).
     pub fn inputSignatureChunk(self: DxbcContainer) ?ChunkView {
-        return self.findChunk(FourCC.ISG1) orelse self.findChunk(FourCC.ISGN);
+        return spanToChunkView(self.bytes, dxbc_h.F_dxbc_find_isgn_chunk(dxbcPtr(self.bytes), self.bytes.len, self.chunk_count));
     }
 
     /// Returns the output signature chunk (`OSG1` > `OSG5` > `OSGN`).
     pub fn outputSignatureChunk(self: DxbcContainer) ?ChunkView {
-        return self.findChunk(FourCC.OSG1) orelse self.findChunk(FourCC.OSG5) orelse self.findChunk(FourCC.OSGN);
+        return spanToChunkView(self.bytes, dxbc_h.F_dxbc_find_osgn_chunk(dxbcPtr(self.bytes), self.bytes.len, self.chunk_count));
     }
 };
 

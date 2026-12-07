@@ -108,6 +108,7 @@ pub const DescriptorKind = enum {
     storage_buffer_ro,
     storage_buffer_rw,
     storage_image_2d,
+    storage_image_2d_array,
     storage_image_3d,
     storage_texel_buffer,
     uav_counter,
@@ -145,7 +146,7 @@ pub const BindingBase = struct {
             .storage_buffer_ro,
             => srv + slot,
             .sampler => sampler + slot,
-            .storage_buffer_rw, .storage_image_2d, .storage_image_3d, .storage_texel_buffer => uav + slot,
+            .storage_buffer_rw, .storage_image_2d, .storage_image_2d_array, .storage_image_3d, .storage_texel_buffer => uav + slot,
             .uav_counter => uav_counter + slot,
         };
     }
@@ -692,7 +693,7 @@ const LowerCtx = struct {
         for (self.ir.bindings.items, 0..) |b, idx| {
             if (b.d3d_slot == slot) {
                 switch (b.kind) {
-                    .storage_buffer_rw, .storage_image_2d, .storage_image_3d, .storage_texel_buffer => return @intCast(idx),
+                    .storage_buffer_rw, .storage_image_2d, .storage_image_2d_array, .storage_image_3d, .storage_texel_buffer => return @intCast(idx),
                     else => {},
                 }
             }
@@ -1691,7 +1692,8 @@ pub fn lowerDxbcToIr(allocator: std.mem.Allocator, mod: *const dxbc.DxbcModule) 
                 const slot = inst.operands[0].indices[0];
                 const is_atomic_buf = (inst.resource_dim == .buffer and slot < 64 and (uav_has_atomic & (@as(u64, 1) << @intCast(slot))) != 0);
                 const kind: DescriptorKind = switch (inst.resource_dim) {
-                    .texture1d, .texture1d_array, .texture2d, .texture2d_array => .storage_image_2d,
+                    .texture1d, .texture2d => .storage_image_2d,
+                    .texture1d_array, .texture2d_array => .storage_image_2d_array,
                     .texture3d => .storage_image_3d,
                     .buffer => if (is_atomic_buf) .storage_buffer_rw else .storage_texel_buffer,
                     else => .storage_buffer_rw,
@@ -2348,7 +2350,7 @@ pub fn lowerDxbcToIr(allocator: std.mem.Allocator, mod: *const dxbc.DxbcModule) 
                 });
                 const rb = ir.bindings.items[tex_b];
                 if (rb.is_1d) {
-                    if (rb.kind == .sampled_image_2d_array) {
+                    if (rb.kind == .sampled_image_2d_array or rb.kind == .storage_image_2d_array) {
                         const shuf = try ir.emit(allocator, ctx.cur_block, Type.vec4f, .{
                             .swizzle = .{ .src = info, .swizzle = .{ 0, 2, 1, 3 }, .out_count = 4 },
                         });
@@ -2446,15 +2448,15 @@ pub fn lowerDxbcToIr(allocator: std.mem.Allocator, mod: *const dxbc.DxbcModule) 
                 const b_idx = try ctx.findUavBinding(inst.operands[2].indices[0]);
                 const ub = ir.bindings.items[b_idx];
                 const kind = ub.kind;
-                if (kind == .storage_image_2d or kind == .storage_image_3d or kind == .storage_texel_buffer) {
+                if (kind == .storage_image_2d or kind == .storage_image_2d_array or kind == .storage_image_3d or kind == .storage_texel_buffer) {
                     const addr_i4 = try ctx.readSourceVec4I32(inst.operands[1]);
-                    const coord = if (ub.is_1d and kind == .storage_image_2d)
-                        try ctx.extract1dIntCoord(addr_i4, false)
+                    const coord = if (ub.is_1d and (kind == .storage_image_2d or kind == .storage_image_2d_array))
+                        try ctx.extract1dIntCoord(addr_i4, kind == .storage_image_2d_array)
                     else switch (kind) {
                         .storage_texel_buffer => try ir.emit(allocator, ctx.cur_block, Type.i32_ty, .{
                             .extract = .{ .src = addr_i4, .index = 0 },
                         }),
-                        .storage_image_3d => try ir.emit(allocator, ctx.cur_block, Type.vec3i, .{
+                        .storage_image_2d_array, .storage_image_3d => try ir.emit(allocator, ctx.cur_block, Type.vec3i, .{
                             .swizzle = .{ .src = addr_i4, .swizzle = .{ 0, 1, 2, 0 }, .out_count = 3 },
                         }),
                         else => try ir.emit(allocator, ctx.cur_block, Type.vec2i, .{
@@ -2481,15 +2483,15 @@ pub fn lowerDxbcToIr(allocator: std.mem.Allocator, mod: *const dxbc.DxbcModule) 
                 const ub = ir.bindings.items[b_idx];
                 const kind = ub.kind;
                 const val = try ctx.readSourceVec4(inst.operands[2]);
-                if (kind == .storage_image_2d or kind == .storage_image_3d or kind == .storage_texel_buffer) {
+                if (kind == .storage_image_2d or kind == .storage_image_2d_array or kind == .storage_image_3d or kind == .storage_texel_buffer) {
                     const addr_i4 = try ctx.readSourceVec4I32(inst.operands[1]);
-                    const coord = if (ub.is_1d and kind == .storage_image_2d)
-                        try ctx.extract1dIntCoord(addr_i4, false)
+                    const coord = if (ub.is_1d and (kind == .storage_image_2d or kind == .storage_image_2d_array))
+                        try ctx.extract1dIntCoord(addr_i4, kind == .storage_image_2d_array)
                     else switch (kind) {
                         .storage_texel_buffer => try ir.emit(allocator, ctx.cur_block, Type.i32_ty, .{
                             .extract = .{ .src = addr_i4, .index = 0 },
                         }),
-                        .storage_image_3d => try ir.emit(allocator, ctx.cur_block, Type.vec3i, .{
+                        .storage_image_2d_array, .storage_image_3d => try ir.emit(allocator, ctx.cur_block, Type.vec3i, .{
                             .swizzle = .{ .src = addr_i4, .swizzle = .{ 0, 1, 2, 0 }, .out_count = 3 },
                         }),
                         else => try ir.emit(allocator, ctx.cur_block, Type.vec2i, .{

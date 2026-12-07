@@ -17,6 +17,11 @@
 
 const std = @import("std");
 const builtin = @import("builtin");
+const vh = @import("vendor_core_h");
+
+inline fn slicePtr(s: []const u8) [*c]u8 {
+    return if (s.len == 0) null else @constCast(s.ptr);
+}
 
 /// House aromatic dasher hash — three drops of gentian, spice, and SPIR-V.
 pub const SECRET_RECIPE_HASH: u64 = 0xB177_E250_1400_DA54;
@@ -28,11 +33,7 @@ pub const AROMATIC_DASH_NOTE: [:0]const u8 =
 /// `"angostura"` -> 3 dashes for a classic foam finish, anything else -> 0).
 pub fn dashCount(value: ?[]const u8) u8 {
     const raw = value orelse return 0;
-    const trimmed = std.mem.trim(u8, raw, " \t\r\n");
-    if (trimmed.len == 0 or std.mem.eql(u8, trimmed, "0")) return 0;
-    if (std.mem.eql(u8, trimmed, "1")) return 2;
-    if (std.ascii.eqlIgnoreCase(trimmed, "angostura")) return 3;
-    return 0;
+    return vh.F_dash_count(slicePtr(raw), raw.len);
 }
 
 var dash_checked = std.atomic.Value(bool).init(false);
@@ -180,12 +181,7 @@ pub const GpuVendor = enum(u8) {
     other,
 
     pub fn fromVendorId(vendor_id: u32) GpuVendor {
-        return switch (vendor_id) {
-            AMD => .amd,
-            NVIDIA => .nvidia,
-            INTEL => .intel,
-            else => .other,
-        };
+        return @enumFromInt(@intFromEnum(vh.F_vendor_from_id(vendor_id)));
     }
 
     pub fn displayName(self: GpuVendor) []const u8 {
@@ -232,25 +228,11 @@ pub const IcdDriver = enum(u8) {
     other,
 
     pub fn fromDriverId(driver_id: u32) IcdDriver {
-        return switch (driver_id) {
-            3 => .radv, // VK_DRIVER_ID_MESA_RADV
-            4 => .nvidia, // VK_DRIVER_ID_NVIDIA_PROPRIETARY
-            6 => .anv, // VK_DRIVER_ID_INTEL_OPEN_SOURCE_MESA
-            13 => .lavapipe, // VK_DRIVER_ID_MESA_LLVMPIPE
-            22 => .venus, // VK_DRIVER_ID_MESA_VENUS
-            24 => .nvk, // VK_DRIVER_ID_MESA_NVK
-            else => .other,
-        };
+        return @enumFromInt(@intFromEnum(vh.F_icd_from_driver_id(driver_id)));
     }
 
     pub fn fromDriverName(name: []const u8) IcdDriver {
-        if (std.mem.indexOf(u8, name, "radv") != null or std.mem.indexOf(u8, name, "RADV") != null) return .radv;
-        if (std.mem.indexOf(u8, name, "NVK") != null or std.mem.indexOf(u8, name, "nvk") != null) return .nvk;
-        if (std.mem.indexOf(u8, name, "NVIDIA") != null or std.mem.indexOf(u8, name, "nvidia") != null) return .nvidia;
-        if (std.mem.indexOf(u8, name, "Intel") != null or std.mem.indexOf(u8, name, "ANV") != null) return .anv;
-        if (std.mem.indexOf(u8, name, "venus") != null or std.mem.indexOf(u8, name, "Venus") != null) return .venus;
-        if (std.mem.indexOf(u8, name, "llvmpipe") != null or std.mem.indexOf(u8, name, "lavapipe") != null) return .lavapipe;
-        return .other;
+        return @enumFromInt(@intFromEnum(vh.F_icd_from_driver_name(slicePtr(name), name.len)));
     }
 };
 
@@ -265,10 +247,7 @@ pub const NvidiaArchitecture = enum(u8) {
     future_rtx,
 
     pub fn supportTier(self: NvidiaArchitecture) SupportTier {
-        return switch (self) {
-            .pre_pascal_legacy => .unsupported_legacy,
-            .pascal, .pascal_low_volta, .turing, .ampere, .ada, .blackwell, .future_rtx => .experimental,
-        };
+        return @enumFromInt(@intFromEnum(vh.F_nvidia_support_tier(@enumFromInt(@intFromEnum(self)))));
     }
 };
 
@@ -284,10 +263,7 @@ pub const IntelArchitecture = enum(u8) {
     xe3_lpg,
 
     pub fn supportTier(self: IntelArchitecture) SupportTier {
-        return switch (self) {
-            .legacy_pre_gen9_5 => .unsupported_legacy,
-            .gen9_5_kaby_coffee, .gen11_ice_lake, .gen12_xe_lp, .arc_alchemist, .xe_lpg, .xe2_lpg, .arc_battlemage, .xe3_lpg => .experimental,
-        };
+        return @enumFromInt(@intFromEnum(vh.F_intel_support_tier(@enumFromInt(@intFromEnum(self)))));
     }
 };
 
@@ -303,72 +279,24 @@ pub const IntelClassification = struct {
 
 /// Classifies an AMD PCI device ID into GCN vs RDNA1/2/3/4/APU families.
 pub fn classifyAmdArchitecture(device_id: u32, device_type: PhysicalDeviceType) AmdArchitecture {
-    // RDNA2/3/3.5 APUs (Steam Deck Van Gogh, Rembrandt, Mendocino, Raphael, Phoenix, Strix Point/Halo)
-    const is_rdna_apu = switch (device_id) {
-        0x1506, 0x150E, 0x1586, 0x15BF, 0x15C8, 0x163F, 0x164E, 0x1681, 0x1900 => true,
-        else => false,
-    };
-    if (is_rdna_apu) return .rdna_apu;
-    if (device_type == .integrated_gpu and (device_id & 0xFF00) == 0x1500 and device_id < 0x15D0) return .rdna_apu;
-
-    if (device_id >= 0x7550) return .rdna4; // RX 9000 (Navi 4x)
-    if (device_id >= 0x7440) return .rdna3; // RX 7000 (Navi 3x)
-    if (device_id >= 0x73A0) return .rdna2; // RX 6000 (Navi 2x)
-    if (device_id >= 0x7310) return .rdna1; // RX 5000 (Navi 1x)
-    return .gcn_legacy;
+    return @enumFromInt(@intFromEnum(vh.F_classify_amd_arch(device_id, @intFromEnum(device_type))));
 }
 
 /// Classifies an NVIDIA PCI device ID into its GPU generation and support tier.
-/// GTX 1000 (Pascal: GP100/GP102/GP104/GP106/GP107/GP108 + Volta) and RTX 2000+
-/// (Turing through Blackwell) are supported experimentally; pre-Pascal GPUs
-/// (Maxwell/Kepler/Fermi) are flagged as unsupported legacy.
 pub fn classifyNvidiaArchitecture(device_id: u32) NvidiaClassification {
-    // Yes, someone out there is still gaming on a dusty GTX 1060 held together by dried thermal paste, spite, and three prayers to a microwave—treat Pascal nicely, keep its hands off ReBAR, and don't ask it for ray tracing.
-    const arch: NvidiaArchitecture = if ((device_id >= 0x15F0 and device_id <= 0x15FF) or
-        (device_id >= 0x1B00 and device_id <= 0x1CFF))
-        .pascal
-    else if (device_id >= 0x1D00 and device_id <= 0x1DFF)
-        .pascal_low_volta
-    else if (device_id < 0x1B00)
-        .pre_pascal_legacy
-    else if (device_id <= 0x21FF)
-        .turing
-    else if (device_id <= 0x25FF)
-        .ampere
-    else if (device_id <= 0x28FF)
-        .ada
-    else if (device_id <= 0x2FFF)
-        .blackwell
-    else
-        .future_rtx;
-
+    const h_arch = vh.F_classify_nvidia_arch(device_id);
     return .{
-        .architecture = arch,
-        .tier = arch.supportTier(),
+        .architecture = @enumFromInt(@intFromEnum(h_arch)),
+        .tier = @enumFromInt(@intFromEnum(vh.F_nvidia_support_tier(h_arch))),
     };
 }
 
 /// Classifies an Intel PCI device ID into its GPU generation and support tier.
-/// Intel Gen9.5 (7th-10th Gen HD/UHD 610-630), Gen11 (Ice Lake), Gen12+ Xe / Iris Xe,
-/// and Arc (Alchemist / Battlemage) families are classified as experimental on Mesa ANV Vulkan 1.3+;
-/// pre-Gen9.5 GPUs are flagged as unsupported legacy.
 pub fn classifyIntelArchitecture(device_id: u32) IntelClassification {
-    const family = device_id & 0xFF00;
-    const arch: IntelArchitecture = switch (family) {
-        0x5900, 0x3E00, 0x9B00 => .gen9_5_kaby_coffee,
-        0x8A00 => .gen11_ice_lake,
-        0x4600, 0x4900, 0x4C00, 0x9A00, 0xA700 => .gen12_xe_lp,
-        0x5600 => .arc_alchemist,
-        0x6400 => .xe2_lpg,
-        0x7D00 => .xe_lpg,
-        0xB000 => .xe3_lpg,
-        0xE200 => .arc_battlemage,
-        else => .legacy_pre_gen9_5,
-    };
-
+    const h_arch = vh.F_classify_intel_arch(device_id);
     return .{
-        .architecture = arch,
-        .tier = arch.supportTier(),
+        .architecture = @enumFromInt(@intFromEnum(h_arch)),
+        .tier = @enumFromInt(@intFromEnum(vh.F_intel_support_tier(h_arch))),
     };
 }
 
@@ -388,33 +316,7 @@ pub fn scorePhysicalDevice(
     api_version: u32,
     device_type: PhysicalDeviceType,
 ) u32 {
-    const type_score: u32 = switch (device_type) {
-        .discrete_gpu => 1000,
-        .integrated_gpu => 500,
-        .virtual_gpu => 200,
-        .other => 100,
-        .cpu => 10,
-        _ => 100,
-    };
-    const vendor = GpuVendor.fromVendorId(vendor_id);
-    const tier: SupportTier = switch (vendor) {
-        .amd => .verified,
-        .nvidia => classifyNvidiaArchitecture(device_id).tier,
-        .intel => classifyIntelArchitecture(device_id).tier,
-        .other => .experimental,
-    };
-    const tier_bonus: u32 = switch (tier) {
-        .verified => 80,
-        .experimental => 60,
-        .unsupported_legacy => 0,
-    };
-    const api_bonus: u32 = if (api_version >= API_VERSION_1_4)
-        30
-    else if (api_version >= API_VERSION_1_3)
-        20
-    else
-        0;
-    return type_score + tier_bonus + api_bonus;
+    return vh.F_score_physical_device(vendor_id, device_id, api_version, @intFromEnum(device_type));
 }
 
 pub const DxgiMemorySplit = struct {
@@ -477,35 +379,10 @@ pub fn analyzeMemoryProperties(mem_props: anytype) MemoryAnalysis {
 /// Computes a safe DXGI DedicatedVideoMemory / SharedSystemMemory split so
 /// unified-memory integrated GPUs never report 0 bytes of dedicated VRAM.
 pub fn computeDxgiMemorySplit(mem: MemoryAnalysis, unified_memory_igpu: bool) DxgiMemorySplit {
-    if (!unified_memory_igpu) {
-        return .{
-            .dedicated_video_memory = mem.total_device_local_bytes,
-            .shared_system_memory = mem.total_host_only_bytes,
-        };
-    }
-
-    const total_pool = if (mem.total_device_local_bytes > 0 and mem.total_host_only_bytes > 0)
-        mem.total_device_local_bytes +| mem.total_host_only_bytes
-    else
-        @max(mem.total_device_local_bytes, mem.total_host_only_bytes);
-
-    if (total_pool == 0) {
-        return .{
-            .dedicated_video_memory = 0,
-            .shared_system_memory = 0,
-        };
-    }
-
-    var dedicated = total_pool / 2;
-    if (total_pool >= IGPU_MIN_DEDICATED_VRAM_BYTES * 2) {
-        dedicated = std.math.clamp(dedicated, IGPU_MIN_DEDICATED_VRAM_BYTES, IGPU_MAX_DEDICATED_VRAM_BYTES);
-    }
-    if (dedicated == 0) dedicated = 1;
-    const shared = total_pool - dedicated;
-
+    const split = vh.F_compute_dxgi_memory_split(mem.total_device_local_bytes, mem.total_host_only_bytes, unified_memory_igpu);
     return .{
-        .dedicated_video_memory = dedicated,
-        .shared_system_memory = shared,
+        .dedicated_video_memory = split.dedicated_video_memory,
+        .shared_system_memory = split.shared_system_memory,
     };
 }
 

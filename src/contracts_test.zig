@@ -5255,3 +5255,520 @@ test "contract: headless Vulkan zero-copy padded UpdateSubresource, Texture3D VR
     try std.testing.expectEqual(@as(u32, 0), t3.lpVtbl.Release(t3));
     gpu.flushFrame();
 }
+
+test "contract: RWTexture2DArray UAV SPIR-V validation, storage resinfo, and headless Vulkan per-slice write/readback" {
+    const alloc = std.testing.allocator;
+
+    // SM5 Compute Shader:
+    //   dcl_thread_group 4, 4, 1
+    //   dcl_temps 2
+    //   dcl_uav_typed u0, texture2darray, float4
+    //   resinfo_rcpFloat r1.xyzw, l(0), u0.xyzw
+    //   utof r0.x, vThreadID.z
+    //   add r0.y, l(1.0), -r0.x
+    //   mov r0.z, r1.x            // 1.0 / width = 0.25 for 4x4
+    //   mov r0.w, l(1.0)
+    //   store_uav_typed u0.xyzw, vThreadID.xyzw, r0.xyzw
+    //   ret
+    var words: std.ArrayList(u32) = .empty;
+    defer words.deinit(alloc);
+    try words.append(alloc, dxbc.encodeOpcodeToken(.dcl_thread_group, 4, 0));
+    try words.appendSlice(alloc, &.{ 4, 4, 1 });
+    try words.append(alloc, dxbc.encodeOpcodeToken(.dcl_temps, 2, 0));
+    try words.append(alloc, 2);
+    {
+        const s = words.items.len;
+        try words.append(alloc, 0);
+        try dxbc.appendSlotOperand(&words, alloc, .unordered_access_view, 0);
+        try words.append(alloc, 0x5555); // float4 return type
+        words.items[s] = dxbc.encodeOpcodeToken(.dcl_uav_typed, @intCast(words.items.len - s), @intFromEnum(dxbc.ResourceDim.texture2d_array));
+    }
+    {
+        const s = words.items.len;
+        try words.append(alloc, 0);
+        try dxbc.appendDstReg(&words, alloc, .temp, 1, 0xF);
+        try dxbc.appendImm1u(&words, alloc, 0);
+        try dxbc.appendSrcReg(&words, alloc, .unordered_access_view, 0, dxbc.SWIZZLE_XYZW, false, false);
+        words.items[s] = dxbc.encodeOpcodeToken(.resinfo, @intCast(words.items.len - s), @intFromEnum(dxbc.ResinfoReturnType.rcp_float));
+    }
+    {
+        const s = words.items.len;
+        try words.append(alloc, 0);
+        try dxbc.appendDstReg(&words, alloc, .temp, 0, 0x1);
+        try dxbc.appendSpecialSrc(&words, alloc, .input_thread_id, dxbc.packSwizzle(2, 2, 2, 2));
+        words.items[s] = dxbc.encodeOpcodeToken(.utof, @intCast(words.items.len - s), 0);
+    }
+    {
+        const s = words.items.len;
+        try words.append(alloc, 0);
+        try dxbc.appendDstReg(&words, alloc, .temp, 0, 0x2);
+        try dxbc.appendImm4f(&words, alloc, .{ 1.0, 1.0, 1.0, 1.0 });
+        try dxbc.appendSrcReg(&words, alloc, .temp, 0, dxbc.packSwizzle(0, 0, 0, 0), true, false);
+        words.items[s] = dxbc.encodeOpcodeToken(.add, @intCast(words.items.len - s), 0);
+    }
+    {
+        const s = words.items.len;
+        try words.append(alloc, 0);
+        try dxbc.appendDstReg(&words, alloc, .temp, 0, 0x4);
+        try dxbc.appendSrcReg(&words, alloc, .temp, 1, dxbc.packSwizzle(0, 0, 0, 0), false, false);
+        words.items[s] = dxbc.encodeOpcodeToken(.mov, @intCast(words.items.len - s), 0);
+    }
+    {
+        const s = words.items.len;
+        try words.append(alloc, 0);
+        try dxbc.appendDstReg(&words, alloc, .temp, 0, 0x8);
+        try dxbc.appendImm4f(&words, alloc, .{ 1.0, 1.0, 1.0, 1.0 });
+        words.items[s] = dxbc.encodeOpcodeToken(.mov, @intCast(words.items.len - s), 0);
+    }
+    {
+        const s = words.items.len;
+        try words.append(alloc, 0);
+        try dxbc.appendDstReg(&words, alloc, .unordered_access_view, 0, 0xF);
+        try dxbc.appendSpecialSrc(&words, alloc, .input_thread_id, dxbc.SWIZZLE_XYZW);
+        try dxbc.appendSrcReg(&words, alloc, .temp, 0, dxbc.SWIZZLE_XYZW, false, false);
+        words.items[s] = dxbc.encodeOpcodeToken(.store_uav_typed, @intCast(words.items.len - s), 0);
+    }
+    try words.append(alloc, dxbc.encodeOpcodeToken(.ret, 1, 0));
+
+    const cs_bc = try dxbc.buildTestDxbc(alloc, .compute, 5, 0, &.{}, &.{}, words.items);
+    defer alloc.free(cs_bc);
+
+    // 1. Reflection reports storage_image_2d_array and SPIR-V validates cleanly with spirv-val.
+    const compiled = try shader_compiler.compileDxbcWithReflection(alloc, cs_bc, .{});
+    defer alloc.free(compiled.words);
+    defer alloc.free(compiled.bindings);
+    try std.testing.expectEqual(@as(usize, 1), compiled.bindings.len);
+    try std.testing.expectEqual(@intFromEnum(ir.DescriptorKind.storage_image_2d_array), compiled.bindings[0].kind);
+    try spirv.validateWithSpirvVal(alloc, compiled.words, "cs_rwtexture2darray_resinfo");
+
+    // 2. Verify OpTypeImage has Dim=2D(1), Arrayed=1, Sampled=2.
+    var saw_array_storage_img = false;
+    var pc: usize = 5;
+    while (pc < compiled.words.len) {
+        const wc: usize = compiled.words[pc] >> 16;
+        const op: u32 = compiled.words[pc] & 0xFFFF;
+        if (wc == 0 or pc + wc > compiled.words.len) break;
+        if (op == @intFromEnum(spirv.SpvOp.type_image) and wc >= 9 and
+            compiled.words[pc + 3] == 1 and compiled.words[pc + 5] == 1 and compiled.words[pc + 7] == 2)
+        {
+            saw_array_storage_img = true;
+        }
+        pc += wc;
+    }
+    try std.testing.expect(saw_array_storage_img);
+
+    // 3. Headless Vulkan dispatch across 2 array slices and verify per-slice readback.
+    const loader = vk_loader.Loader.loadSystem() orelse return error.SkipZigTest;
+    _ = loader;
+
+    var dev_raw: ?*anyopaque = null;
+    var ctx_raw: ?*anyopaque = null;
+    try std.testing.expectEqual(abi.HResult.S_OK, d3d11_dev.createDeviceCommon(0, null, 0, &dev_raw, null, &ctx_raw));
+    const dev: *d3d11_dev.Device = @ptrCast(@alignCast(dev_raw.?));
+    const ctx: *d3d11_dev.Context = @ptrCast(@alignCast(ctx_raw.?));
+    defer _ = dev.lpVtbl.Release(dev);
+    defer _ = ctx.lpVtbl.Release(ctx);
+    _ = dev.ensureGpuDevice() orelse return error.SkipZigTest;
+
+    var cs_raw: ?*anyopaque = null;
+    try std.testing.expectEqual(abi.HResult.S_OK, dev.lpVtbl.CreateComputeShader(dev, cs_bc.ptr, cs_bc.len, null, &cs_raw));
+    defer _ = @as(*d3d11_res.Shader, @ptrCast(@alignCast(cs_raw.?))).lpVtbl.Release(cs_raw.?);
+
+    const arr_desc = d3d.D3D11_TEXTURE2D_DESC{
+        .Width = 4,
+        .Height = 4,
+        .MipLevels = 1,
+        .ArraySize = 2,
+        .Format = .R8G8B8A8_UNORM,
+        .BindFlags = d3d.D3D11_BIND_FLAG.SHADER_RESOURCE | d3d.D3D11_BIND_FLAG.UNORDERED_ACCESS,
+    };
+    var arr_raw: ?*anyopaque = null;
+    try std.testing.expectEqual(abi.HResult.S_OK, dev.lpVtbl.CreateTexture2D(dev, &arr_desc, null, &arr_raw));
+    defer _ = @as(*d3d11_res.Texture2D, @ptrCast(@alignCast(arr_raw.?))).lpVtbl.Release(arr_raw.?);
+
+    const uav_desc = d3d.D3D11_UNORDERED_ACCESS_VIEW_DESC{
+        .Format = .R8G8B8A8_UNORM,
+        .ViewDimension = 5, // TEXTURE2DARRAY
+        .u0 = 0, // MipSlice
+        .u1 = 0, // FirstArraySlice
+        .u2 = 2, // ArraySize
+    };
+    var uav_raw: ?*anyopaque = null;
+    try std.testing.expectEqual(abi.HResult.S_OK, dev.lpVtbl.CreateUnorderedAccessView(dev, arr_raw, &uav_desc, &uav_raw));
+    defer _ = @as(*d3d11_res.View, @ptrCast(@alignCast(uav_raw.?))).lpVtbl.Release(uav_raw.?);
+
+    const stg_desc = d3d.D3D11_TEXTURE2D_DESC{
+        .Width = 4,
+        .Height = 4,
+        .MipLevels = 1,
+        .ArraySize = 1,
+        .Format = .R8G8B8A8_UNORM,
+        .Usage = .STAGING,
+        .CPUAccessFlags = 0x20000,
+    };
+    var stg_raw: ?*anyopaque = null;
+    try std.testing.expectEqual(abi.HResult.S_OK, dev.lpVtbl.CreateTexture2D(dev, &stg_desc, null, &stg_raw));
+    defer _ = @as(*d3d11_res.Texture2D, @ptrCast(@alignCast(stg_raw.?))).lpVtbl.Release(stg_raw.?);
+
+    const uavs = [_]?*anyopaque{uav_raw};
+    ctx.lpVtbl.CSSetShader(ctx, cs_raw, null, 0);
+    ctx.lpVtbl.CSSetUnorderedAccessViews(ctx, 0, 1, &uavs, null);
+    ctx.lpVtbl.Dispatch(ctx, 1, 1, 2);
+
+    // Slice 0: (0.0, 1.0, 0.25, 1.0) -> (0, 255, ~64, 255)
+    ctx.lpVtbl.CopySubresourceRegion(ctx, stg_raw, 0, 0, 0, 0, arr_raw, 0, null);
+    var mapped = d3d.D3D11_MAPPED_SUBRESOURCE{};
+    try std.testing.expectEqual(abi.HResult.S_OK, ctx.lpVtbl.Map(ctx, stg_raw, 0, .READ, 0, &mapped));
+    {
+        const px: [*]const u8 = @ptrCast(mapped.pData.?);
+        try std.testing.expect(px[0] <= 5);
+        try std.testing.expect(px[1] >= 250);
+        try std.testing.expect(px[2] >= 58 and px[2] <= 70);
+        try std.testing.expect(px[3] >= 250);
+    }
+    ctx.lpVtbl.Unmap(ctx, stg_raw, 0);
+
+    // Slice 1: (1.0, 0.0, 0.25, 1.0) -> (255, 0, ~64, 255)
+    ctx.lpVtbl.CopySubresourceRegion(ctx, stg_raw, 0, 0, 0, 0, arr_raw, 1, null);
+    try std.testing.expectEqual(abi.HResult.S_OK, ctx.lpVtbl.Map(ctx, stg_raw, 0, .READ, 0, &mapped));
+    {
+        const px: [*]const u8 = @ptrCast(mapped.pData.?);
+        try std.testing.expect(px[0] >= 250);
+        try std.testing.expect(px[1] <= 5);
+        try std.testing.expect(px[2] >= 58 and px[2] <= 70);
+        try std.testing.expect(px[3] >= 250);
+    }
+    ctx.lpVtbl.Unmap(ctx, stg_raw, 0);
+}
+
+test "contract: headless Vulkan Texture3D partial UpdateSubresource and CopySubresourceRegion with Z offset" {
+    const loader = vk_loader.Loader.loadSystem() orelse return error.SkipZigTest;
+    _ = loader;
+
+    var dev_raw: ?*anyopaque = null;
+    var ctx_raw: ?*anyopaque = null;
+    try std.testing.expectEqual(abi.HResult.S_OK, d3d11_dev.createDeviceCommon(0, null, 0, &dev_raw, null, &ctx_raw));
+    const dev: *d3d11_dev.Device = @ptrCast(@alignCast(dev_raw.?));
+    const ctx: *d3d11_dev.Context = @ptrCast(@alignCast(ctx_raw.?));
+    defer _ = dev.lpVtbl.Release(dev);
+    defer _ = ctx.lpVtbl.Release(ctx);
+    _ = dev.ensureGpuDevice() orelse return error.SkipZigTest;
+
+    const desc_def = d3d.D3D11_TEXTURE3D_DESC{
+        .Width = 4,
+        .Height = 4,
+        .Depth = 4,
+        .MipLevels = 1,
+        .Format = .R8G8B8A8_UNORM,
+        .BindFlags = d3d.D3D11_BIND_FLAG.SHADER_RESOURCE,
+    };
+    var init_buf: [4 * 4 * 4 * 4]u8 = undefined;
+    for (0..(4 * 4 * 4)) |i| {
+        init_buf[i * 4 + 0] = 10;
+        init_buf[i * 4 + 1] = 20;
+        init_buf[i * 4 + 2] = 30;
+        init_buf[i * 4 + 3] = 255;
+    }
+    const init_sd = d3d.D3D11_SUBRESOURCE_DATA{
+        .pSysMem = &init_buf,
+        .SysMemPitch = 4 * 4,
+        .SysMemSlicePitch = 4 * 4 * 4,
+    };
+    var src_raw: ?*anyopaque = null;
+    var dst_raw: ?*anyopaque = null;
+    try std.testing.expectEqual(abi.HResult.S_OK, dev.lpVtbl.CreateTexture3D(dev, &desc_def, &init_sd, &src_raw));
+    try std.testing.expectEqual(abi.HResult.S_OK, dev.lpVtbl.CreateTexture3D(dev, &desc_def, &init_sd, &dst_raw));
+    defer _ = @as(*d3d11_res.Texture3D, @ptrCast(@alignCast(src_raw.?))).lpVtbl.Release(src_raw.?);
+    defer _ = @as(*d3d11_res.Texture3D, @ptrCast(@alignCast(dst_raw.?))).lpVtbl.Release(dst_raw.?);
+
+    // Partial UpdateSubresource on box (1,1,2)-(3,3,4) with orange (240, 128, 32, 255).
+    var brick: [2 * 2 * 2 * 4]u8 = undefined;
+    for (0..8) |i| {
+        brick[i * 4 + 0] = 240;
+        brick[i * 4 + 1] = 128;
+        brick[i * 4 + 2] = 32;
+        brick[i * 4 + 3] = 255;
+    }
+    const upd_box = d3d.D3D11_BOX{ .left = 1, .top = 1, .front = 2, .right = 3, .bottom = 3, .back = 4 };
+    ctx.lpVtbl.UpdateSubresource(ctx, src_raw, 0, &upd_box, &brick, 2 * 4, 2 * 2 * 4);
+
+    // CopySubresourceRegion from src box (1,1,2)-(3,3,4) to dst offset (0, 0, 1).
+    ctx.lpVtbl.CopySubresourceRegion(ctx, dst_raw, 0, 0, 0, 1, src_raw, 0, &upd_box);
+
+    // Read back dst via STAGING Texture3D using CopyResource.
+    const desc_stg = d3d.D3D11_TEXTURE3D_DESC{
+        .Width = 4,
+        .Height = 4,
+        .Depth = 4,
+        .MipLevels = 1,
+        .Format = .R8G8B8A8_UNORM,
+        .Usage = .STAGING,
+        .CPUAccessFlags = 0x20000,
+    };
+    var stg_raw: ?*anyopaque = null;
+    try std.testing.expectEqual(abi.HResult.S_OK, dev.lpVtbl.CreateTexture3D(dev, &desc_stg, null, &stg_raw));
+    defer _ = @as(*d3d11_res.Texture3D, @ptrCast(@alignCast(stg_raw.?))).lpVtbl.Release(stg_raw.?);
+
+    ctx.lpVtbl.CopyResource(ctx, stg_raw, dst_raw);
+    const stg: *d3d11_res.Texture3D = @ptrCast(@alignCast(stg_raw.?));
+    const slice_bytes: usize = stg.depth_pitch;
+    const row_bytes: usize = stg.row_pitch;
+    const voxels = stg.slice();
+
+    // Untouched voxel at (0, 0, 0) remains (10, 20, 30, 255).
+    try std.testing.expectEqualSlices(u8, &.{ 10, 20, 30, 255 }, voxels[0..4]);
+    // Copied voxel at (1, 1, 2) (within dst box (0,0,1)-(2,2,3)) is orange (240, 128, 32, 255).
+    const copied_off = 2 * slice_bytes + 1 * row_bytes + 1 * 4;
+    try std.testing.expectEqualSlices(u8, &.{ 240, 128, 32, 255 }, voxels[copied_off .. copied_off + 4]);
+    // Untouched voxel at (3, 3, 3) remains (10, 20, 30, 255).
+    const far_off = 3 * slice_bytes + 3 * row_bytes + 3 * 4;
+    try std.testing.expectEqualSlices(u8, &.{ 10, 20, 30, 255 }, voxels[far_off .. far_off + 4]);
+}
+
+test "contract: SetResourceMinLOD / GetResourceMinLOD ABI, view clamping, and headless Vulkan mip sampling" {
+    const alloc = std.testing.allocator;
+    const loader = vk_loader.Loader.loadSystem() orelse return error.SkipZigTest;
+    _ = loader;
+
+    var dev_raw: ?*anyopaque = null;
+    var ctx_raw: ?*anyopaque = null;
+    try std.testing.expectEqual(abi.HResult.S_OK, d3d11_dev.createDeviceCommon(0, null, 0, &dev_raw, null, &ctx_raw));
+    const dev: *d3d11_dev.Device = @ptrCast(@alignCast(dev_raw.?));
+    const ctx: *d3d11_dev.Context = @ptrCast(@alignCast(ctx_raw.?));
+    defer _ = dev.lpVtbl.Release(dev);
+    defer _ = ctx.lpVtbl.Release(ctx);
+    _ = dev.ensureGpuDevice() orelse return error.SkipZigTest;
+
+    // 1. Resource without D3D11_RESOURCE_MISC_RESOURCE_CLAMP ignores SetResourceMinLOD.
+    const plain_desc = d3d.D3D11_TEXTURE2D_DESC{
+        .Width = 4,
+        .Height = 4,
+        .MipLevels = 3,
+        .ArraySize = 1,
+        .Format = .R8G8B8A8_UNORM,
+        .BindFlags = d3d.D3D11_BIND_FLAG.SHADER_RESOURCE,
+    };
+    var plain_raw: ?*anyopaque = null;
+    try std.testing.expectEqual(abi.HResult.S_OK, dev.lpVtbl.CreateTexture2D(dev, &plain_desc, null, &plain_raw));
+    defer _ = @as(*d3d11_res.Texture2D, @ptrCast(@alignCast(plain_raw.?))).lpVtbl.Release(plain_raw.?);
+    ctx.lpVtbl.SetResourceMinLOD(ctx, plain_raw, 2.0);
+    try std.testing.expectEqual(@as(f32, 0.0), ctx.lpVtbl.GetResourceMinLOD(ctx, plain_raw));
+
+    // 2. Streamable Texture2D with D3D11_RESOURCE_MISC_RESOURCE_CLAMP (0x80) and distinct mip colors.
+    var mip0: [4 * 4 * 4]u8 = undefined;
+    var mip1: [2 * 2 * 4]u8 = undefined;
+    var mip2: [1 * 1 * 4]u8 = undefined;
+    const red = [4]u8{ 255, 0, 0, 255 };
+    const green = [4]u8{ 0, 255, 0, 255 };
+    const blue = [4]u8{ 0, 0, 255, 255 };
+    for (0..16) |i| @memcpy(mip0[i * 4 ..][0..4], &red); // Mip 0: Red
+    for (0..4) |i| @memcpy(mip1[i * 4 ..][0..4], &green); // Mip 1: Green
+    @memcpy(mip2[0..4], &blue); // Mip 2: Blue
+
+    const init_mips = [_]d3d.D3D11_SUBRESOURCE_DATA{
+        .{ .pSysMem = &mip0, .SysMemPitch = 4 * 4 },
+        .{ .pSysMem = &mip1, .SysMemPitch = 2 * 4 },
+        .{ .pSysMem = &mip2, .SysMemPitch = 1 * 4 },
+    };
+    const clamp_desc = d3d.D3D11_TEXTURE2D_DESC{
+        .Width = 4,
+        .Height = 4,
+        .MipLevels = 3,
+        .ArraySize = 1,
+        .Format = .R8G8B8A8_UNORM,
+        .BindFlags = d3d.D3D11_BIND_FLAG.SHADER_RESOURCE,
+        .MiscFlags = 0x80, // D3D11_RESOURCE_MISC_RESOURCE_CLAMP
+    };
+    var tex_raw: ?*anyopaque = null;
+    try std.testing.expectEqual(abi.HResult.S_OK, dev.lpVtbl.CreateTexture2D(dev, &clamp_desc, &init_mips[0], &tex_raw));
+    const tex: *d3d11_res.Texture2D = @ptrCast(@alignCast(tex_raw.?));
+    defer _ = tex.lpVtbl.Release(tex);
+
+    var srv_raw: ?*anyopaque = null;
+    try std.testing.expectEqual(abi.HResult.S_OK, dev.lpVtbl.CreateShaderResourceView(dev, tex_raw, null, &srv_raw));
+    const srv: *d3d11_res.View = @ptrCast(@alignCast(srv_raw.?));
+    defer _ = srv.lpVtbl.Release(srv);
+
+    const p0 = d3d11_exec.GpuDevice.resolveTexture2DViewParams(srv, tex, .r8g8b8a8_unorm, true);
+    try std.testing.expectEqual(@as(f32, 0.0), p0.min_lod_clamp);
+
+    // Compute shader: sample_l r0, l(0.5, 0.5, 0, 0), t0, s0, l(0.0); store_uav_typed u0, vThreadID, r0
+    var cs_words: std.ArrayList(u32) = .empty;
+    defer cs_words.deinit(alloc);
+    try cs_words.append(alloc, dxbc.encodeOpcodeToken(.dcl_thread_group, 4, 0));
+    try cs_words.appendSlice(alloc, &.{ 1, 1, 1 });
+    try cs_words.append(alloc, dxbc.encodeOpcodeToken(.dcl_temps, 2, 0));
+    try cs_words.append(alloc, 1);
+    {
+        const s = cs_words.items.len;
+        try cs_words.append(alloc, 0);
+        try dxbc.appendSlotOperand(&cs_words, alloc, .resource, 0);
+        try cs_words.append(alloc, 0x5555);
+        cs_words.items[s] = dxbc.encodeOpcodeToken(.dcl_resource, @intCast(cs_words.items.len - s), @intFromEnum(dxbc.ResourceDim.texture2d));
+    }
+    {
+        const s = cs_words.items.len;
+        try cs_words.append(alloc, 0);
+        try dxbc.appendSlotOperand(&cs_words, alloc, .sampler, 0);
+        cs_words.items[s] = dxbc.encodeOpcodeToken(.dcl_sampler, @intCast(cs_words.items.len - s), 0);
+    }
+    {
+        const s = cs_words.items.len;
+        try cs_words.append(alloc, 0);
+        try dxbc.appendSlotOperand(&cs_words, alloc, .unordered_access_view, 0);
+        try cs_words.append(alloc, 0x5555);
+        cs_words.items[s] = dxbc.encodeOpcodeToken(.dcl_uav_typed, @intCast(cs_words.items.len - s), @intFromEnum(dxbc.ResourceDim.texture2d));
+    }
+    {
+        const s = cs_words.items.len;
+        try cs_words.append(alloc, 0);
+        try dxbc.appendDstReg(&cs_words, alloc, .temp, 0, 0xF);
+        try dxbc.appendImm4f(&cs_words, alloc, .{ 0.5, 0.5, 0.0, 0.0 });
+        try dxbc.appendSrcReg(&cs_words, alloc, .resource, 0, dxbc.SWIZZLE_XYZW, false, false);
+        try dxbc.appendSrcReg(&cs_words, alloc, .sampler, 0, dxbc.SWIZZLE_XYZW, false, false);
+        try dxbc.appendImm1f(&cs_words, alloc, 0.0);
+        cs_words.items[s] = dxbc.encodeOpcodeToken(.sample_l, @intCast(cs_words.items.len - s), 0);
+    }
+    {
+        const s = cs_words.items.len;
+        try cs_words.append(alloc, 0);
+        try dxbc.appendDstReg(&cs_words, alloc, .unordered_access_view, 0, 0xF);
+        try dxbc.appendSpecialSrc(&cs_words, alloc, .input_thread_id, dxbc.SWIZZLE_XYZW);
+        try dxbc.appendSrcReg(&cs_words, alloc, .temp, 0, dxbc.SWIZZLE_XYZW, false, false);
+        cs_words.items[s] = dxbc.encodeOpcodeToken(.store_uav_typed, @intCast(cs_words.items.len - s), 0);
+    }
+    try cs_words.append(alloc, dxbc.encodeOpcodeToken(.ret, 1, 0));
+
+    const cs_bc = try dxbc.buildTestDxbc(alloc, .compute, 5, 0, &.{}, &.{}, cs_words.items);
+    defer alloc.free(cs_bc);
+
+    var cs_raw: ?*anyopaque = null;
+    try std.testing.expectEqual(abi.HResult.S_OK, dev.lpVtbl.CreateComputeShader(dev, cs_bc.ptr, cs_bc.len, null, &cs_raw));
+    defer _ = @as(*d3d11_res.Shader, @ptrCast(@alignCast(cs_raw.?))).lpVtbl.Release(cs_raw.?);
+
+    const samp_desc = d3d.D3D11_SAMPLER_DESC{ .Filter = 0, .MinLOD = 0.0, .MaxLOD = 16.0 };
+    var samp_raw: ?*anyopaque = null;
+    try std.testing.expectEqual(abi.HResult.S_OK, dev.lpVtbl.CreateSamplerState(dev, &samp_desc, &samp_raw));
+    defer _ = @as(*d3d11_res.StateObject, @ptrCast(@alignCast(samp_raw.?))).lpVtbl.Release(samp_raw.?);
+
+    const out_desc = d3d.D3D11_TEXTURE2D_DESC{
+        .Width = 1,
+        .Height = 1,
+        .MipLevels = 1,
+        .ArraySize = 1,
+        .Format = .R8G8B8A8_UNORM,
+        .BindFlags = d3d.D3D11_BIND_FLAG.UNORDERED_ACCESS,
+    };
+    var out_raw: ?*anyopaque = null;
+    try std.testing.expectEqual(abi.HResult.S_OK, dev.lpVtbl.CreateTexture2D(dev, &out_desc, null, &out_raw));
+    defer _ = @as(*d3d11_res.Texture2D, @ptrCast(@alignCast(out_raw.?))).lpVtbl.Release(out_raw.?);
+    var uav_raw: ?*anyopaque = null;
+    try std.testing.expectEqual(abi.HResult.S_OK, dev.lpVtbl.CreateUnorderedAccessView(dev, out_raw, null, &uav_raw));
+    defer _ = @as(*d3d11_res.View, @ptrCast(@alignCast(uav_raw.?))).lpVtbl.Release(uav_raw.?);
+
+    const stg_desc = d3d.D3D11_TEXTURE2D_DESC{
+        .Width = 1,
+        .Height = 1,
+        .MipLevels = 1,
+        .ArraySize = 1,
+        .Format = .R8G8B8A8_UNORM,
+        .Usage = .STAGING,
+        .CPUAccessFlags = 0x20000,
+    };
+    var stg_raw: ?*anyopaque = null;
+    try std.testing.expectEqual(abi.HResult.S_OK, dev.lpVtbl.CreateTexture2D(dev, &stg_desc, null, &stg_raw));
+    defer _ = @as(*d3d11_res.Texture2D, @ptrCast(@alignCast(stg_raw.?))).lpVtbl.Release(stg_raw.?);
+
+    const srvs = [_]?*anyopaque{srv_raw};
+    const samps = [_]?*anyopaque{samp_raw};
+    const uavs = [_]?*anyopaque{uav_raw};
+    ctx.lpVtbl.CSSetShader(ctx, cs_raw, null, 0);
+    ctx.lpVtbl.CSSetShaderResources(ctx, 0, 1, &srvs);
+    ctx.lpVtbl.CSSetSamplers(ctx, 0, 1, &samps);
+    ctx.lpVtbl.CSSetUnorderedAccessViews(ctx, 0, 1, &uavs, null);
+
+    // Pass 1: min_lod = 0.0 -> samples mip 0 (Red)
+    ctx.lpVtbl.Dispatch(ctx, 1, 1, 1);
+    ctx.lpVtbl.CopyResource(ctx, stg_raw, out_raw);
+    var mapped = d3d.D3D11_MAPPED_SUBRESOURCE{};
+    try std.testing.expectEqual(abi.HResult.S_OK, ctx.lpVtbl.Map(ctx, stg_raw, 0, .READ, 0, &mapped));
+    try std.testing.expectEqualSlices(u8, &.{ 255, 0, 0, 255 }, @as([*]const u8, @ptrCast(mapped.pData.?))[0..4]);
+    ctx.lpVtbl.Unmap(ctx, stg_raw, 0);
+
+    // Pass 2: SetResourceMinLOD(1.0) -> samples mip 1 (Green)
+    ctx.lpVtbl.SetResourceMinLOD(ctx, tex_raw, 1.0);
+    try std.testing.expectEqual(@as(f32, 1.0), ctx.lpVtbl.GetResourceMinLOD(ctx, tex_raw));
+    try std.testing.expectEqual(@as(f32, 1.0), d3d11_exec.GpuDevice.resolveTexture2DViewParams(srv, tex, .r8g8b8a8_unorm, true).min_lod_clamp);
+    ctx.lpVtbl.Dispatch(ctx, 1, 1, 1);
+    ctx.lpVtbl.CopyResource(ctx, stg_raw, out_raw);
+    try std.testing.expectEqual(abi.HResult.S_OK, ctx.lpVtbl.Map(ctx, stg_raw, 0, .READ, 0, &mapped));
+    try std.testing.expectEqualSlices(u8, &.{ 0, 255, 0, 255 }, @as([*]const u8, @ptrCast(mapped.pData.?))[0..4]);
+    ctx.lpVtbl.Unmap(ctx, stg_raw, 0);
+
+    // Pass 3: SetResourceMinLOD(2.0) -> samples mip 2 (Blue)
+    ctx.lpVtbl.SetResourceMinLOD(ctx, tex_raw, 2.0);
+    try std.testing.expectEqual(@as(f32, 2.0), ctx.lpVtbl.GetResourceMinLOD(ctx, tex_raw));
+    ctx.lpVtbl.Dispatch(ctx, 1, 1, 1);
+    ctx.lpVtbl.CopyResource(ctx, stg_raw, out_raw);
+    try std.testing.expectEqual(abi.HResult.S_OK, ctx.lpVtbl.Map(ctx, stg_raw, 0, .READ, 0, &mapped));
+    try std.testing.expectEqualSlices(u8, &.{ 0, 0, 255, 255 }, @as([*]const u8, @ptrCast(mapped.pData.?))[0..4]);
+    ctx.lpVtbl.Unmap(ctx, stg_raw, 0);
+}
+
+test "contract: a stale CPU mirror does not wipe a GPU-resident mip on partial upload" {
+    const loader = vk_loader.Loader.loadSystem() orelse return error.SkipZigTest;
+    _ = loader;
+
+    var dev_raw: ?*anyopaque = null;
+    var ctx_raw: ?*anyopaque = null;
+    try std.testing.expectEqual(abi.HResult.S_OK, d3d11_dev.createDeviceCommon(0, null, 0, &dev_raw, null, &ctx_raw));
+    const dev: *d3d11_dev.Device = @ptrCast(@alignCast(dev_raw.?));
+    const ctx: *d3d11_dev.Context = @ptrCast(@alignCast(ctx_raw.?));
+    defer _ = dev.lpVtbl.Release(dev);
+    defer _ = ctx.lpVtbl.Release(ctx);
+    _ = dev.ensureGpuDevice() orelse return error.SkipZigTest;
+
+    const desc = d3d.D3D11_TEXTURE2D_DESC{
+        .Width = 4,
+        .Height = 4,
+        .MipLevels = 2,
+        .ArraySize = 1,
+        .Format = .R8G8B8A8_UNORM,
+        .BindFlags = d3d.D3D11_BIND_FLAG.SHADER_RESOURCE,
+    };
+    var tex_raw: ?*anyopaque = null;
+    try std.testing.expectEqual(abi.HResult.S_OK, dev.lpVtbl.CreateTexture2D(dev, &desc, null, &tex_raw));
+    const tex: *d3d11_res.Texture2D = @ptrCast(@alignCast(tex_raw.?));
+    defer _ = tex.lpVtbl.Release(tex);
+
+    var mip0: [4 * 4 * 4]u8 = undefined;
+    var mip1: [2 * 2 * 4]u8 = undefined;
+    const red = [4]u8{ 255, 0, 0, 255 };
+    const green = [4]u8{ 0, 255, 0, 255 };
+    for (0..16) |i| @memcpy(mip0[i * 4 ..][0..4], &red);
+    for (0..4) |i| @memcpy(mip1[i * 4 ..][0..4], &green);
+
+    ctx.lpVtbl.UpdateSubresource(ctx, tex_raw, 0, null, &mip0, 16, 0);
+    tex.cpu_stale = true;
+    tex.gpu_dirty = true;
+    ctx.lpVtbl.UpdateSubresource(ctx, tex_raw, 1, null, &mip1, 8, 0);
+
+    const stg_desc = d3d.D3D11_TEXTURE2D_DESC{
+        .Width = 4,
+        .Height = 4,
+        .MipLevels = 1,
+        .ArraySize = 1,
+        .Format = .R8G8B8A8_UNORM,
+        .Usage = .STAGING,
+        .CPUAccessFlags = 0x20000,
+    };
+    var stg_raw: ?*anyopaque = null;
+    try std.testing.expectEqual(abi.HResult.S_OK, dev.lpVtbl.CreateTexture2D(dev, &stg_desc, null, &stg_raw));
+    defer _ = @as(*d3d11_res.Texture2D, @ptrCast(@alignCast(stg_raw.?))).lpVtbl.Release(stg_raw.?);
+
+    ctx.lpVtbl.CopySubresourceRegion(ctx, stg_raw, 0, 0, 0, 0, tex_raw, 0, null);
+    var mapped = d3d.D3D11_MAPPED_SUBRESOURCE{};
+    try std.testing.expectEqual(abi.HResult.S_OK, ctx.lpVtbl.Map(ctx, stg_raw, 0, .READ, 0, &mapped));
+    try std.testing.expectEqualSlices(u8, &red, @as([*]const u8, @ptrCast(mapped.pData.?))[0..4]);
+    ctx.lpVtbl.Unmap(ctx, stg_raw, 0);
+}

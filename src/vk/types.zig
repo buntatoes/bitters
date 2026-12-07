@@ -140,6 +140,8 @@ pub const StructureType = enum(u32) {
     physical_device_robustness_2_features_ext = 1000286000,
     physical_device_custom_border_color_features_ext = 1000287002,
     physical_device_graphics_pipeline_library_features_ext = 1000320000,
+    physical_device_image_view_min_lod_features_ext = 1000391000,
+    image_view_min_lod_create_info_ext = 1000391001,
     physical_device_vulkan_1_2_features = 51,
     physical_device_vulkan_1_3_features = 53,
     physical_device_vulkan_1_4_features = 55,
@@ -695,6 +697,12 @@ pub const PhysicalDeviceDepthClipEnableFeaturesEXT = extern struct {
     depthClipEnable: u32 = 0,
 };
 
+pub const PhysicalDeviceImageViewMinLodFeaturesEXT = extern struct {
+    sType: StructureType = .physical_device_image_view_min_lod_features_ext,
+    pNext: ?*anyopaque = null,
+    minLod: u32 = 0,
+};
+
 pub const PhysicalDeviceSparseProperties = extern struct {
     residencyStandard2DBlockShape: u32 = 0,
     residencyStandard2DMultisampleBlockShape: u32 = 0,
@@ -1082,6 +1090,12 @@ pub const ImageViewUsageCreateInfo = extern struct {
     sType: StructureType = .image_view_usage_create_info,
     pNext: ?*const anyopaque = null,
     usage: u32 = 0,
+};
+
+pub const ImageViewMinLodCreateInfoEXT = extern struct {
+    sType: StructureType = .image_view_min_lod_create_info_ext,
+    pNext: ?*const anyopaque = null,
+    minLod: f32 = 0.0,
 };
 
 pub const ImageViewCreateInfo = extern struct {

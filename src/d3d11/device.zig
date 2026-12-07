@@ -674,6 +674,23 @@ pub const Context = extern struct {
             },
             .texture3d => {
                 const t3: *res.Texture3D = @ptrCast(@alignCast(r));
+                if (map_type == .WRITE_DISCARD) {
+                    if (t3.slice().len > 0) @memset(t3.slice(), 0);
+                    t3.cpu_stale = false;
+                } else if (t3.cpu_stale or (t3.vk_image != 0 and t3.has_contents and !t3.gpu_dirty)) {
+                    if (self.parent_device) |dev| {
+                        if (dev.gpu_dev) |gp| {
+                            const gpu: *executor.GpuDevice = @ptrCast(@alignCast(gp));
+                            const mip = @min(subresource, @max(t3.vk_mip_levels, 1) - 1);
+                            const mw = res.mipDim(t3.desc.Width, mip);
+                            const mh = res.mipDim(t3.desc.Height, mip);
+                            const md = res.mipDim(t3.desc.Depth, mip);
+                            if (subresource == 0) {
+                                _ = gpu.readbackTexture3DSubresourceToCpu(t3, 0, 0, 0, t3, mip, 0, 0, 0, mw, mh, md);
+                            }
+                        }
+                    }
+                }
                 out.* = .{ .pData = t3.data_ptr, .RowPitch = t3.row_pitch, .DepthPitch = t3.depth_pitch };
                 return HResult.S_OK;
             },
@@ -724,9 +741,10 @@ pub const Context = extern struct {
             },
             .texture3d => {
                 const t3: *res.Texture3D = @ptrCast(@alignCast(r));
+                // Leave a GPU-authored volume alone when Map could not refresh the CPU mirror.
+                if (t3.cpu_stale) return;
                 t3.has_contents = true;
                 t3.gpu_dirty = true;
-                t3.cpu_stale = false;
             },
         }
     }
@@ -1282,6 +1300,15 @@ pub const Context = extern struct {
                     }
                 }
             }
+            if (t3.desc.Usage != .STAGING) {
+                if (self.parent_device) |dev| {
+                    if (dev.ensureGpuDevice()) |gpu| {
+                        if (gpu.uploadTexture3DSubresource(t3, dst_sub, dst_box, @ptrCast(s), src_row_pitch, src_depth_pitch)) |_| {
+                            return;
+                        } else |_| {}
+                    }
+                }
+            }
             if (dst_sub != 0) return;
             const src: [*]const u8 = @ptrCast(s);
             const dst = t3.slice();
@@ -1417,6 +1444,47 @@ pub const Context = extern struct {
             dt.has_contents = true;
             dt.gpu_dirty = true;
             dt.cpu_stale = false;
+        } else if (dh.tag == .texture3d and sh.tag == .texture3d) {
+            const dt: *res.Texture3D = @ptrCast(@alignCast(d));
+            const st: *res.Texture3D = @ptrCast(@alignCast(s));
+            const n_mips = @min(@max(dt.desc.MipLevels, 1), @max(st.desc.MipLevels, 1));
+            if (self.parent_device) |dev| {
+                if (dev.gpu_dev) |gp| {
+                    const gpu: *executor.GpuDevice = @ptrCast(@alignCast(gp));
+                    if (dt.desc.Usage != .STAGING and st.desc.Usage != .STAGING) {
+                        var all_ok = true;
+                        for (0..n_mips) |mi| {
+                            const cw = @min(res.mipDim(dt.desc.Width, @intCast(mi)), res.mipDim(st.desc.Width, @intCast(mi)));
+                            const ch = @min(res.mipDim(dt.desc.Height, @intCast(mi)), res.mipDim(st.desc.Height, @intCast(mi)));
+                            const cd = @min(res.mipDim(dt.desc.Depth, @intCast(mi)), res.mipDim(st.desc.Depth, @intCast(mi)));
+                            if (!gpu.copyTexture3DSubresourceGpu(dt, @intCast(mi), 0, 0, 0, st, @intCast(mi), 0, 0, 0, cw, ch, cd)) {
+                                all_ok = false;
+                                break;
+                            }
+                        }
+                        if (all_ok) return;
+                    } else if (dt.desc.Usage != .STAGING and st.desc.Usage == .STAGING) {
+                        if (st.data_ptr) |sp| {
+                            const cw = @min(dt.desc.Width, st.desc.Width);
+                            const ch = @min(dt.desc.Height, st.desc.Height);
+                            const cd = @min(dt.desc.Depth, st.desc.Depth);
+                            const dbox = d3d.D3D11_BOX{ .left = 0, .top = 0, .front = 0, .right = cw, .bottom = ch, .back = cd };
+                            gpu.uploadTexture3DSubresource(dt, 0, &dbox, sp, st.row_pitch, st.depth_pitch) catch {};
+                            return;
+                        }
+                    } else if (dt.desc.Usage == .STAGING and st.desc.Usage != .STAGING) {
+                        const cw = @min(dt.desc.Width, st.desc.Width);
+                        const ch = @min(dt.desc.Height, st.desc.Height);
+                        const cd = @min(dt.desc.Depth, st.desc.Depth);
+                        if (gpu.readbackTexture3DSubresourceToCpu(dt, 0, 0, 0, st, 0, 0, 0, 0, cw, ch, cd)) return;
+                    }
+                }
+            }
+            const n = @min(dt.slice().len, st.slice().len);
+            if (n > 0) @memcpy(dt.slice()[0..n], st.slice()[0..n]);
+            dt.has_contents = true;
+            dt.gpu_dirty = true;
+            dt.cpu_stale = false;
         }
     }
     fn copySubresourceRegion(
@@ -1425,7 +1493,7 @@ pub const Context = extern struct {
         dst_sub: u32,
         dst_x: u32,
         dst_y: u32,
-        _: u32,
+        dst_z: u32,
         src_raw: ?*anyopaque,
         src_sub: u32,
         src_box: ?*const d3d.D3D11_BOX,
@@ -1519,6 +1587,81 @@ pub const Context = extern struct {
             dt.has_contents = true;
             dt.gpu_dirty = true;
             dt.cpu_stale = false;
+        } else if (dh.tag == .texture3d and sh.tag == .texture3d) {
+            const dt: *res.Texture3D = @ptrCast(@alignCast(d));
+            const st: *res.Texture3D = @ptrCast(@alignCast(s));
+            const d_mips = @max(dt.desc.MipLevels, 1);
+            const s_mips = @max(st.desc.MipLevels, 1);
+            if (dst_sub >= d_mips or src_sub >= s_mips) return;
+            const dst_mw = res.mipDim(dt.desc.Width, dst_sub);
+            const dst_mh = res.mipDim(dt.desc.Height, dst_sub);
+            const dst_md = res.mipDim(dt.desc.Depth, dst_sub);
+            const src_mw = res.mipDim(st.desc.Width, src_sub);
+            const src_mh = res.mipDim(st.desc.Height, src_sub);
+            const src_md = res.mipDim(st.desc.Depth, src_sub);
+            const sx: u32 = if (src_box) |b| @min(b.left, src_mw) else 0;
+            const sy: u32 = if (src_box) |b| @min(b.top, src_mh) else 0;
+            const sz: u32 = if (src_box) |b| @min(b.front, src_md) else 0;
+            const sw: u32 = if (src_box) |b| (if (b.right > b.left) @min(b.right, src_mw) - sx else 0) else src_mw;
+            const sh_h: u32 = if (src_box) |b| (if (b.bottom > b.top) @min(b.bottom, src_mh) - sy else 0) else src_mh;
+            const sd_d: u32 = if (src_box) |b| (if (b.back > b.front) @min(b.back, src_md) - sz else 0) else src_md;
+            const copy_w = @min(sw, if (dst_mw > dst_x) dst_mw - dst_x else 0);
+            const copy_h = @min(sh_h, if (dst_mh > dst_y) dst_mh - dst_y else 0);
+            const copy_d = @min(sd_d, if (dst_md > dst_z) dst_md - dst_z else 0);
+            if (copy_w == 0 or copy_h == 0 or copy_d == 0) return;
+
+            if (self.parent_device) |dev| {
+                if (dev.gpu_dev) |gp| {
+                    const gpu: *executor.GpuDevice = @ptrCast(@alignCast(gp));
+                    if (gpu.copyTexture3DSubresourceGpu(dt, dst_sub, dst_x, dst_y, dst_z, st, src_sub, sx, sy, sz, copy_w, copy_h, copy_d)) return;
+                    if (dt.desc.Usage != .STAGING and st.desc.Usage == .STAGING and src_sub == 0) {
+                        if (st.data_ptr) |sp| {
+                            const layout = d3d.formatRowPitchAndRows(st.desc.Format, src_mw, src_mh);
+                            const bdim = layout.block_dim;
+                            const elem_b: usize = if (bdim > 1) d3d.formatBlockBytes(st.desc.Format) else d3d.formatBytesPerPixel(st.desc.Format);
+                            const src_off = @as(usize, sz) * st.depth_pitch + @as(usize, sy / bdim) * st.row_pitch + @as(usize, sx / bdim) * elem_b;
+                            const dbox = d3d.D3D11_BOX{
+                                .left = dst_x,
+                                .top = dst_y,
+                                .front = dst_z,
+                                .right = dst_x + copy_w,
+                                .bottom = dst_y + copy_h,
+                                .back = dst_z + copy_d,
+                            };
+                            if (src_off < st.data_len) {
+                                gpu.uploadTexture3DSubresource(dt, dst_sub, &dbox, sp + src_off, st.row_pitch, st.depth_pitch) catch {};
+                                return;
+                            }
+                        }
+                    }
+                    if (dt.desc.Usage == .STAGING and st.desc.Usage != .STAGING and dst_sub == 0) {
+                        if (gpu.readbackTexture3DSubresourceToCpu(dt, dst_x, dst_y, dst_z, st, src_sub, sx, sy, sz, copy_w, copy_h, copy_d)) return;
+                    }
+                }
+            }
+            if (dst_sub == 0 and src_sub == 0) {
+                const layout = d3d.formatRowPitchAndRows(dt.desc.Format, dst_mw, dst_mh);
+                const bdim: u32 = layout.block_dim;
+                const elem_bytes: usize = if (bdim > 1) d3d.formatBlockBytes(dt.desc.Format) else d3d.formatBytesPerPixel(dt.desc.Format);
+                const copy_layout = d3d.formatRowPitchAndRows(dt.desc.Format, copy_w, copy_h);
+                const row_bytes = copy_layout.row_pitch;
+                const sx_off = @as(usize, sx / bdim) * elem_bytes;
+                const dx_off = @as(usize, dst_x / bdim) * elem_bytes;
+                const sy_row = sy / bdim;
+                const dy_row = dst_y / bdim;
+                for (0..copy_d) |dz| {
+                    for (0..copy_layout.row_count) |y| {
+                        const s_off = (sz + dz) * st.depth_pitch + (@as(usize, sy_row) + y) * st.row_pitch + sx_off;
+                        const d_off = (dst_z + dz) * dt.depth_pitch + (@as(usize, dy_row) + y) * dt.row_pitch + dx_off;
+                        if (s_off + row_bytes <= st.slice().len and d_off + row_bytes <= dt.slice().len) {
+                            @memcpy(dt.slice()[d_off..][0..row_bytes], st.slice()[s_off..][0..row_bytes]);
+                        }
+                    }
+                }
+                dt.has_contents = true;
+                dt.gpu_dirty = true;
+                dt.cpu_stale = false;
+            }
         } else if (dh.tag == .buffer and sh.tag == .buffer) {
             const db: *res.Buffer = @ptrCast(@alignCast(d));
             const sb: *res.Buffer = @ptrCast(@alignCast(s));
@@ -2075,6 +2218,42 @@ pub const Context = extern struct {
         }
     }
     fn discardView1(_: *anyopaque, _: ?*anyopaque, _: ?[*]const d3d.D3D11_RECT, _: u32) callconv(win_cc) void {}
+    fn setResourceMinLod(_: *anyopaque, res_raw: ?*anyopaque, min_lod: f32) callconv(win_cc) void {
+        const r = res_raw orelse return;
+        const Header = extern struct { lpVtbl: usize, tag: res.ResourceTag };
+        const hdr: *const Header = @ptrCast(@alignCast(r));
+        const clamped: f32 = if (std.math.isNan(min_lod) or min_lod < 0.0) 0.0 else min_lod;
+        if (hdr.tag == .texture2d) {
+            const t: *res.Texture2D = @ptrCast(@alignCast(r));
+            if ((t.desc.MiscFlags & 0x80) == 0) return; // D3D11_RESOURCE_MISC_RESOURCE_CLAMP
+            if (t.min_lod != clamped) {
+                t.min_lod = clamped;
+                t.min_lod_gen +%= 1;
+            }
+        } else if (hdr.tag == .texture3d) {
+            const t3: *res.Texture3D = @ptrCast(@alignCast(r));
+            if ((t3.desc.MiscFlags & 0x80) == 0) return; // D3D11_RESOURCE_MISC_RESOURCE_CLAMP
+            if (t3.min_lod != clamped) {
+                t3.min_lod = clamped;
+                t3.min_lod_gen +%= 1;
+            }
+        }
+    }
+    fn getResourceMinLod(_: *anyopaque, res_raw: ?*anyopaque) callconv(win_cc) f32 {
+        const r = res_raw orelse return 0.0;
+        const Header = extern struct { lpVtbl: usize, tag: res.ResourceTag };
+        const hdr: *const Header = @ptrCast(@alignCast(r));
+        if (hdr.tag == .texture2d) {
+            const t: *res.Texture2D = @ptrCast(@alignCast(r));
+            if ((t.desc.MiscFlags & 0x80) == 0) return 0.0;
+            return t.min_lod;
+        } else if (hdr.tag == .texture3d) {
+            const t3: *res.Texture3D = @ptrCast(@alignCast(r));
+            if ((t3.desc.MiscFlags & 0x80) == 0) return 0.0;
+            return t3.min_lod;
+        }
+        return 0.0;
+    }
 };
 
 /// Exact 134-slot Windows ID3D11DeviceContext / ID3D11DeviceContext1 COM vtable (slots 0..133).
@@ -2139,9 +2318,9 @@ pub const ContextVtbl = extern struct {
     ClearUnorderedAccessViewFloat: *const fn (*anyopaque, ?*anyopaque, ?*const [4]f32) callconv(win_cc) void,
     ClearDepthStencilView: *const fn (*anyopaque, ?*anyopaque, u32, f32, u8) callconv(win_cc) void,
     GenerateMips: *const fn (*anyopaque, ?*anyopaque) callconv(win_cc) void,
-    SetResourceMinLOD: *const fn (*anyopaque, usize, usize) callconv(win_cc) void,
+    SetResourceMinLOD: *const fn (*anyopaque, ?*anyopaque, f32) callconv(win_cc) void,
     // 56..71
-    GetResourceMinLOD: *const fn (*anyopaque, usize) callconv(win_cc) void,
+    GetResourceMinLOD: *const fn (*anyopaque, ?*anyopaque) callconv(win_cc) f32,
     ResolveSubresource: *const fn (*anyopaque, ?*anyopaque, u32, ?*anyopaque, u32, u32) callconv(win_cc) void,
     ExecuteCommandList: *const fn (*anyopaque, usize, usize) callconv(win_cc) void,
     HSSetShaderResources: *const fn (*anyopaque, usize, usize, usize) callconv(win_cc) void,
@@ -2303,8 +2482,8 @@ const context_vtbl = ContextVtbl{
     .ClearUnorderedAccessViewFloat = Context.clearUavFloat,
     .ClearDepthStencilView = Context.clearDepthStencilView,
     .GenerateMips = Context.generateMips,
-    .SetResourceMinLOD = Context.noopArgs2,
-    .GetResourceMinLOD = Context.noopArgs1,
+    .SetResourceMinLOD = Context.setResourceMinLod,
+    .GetResourceMinLOD = Context.getResourceMinLod,
     .ResolveSubresource = Context.resolveSubresource,
     .ExecuteCommandList = Context.noopArgs2,
     .HSSetShaderResources = Context.noopArgs3,
@@ -2591,16 +2770,16 @@ pub const VulkanBridgeSub = extern struct {
             };
             game_fixes.onPresentFrame(&pf_hook);
         }
-        if ((trace.regressProbeEnabled() or trace.dumpPpmPath() != null) and
-            (g_present_trace_n == 30 or g_present_trace_n == 90 or (g_present_trace_n > 0 and (g_present_trace_n % 120) == 0)))
-        {
+        const regress_sample = g_present_trace_n == 30 or g_present_trace_n == 90 or (g_present_trace_n > 0 and (g_present_trace_n % 120) == 0);
+        if ((trace.regressProbeEnabled() or trace.dumpPpmPath() != null) and regress_sample) {
             gpu.probeBackbufferStats(bb, g_present_trace_n, frame_draws);
         }
         if (gpu.presentBackbufferToImage(bb, dst_vk_image, dst_width, dst_height, wait_sem, signal_sem)) {
-            if (trace.enabled() and (g_present_trace_n <= 5 or (g_present_trace_n % 120) == 0)) {
+            const trace_sample = g_present_trace_n <= 5 or (g_present_trace_n > 0 and (g_present_trace_n % 120) == 0);
+            if ((trace.regressProbeEnabled() and regress_sample) or (trace.enabled() and trace_sample)) {
                 const dc: u64 = if (dev.immediate_ctx) |c| c.draw_calls else 0;
                 const gdc: u64 = if (dev.immediate_ctx) |c| c.gpu_draws_executed else 0;
-                trace.log("bitters-present-gpu #{d}: {d}x{d}->{d}x{d} draws={d} gpu={d} flushes={d}\n", .{
+                trace.logAlways("bitters-present-gpu #{d}: {d}x{d}->{d}x{d} draws={d} gpu={d} flushes={d}\n", .{
                     g_present_trace_n, bb.desc.Width, bb.desc.Height, dst_width, dst_height, dc, gdc, gpu.total_flushes,
                 });
             }

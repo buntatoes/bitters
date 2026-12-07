@@ -515,6 +515,7 @@ const Emitter = struct {
                 .uniform_texel_buffer => try self.emitInst(&self.sec_types_globals, .type_image, &.{ id, scalar_ty, 5, 0, 0, 0, 1, 0 }),
                 .storage_texel_buffer => try self.emitInst(&self.sec_types_globals, .type_image, &.{ id, scalar_ty, 5, 0, 0, 0, 2, 0 }),
                 .storage_image_2d => try self.emitInst(&self.sec_types_globals, .type_image, &.{ id, scalar_ty, 1, 0, 0, 0, 2, 0 }),
+                .storage_image_2d_array => try self.emitInst(&self.sec_types_globals, .type_image, &.{ id, scalar_ty, 1, 0, 1, 0, 2, 0 }),
                 .storage_image_3d => try self.emitInst(&self.sec_types_globals, .type_image, &.{ id, scalar_ty, 2, 0, 0, 0, 2, 0 }),
                 else => try self.emitInst(&self.sec_types_globals, .type_image, &.{ id, scalar_ty, 1, 2, 0, 0, 1, 0 }),
             }
@@ -1011,6 +1012,7 @@ pub fn emitSpirvWithOptions(allocator: std.mem.Allocator, ir_mod: *const ir.IrMo
             .uniform_texel_buffer,
             .storage_texel_buffer,
             .storage_image_2d,
+            .storage_image_2d_array,
             .storage_image_3d,
             => blk: {
                 const img_ty = try em.getImageTypeForKind(b.kind, b.ret_type);
@@ -1621,6 +1623,22 @@ pub fn emitSpirvWithOptions(allocator: std.mem.Allocator, ir_mod: *const ir.IrMo
                         h_u = try em.getConstU32(0);
                         d_u = try em.getConstU32(0);
                         levels = try em.getConstU32(0);
+                    } else if (br.kind == .storage_image_2d or br.kind == .storage_image_2d_array or br.kind == .storage_image_3d) {
+                        const is_3c = (br.kind == .storage_image_2d_array or br.kind == .storage_image_3d);
+                        const size_u = em.allocId();
+                        try em.emitInst(&em.sec_func, .image_query_size, &.{
+                            if (is_3c) em.ty_vec3u else em.ty_vec2u, size_u, img_val,
+                        });
+                        levels = try em.getConstU32(1);
+                        w_u = em.allocId();
+                        try em.emitInst(&em.sec_func, .composite_extract, &.{ em.ty_u32, w_u, size_u, 0 });
+                        h_u = em.allocId();
+                        try em.emitInst(&em.sec_func, .composite_extract, &.{ em.ty_u32, h_u, size_u, 1 });
+                        d_u = if (is_3c) blk_du: {
+                            const du = em.allocId();
+                            try em.emitInst(&em.sec_func, .composite_extract, &.{ em.ty_u32, du, size_u, 2 });
+                            break :blk_du du;
+                        } else try em.getConstU32(0);
                     } else {
                         const size_u = switch (br.kind) {
                             .sampled_image_3d, .sampled_image_2d_array, .sampled_image_cube_array => blk_s3: {
@@ -1669,7 +1687,6 @@ pub fn emitSpirvWithOptions(allocator: std.mem.Allocator, ir_mod: *const ir.IrMo
                         },
                         .rcp_float => {
                             const one = try em.getConstF32(1.0);
-                            const z_f = try em.getConstF32(0.0);
                             const wf = em.allocId();
                             try em.emitInst(&em.sec_func, .convert_u_to_f, &.{ em.ty_f32, wf, w_u });
                             const hf = em.allocId();
@@ -1680,6 +1697,17 @@ pub fn emitSpirvWithOptions(allocator: std.mem.Allocator, ir_mod: *const ir.IrMo
                             try em.emitInst(&em.sec_func, .f_div, &.{ em.ty_f32, rw, one, wf });
                             const rh = em.allocId();
                             try em.emitInst(&em.sec_func, .f_div, &.{ em.ty_f32, rh, one, hf });
+                            const z_f = if (br.kind == .sampled_image_3d or br.kind == .storage_image_3d) blk_rd: {
+                                const df = em.allocId();
+                                try em.emitInst(&em.sec_func, .convert_u_to_f, &.{ em.ty_f32, df, d_u });
+                                const rd = em.allocId();
+                                try em.emitInst(&em.sec_func, .f_div, &.{ em.ty_f32, rd, one, df });
+                                break :blk_rd rd;
+                            } else if (br.kind == .sampled_image_2d_array or br.kind == .sampled_image_cube_array or br.kind == .storage_image_2d_array) blk_arr: {
+                                const df = em.allocId();
+                                try em.emitInst(&em.sec_func, .convert_u_to_f, &.{ em.ty_f32, df, d_u });
+                                break :blk_arr df;
+                            } else try em.getConstF32(0.0);
                             try em.emitInst(&em.sec_func, .composite_construct, &.{
                                 em.ty_vec4f, res, rw, rh, z_f, lf,
                             });

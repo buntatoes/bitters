@@ -1,0 +1,395 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright (c) 2026 buntatoes
+#
+# GPU vendor classification, hardware architecture tiers, and Vulkan 1.3 / 1.4
+# capability heuristics for AMD, NVIDIA, and Intel GPUs.
+
+const pci_amd: U32 = 0x1002
+const pci_nvidia: U32 = 0x10DE
+const pci_intel: U32 = 0x8086
+
+const api_v1_0: U32 = 0x00400000
+const api_v1_3: U32 = 0x00403000
+const api_v1_4: U32 = 0x00404000
+
+const igpu_min_vram: U64 = 268435456
+const igpu_max_vram: U64 = 8589934592
+
+@[repr(U8)]
+enum GpuVendor
+  amd = 0
+  nvidia = 1
+  intel = 2
+  other = 3
+end
+
+@[repr(U8)]
+enum SupportTier
+  verified = 0
+  experimental = 1
+  unsupported_legacy = 2
+end
+
+@[repr(U8)]
+enum AmdArchitecture
+  gcn_legacy = 0
+  rdna1 = 1
+  rdna2 = 2
+  rdna3 = 3
+  rdna4 = 4
+  rdna_apu = 5
+end
+
+@[repr(U8)]
+enum IcdDriver
+  radv = 0
+  nvidia = 1
+  nvk = 2
+  anv = 3
+  venus = 4
+  lavapipe = 5
+  other = 6
+end
+
+@[repr(U8)]
+enum NvidiaArchitecture
+  pre_pascal_legacy = 0
+  pascal = 1
+  pascal_low_volta = 2
+  turing = 3
+  ampere = 4
+  ada = 5
+  blackwell = 6
+  future_rtx = 7
+end
+
+@[repr(U8)]
+enum IntelArchitecture
+  legacy_pre_gen9_5 = 0
+  gen9_5_kaby_coffee = 1
+  gen11_ice_lake = 2
+  gen12_xe_lp = 3
+  arc_alchemist = 4
+  xe_lpg = 5
+  xe2_lpg = 6
+  arc_battlemage = 7
+  xe3_lpg = 8
+end
+
+@[repr(C)]
+struct DxgiMemorySplit
+  dedicated_video_memory: U64
+  shared_system_memory: U64
+end
+
+@[nogc]
+def ascii_lower_b(c: U8) -> U8
+  if c >= 'A' and c <= 'Z'
+    return c + 32
+  end
+  c
+end
+
+@[nogc]
+def is_trim_ws(c: U8) -> Bool
+  c == ' ' or c == '\t' or c == '\r' or c == '\n'
+end
+
+@[nogc]
+def slice_eql_icase(ptr: Ptr[U8]?, start: Usize, len: Usize, lit: String) -> Bool
+  if len != lit.len
+    return false
+  end
+  if len == 0
+    return true
+  end
+  if ptr == nil
+    return false
+  end
+  i: Usize = 0
+  while i < len
+    if ascii_lower_b(ptr[start + i]) != ascii_lower_b(lit[i])
+      return false
+    end
+    i += 1
+  end
+  true
+end
+
+@[nogc]
+def slice_contains_exact(ptr: Ptr[U8]?, len: Usize, needle: String) -> Bool
+  if needle.len == 0
+    return true
+  end
+  if ptr == nil or needle.len > len
+    return false
+  end
+  i: Usize = 0
+  limit = len - needle.len
+  while i <= limit
+    j: Usize = 0
+    ok = true
+    while j < needle.len
+      if ptr[i + j] != needle[j]
+        ok = false
+        break
+      end
+      j += 1
+    end
+    if ok
+      return true
+    end
+    i += 1
+  end
+  false
+end
+
+@[nogc]
+def dash_count(ptr: Ptr[U8]?, len: Usize) -> U8
+  if ptr == nil or len == 0
+    return 0
+  end
+  lo: Usize = 0
+  while lo < len and is_trim_ws(ptr[lo])
+    lo += 1
+  end
+  hi = len
+  while hi > lo and is_trim_ws(ptr[hi - 1])
+    hi -= 1
+  end
+  tlen = hi - lo
+  if tlen == 0
+    return 0
+  end
+  if tlen == 1 and ptr[lo] == '0'
+    return 0
+  end
+  if tlen == 1 and ptr[lo] == '1'
+    return 2
+  end
+  if slice_eql_icase(ptr, lo, tlen, "angostura")
+    return 3
+  end
+  0
+end
+
+@[nogc]
+def vendor_from_id(vendor_id: U32) -> GpuVendor
+  if vendor_id == pci_amd
+    return GpuVendor.amd
+  elsif vendor_id == pci_nvidia
+    return GpuVendor.nvidia
+  elsif vendor_id == pci_intel
+    return GpuVendor.intel
+  end
+  GpuVendor.other
+end
+
+@[nogc]
+def icd_from_driver_id(driver_id: U32) -> IcdDriver
+  if driver_id == 3
+    return IcdDriver.radv
+  elsif driver_id == 4
+    return IcdDriver.nvidia
+  elsif driver_id == 6
+    return IcdDriver.anv
+  elsif driver_id == 13
+    return IcdDriver.lavapipe
+  elsif driver_id == 22
+    return IcdDriver.venus
+  elsif driver_id == 24
+    return IcdDriver.nvk
+  end
+  IcdDriver.other
+end
+
+@[nogc]
+def icd_from_driver_name(ptr: Ptr[U8]?, len: Usize) -> IcdDriver
+  if slice_contains_exact(ptr, len, "radv") or slice_contains_exact(ptr, len, "RADV")
+    return IcdDriver.radv
+  end
+  if slice_contains_exact(ptr, len, "NVK") or slice_contains_exact(ptr, len, "nvk")
+    return IcdDriver.nvk
+  end
+  if slice_contains_exact(ptr, len, "NVIDIA") or slice_contains_exact(ptr, len, "nvidia")
+    return IcdDriver.nvidia
+  end
+  if slice_contains_exact(ptr, len, "Intel") or slice_contains_exact(ptr, len, "ANV")
+    return IcdDriver.anv
+  end
+  if slice_contains_exact(ptr, len, "venus") or slice_contains_exact(ptr, len, "Venus")
+    return IcdDriver.venus
+  end
+  if slice_contains_exact(ptr, len, "llvmpipe") or slice_contains_exact(ptr, len, "lavapipe")
+    return IcdDriver.lavapipe
+  end
+  IcdDriver.other
+end
+
+@[nogc]
+def classify_amd_arch(device_id: U32, device_type_raw: U32) -> AmdArchitecture
+  if device_id == 0x1506 or device_id == 0x150E or device_id == 0x1586 or device_id == 0x15BF or device_id == 0x15C8 or device_id == 0x163F or device_id == 0x164E or device_id == 0x1681 or device_id == 0x1900
+    return AmdArchitecture.rdna_apu
+  end
+  if device_type_raw == 1 and (device_id & 0xFF00) == 0x1500 and device_id < 0x15D0
+    return AmdArchitecture.rdna_apu
+  end
+  if device_id >= 0x7550
+    return AmdArchitecture.rdna4
+  elsif device_id >= 0x7440
+    return AmdArchitecture.rdna3
+  elsif device_id >= 0x73A0
+    return AmdArchitecture.rdna2
+  elsif device_id >= 0x7310
+    return AmdArchitecture.rdna1
+  end
+  AmdArchitecture.gcn_legacy
+end
+
+@[nogc]
+def classify_nvidia_arch(device_id: U32) -> NvidiaArchitecture
+  if (device_id >= 0x15F0 and device_id <= 0x15FF) or (device_id >= 0x1B00 and device_id <= 0x1CFF)
+    return NvidiaArchitecture.pascal
+  elsif device_id >= 0x1D00 and device_id <= 0x1DFF
+    return NvidiaArchitecture.pascal_low_volta
+  elsif device_id < 0x1B00
+    return NvidiaArchitecture.pre_pascal_legacy
+  elsif device_id <= 0x21FF
+    return NvidiaArchitecture.turing
+  elsif device_id <= 0x25FF
+    return NvidiaArchitecture.ampere
+  elsif device_id <= 0x28FF
+    return NvidiaArchitecture.ada
+  elsif device_id <= 0x2FFF
+    return NvidiaArchitecture.blackwell
+  end
+  NvidiaArchitecture.future_rtx
+end
+
+@[nogc]
+def nvidia_support_tier(arch: NvidiaArchitecture) -> SupportTier
+  if arch == NvidiaArchitecture.pre_pascal_legacy
+    return SupportTier.unsupported_legacy
+  end
+  SupportTier.experimental
+end
+
+@[nogc]
+def classify_intel_arch(device_id: U32) -> IntelArchitecture
+  family = device_id & 0xFF00
+  if family == 0x5900 or family == 0x3E00 or family == 0x9B00
+    return IntelArchitecture.gen9_5_kaby_coffee
+  elsif family == 0x8A00
+    return IntelArchitecture.gen11_ice_lake
+  elsif family == 0x4600 or family == 0x4900 or family == 0x4C00 or family == 0x9A00 or family == 0xA700
+    return IntelArchitecture.gen12_xe_lp
+  elsif family == 0x5600
+    return IntelArchitecture.arc_alchemist
+  elsif family == 0x6400
+    return IntelArchitecture.xe2_lpg
+  elsif family == 0x7D00
+    return IntelArchitecture.xe_lpg
+  elsif family == 0xB000
+    return IntelArchitecture.xe3_lpg
+  elsif family == 0xE200
+    return IntelArchitecture.arc_battlemage
+  end
+  IntelArchitecture.legacy_pre_gen9_5
+end
+
+@[nogc]
+def intel_support_tier(arch: IntelArchitecture) -> SupportTier
+  if arch == IntelArchitecture.legacy_pre_gen9_5
+    return SupportTier.unsupported_legacy
+  end
+  SupportTier.experimental
+end
+
+@[nogc]
+def score_physical_device(vendor_id: U32, device_id: U32, api_version: U32, device_type_raw: U32) -> U32
+  type_score: U32 = 100
+  if device_type_raw == 2
+    type_score = 1000
+  elsif device_type_raw == 1
+    type_score = 500
+  elsif device_type_raw == 3
+    type_score = 200
+  elsif device_type_raw == 4
+    type_score = 10
+  end
+
+  vendor = vendor_from_id(vendor_id)
+  tier = SupportTier.experimental
+  match vendor
+  when .amd
+    tier = SupportTier.verified
+  when .nvidia
+    tier = nvidia_support_tier(classify_nvidia_arch(device_id))
+  when .intel
+    tier = intel_support_tier(classify_intel_arch(device_id))
+  when .other
+    tier = SupportTier.experimental
+  end
+
+  tier_bonus: U32 = 0
+  match tier
+  when .verified
+    tier_bonus = 80
+  when .experimental
+    tier_bonus = 60
+  when .unsupported_legacy
+    tier_bonus = 0
+  end
+
+  api_bonus: U32 = 0
+  if api_version >= api_v1_4
+    api_bonus = 30
+  elsif api_version >= api_v1_3
+    api_bonus = 20
+  end
+  type_score + tier_bonus + api_bonus
+end
+
+@[nogc]
+def sat_add_u64(a: U64, b: U64) -> U64
+  max_u64: U64 = 0xFFFFFFFFFFFFFFFF
+  if a > max_u64 - b
+    return max_u64
+  end
+  a + b
+end
+
+@[nogc]
+def compute_dxgi_memory_split(total_device_local: U64, total_host_only: U64, unified_memory_igpu: Bool) -> DxgiMemorySplit
+  if !unified_memory_igpu
+    return DxgiMemorySplit.new(total_device_local, total_host_only)
+  end
+
+  total_pool: U64 = 0
+  if total_device_local > 0 and total_host_only > 0
+    total_pool = sat_add_u64(total_device_local, total_host_only)
+  elsif total_device_local > total_host_only
+    total_pool = total_device_local
+  else
+    total_pool = total_host_only
+  end
+
+  if total_pool == 0
+    return DxgiMemorySplit.new(0, 0)
+  end
+
+  dedicated = total_pool / 2
+  if total_pool >= igpu_min_vram * 2
+    if dedicated < igpu_min_vram
+      dedicated = igpu_min_vram
+    end
+    if dedicated > igpu_max_vram
+      dedicated = igpu_max_vram
+    end
+  end
+  if dedicated == 0
+    dedicated = 1
+  end
+  shared = total_pool - dedicated
+  DxgiMemorySplit.new(dedicated, shared)
+end
