@@ -60,6 +60,14 @@ const h_modules = [_]HModuleSpec{
     .{ .import_name = "swapchain_core_h", .src_path = "src/dxgi/swapchain_core.hln" },
     .{ .import_name = "d3d9_core_h", .src_path = "src/d3d9/d3d9_core.hln" },
     .{ .import_name = "dxbc_token_h", .src_path = "src/shader/dxbc_token.hln" },
+    .{ .import_name = "dxil_core_h", .src_path = "src/shader/dxil_core.hln" },
+    .{ .import_name = "d3d12_core_h", .src_path = "src/d3d12/d3d12_core.hln" },
+    .{ .import_name = "view_core_h", .src_path = "src/d3d11/view_core.hln" },
+    .{ .import_name = "adapter_core_h", .src_path = "src/dxgi/adapter_core.hln" },
+    .{ .import_name = "spirv_core_h", .src_path = "src/shader/spirv_core.hln" },
+    .{ .import_name = "d3d10_core_h", .src_path = "src/d3d10/d3d10_core.hln" },
+    .{ .import_name = "resources_core_h", .src_path = "src/d3d11/resources_core.hln" },
+    .{ .import_name = "ir_core_h", .src_path = "src/shader/ir_core.hln" },
 };
 
 pub fn build(b: *std.Build) void {

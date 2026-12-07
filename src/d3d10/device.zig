@@ -16,6 +16,7 @@ const d3d11_res = @import("../d3d11/resources.zig");
 const d3d11_dev = @import("../d3d11/device.zig");
 const dxbc = @import("../shader/dxbc.zig");
 const d3d10 = @import("types.zig");
+const d3d10_h = @import("d3d10_core_h");
 
 const win_cc = abi.win_cc;
 const HResult = abi.HResult;
@@ -436,81 +437,86 @@ fn unwrapState(raw: ?*anyopaque) ?*anyopaque {
     return p;
 }
 
-/// Translates D3D10_BLEND_DESC into D3D11_BLEND_DESC.
+/// Translates D3D10_BLEND_DESC into D3D11_BLEND_DESC (via freestanding H d3d10_core.hln).
 pub fn translateBlendDesc(src: *const d3d10.D3D10_BLEND_DESC) d3d11_types.D3D11_BLEND_DESC {
-    var independent: i32 = 0;
-    for (1..8) |i| {
-        if (src.BlendEnable[i] != src.BlendEnable[0] or
-            src.RenderTargetWriteMask[i] != src.RenderTargetWriteMask[0])
-        {
-            independent = 1;
-            break;
-        }
-    }
     var dst = d3d11_types.D3D11_BLEND_DESC{
         .AlphaToCoverageEnable = src.AlphaToCoverageEnable,
-        .IndependentBlendEnable = independent,
+        .IndependentBlendEnable = 0,
     };
-    for (0..8) |i| {
-        dst.RenderTarget[i] = .{
-            .BlendEnable = src.BlendEnable[i],
-            .SrcBlend = src.SrcBlend,
-            .DestBlend = src.DestBlend,
-            .BlendOp = src.BlendOp,
-            .SrcBlendAlpha = src.SrcBlendAlpha,
-            .DestBlendAlpha = src.DestBlendAlpha,
-            .BlendOpAlpha = src.BlendOpAlpha,
-            .RenderTargetWriteMask = src.RenderTargetWriteMask[i],
-        };
-    }
+    const scalars = d3d10_h.T_D3d10BlendScalarDesc{
+        .alpha_to_coverage = src.AlphaToCoverageEnable,
+        .src_blend = src.SrcBlend,
+        .dest_blend = src.DestBlend,
+        .blend_op = src.BlendOp,
+        .src_blend_alpha = src.SrcBlendAlpha,
+        .dest_blend_alpha = src.DestBlendAlpha,
+        .blend_op_alpha = src.BlendOpAlpha,
+    };
+    const out_rts: [*c]d3d10_h.T_D3d11RtBlendRaw = @ptrCast(&dst.RenderTarget);
+    dst.IndependentBlendEnable = d3d10_h.F_d3d10_translate_blend_desc(
+        scalars,
+        @constCast(&src.BlendEnable),
+        @constCast(&src.RenderTargetWriteMask),
+        out_rts,
+    );
     return dst;
 }
 
-/// Translates D3D10_BLEND_DESC1 into D3D11_BLEND_DESC.
+/// Translates D3D10_BLEND_DESC1 into D3D11_BLEND_DESC (via freestanding H d3d10_core.hln).
 pub fn translateBlendDesc1(src: *const d3d10.D3D10_BLEND_DESC1) d3d11_types.D3D11_BLEND_DESC {
     var dst = d3d11_types.D3D11_BLEND_DESC{
         .AlphaToCoverageEnable = src.AlphaToCoverageEnable,
         .IndependentBlendEnable = src.IndependentBlendEnable,
     };
-    for (0..8) |i| {
-        const rt = src.RenderTarget[i];
-        dst.RenderTarget[i] = .{
-            .BlendEnable = rt.BlendEnable,
-            .SrcBlend = rt.SrcBlend,
-            .DestBlend = rt.DestBlend,
-            .BlendOp = rt.BlendOp,
-            .SrcBlendAlpha = rt.SrcBlendAlpha,
-            .DestBlendAlpha = rt.DestBlendAlpha,
-            .BlendOpAlpha = rt.BlendOpAlpha,
-            .RenderTargetWriteMask = rt.RenderTargetWriteMask,
-        };
-    }
+    const src_rts: [*c]d3d10_h.T_D3d11RtBlendRaw = @ptrCast(@constCast(&src.RenderTarget));
+    const out_rts: [*c]d3d10_h.T_D3d11RtBlendRaw = @ptrCast(&dst.RenderTarget);
+    d3d10_h.F_d3d10_translate_blend_desc1_rts(src_rts, out_rts);
     return dst;
 }
 
 fn translateBufferDesc(src: *const d3d10.D3D10_BUFFER_DESC) d3d11_types.D3D11_BUFFER_DESC {
+    const r = d3d10_h.F_d3d10_translate_buffer_desc(.{
+        .byte_width = src.ByteWidth,
+        .usage = @intFromEnum(src.Usage),
+        .bind_flags = src.BindFlags,
+        .cpu_access_flags = src.CPUAccessFlags,
+        .misc_flags = src.MiscFlags,
+    });
     return .{
-        .ByteWidth = src.ByteWidth,
-        .Usage = @enumFromInt(@intFromEnum(src.Usage)),
-        .BindFlags = src.BindFlags,
-        .CPUAccessFlags = src.CPUAccessFlags,
-        .MiscFlags = src.MiscFlags,
-        .StructureByteStride = 0,
+        .ByteWidth = r.byte_width,
+        .Usage = @enumFromInt(r.usage),
+        .BindFlags = r.bind_flags,
+        .CPUAccessFlags = r.cpu_access_flags,
+        .MiscFlags = r.misc_flags,
+        .StructureByteStride = r.structure_byte_stride,
     };
 }
 
 fn translateTexture2DDesc(src: *const d3d10.D3D10_TEXTURE2D_DESC) d3d11_types.D3D11_TEXTURE2D_DESC {
+    const r = d3d10_h.F_d3d10_translate_tex2d_desc(.{
+        .width = src.Width,
+        .height = src.Height,
+        .mip_levels = src.MipLevels,
+        .array_size = src.ArraySize,
+        .format = @intFromEnum(src.Format),
+        .sample_count = src.SampleDesc.Count,
+        .sample_quality = src.SampleDesc.Quality,
+        .usage = @intFromEnum(src.Usage),
+        .bind_flags = src.BindFlags,
+        .cpu_access_flags = src.CPUAccessFlags,
+        .misc_flags = src.MiscFlags,
+    });
     return .{
-        .Width = src.Width,
-        .Height = src.Height,
-        .MipLevels = src.MipLevels,
-        .ArraySize = src.ArraySize,
-        .Format = src.Format,
-        .SampleDesc = src.SampleDesc,
-        .Usage = @enumFromInt(@intFromEnum(src.Usage)),
-        .BindFlags = src.BindFlags,
-        .CPUAccessFlags = src.CPUAccessFlags,
-        .MiscFlags = src.MiscFlags,
+        .Width = r.width,
+        .Height = r.height,
+        .MipLevels = r.mip_levels,
+        .ArraySize = r.array_size,
+        .Format = @enumFromInt(r.format),
+        .SampleDesc = .{ .Count = r.sample_count, .Quality = r.sample_quality },
+        .Usage = @enumFromInt(r.usage),
+        .BindFlags = r.bind_flags,
+        .CPUAccessFlags = r.cpu_access_flags,
+        .MiscFlags = r.misc_flags,
     };
 }
 

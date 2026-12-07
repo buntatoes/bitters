@@ -23,6 +23,7 @@ const trace = @import("trace.zig");
 const game_fixes = @import("../game_fixes.zig");
 const fmt_h = @import("format_core_h");
 const state_h = @import("state_core_h");
+const view_h = @import("view_core_h");
 
 pub const MAX_BOUND_VBS = 16;
 pub const MAX_BOUND_CBS = 14;
@@ -349,17 +350,20 @@ pub fn negotiateDeviceFeatures(
     out.depth_clip_enable = hasExtInList(available_exts, "VK_EXT_depth_clip_enable");
     out.image_view_min_lod = hasExtInList(available_exts, "VK_EXT_image_view_min_lod");
 
-    out.max_sampler_anisotropy = if (out.sampler_anisotropy and limits.maxSamplerAnisotropy >= 1.0)
-        limits.maxSamplerAnisotropy
-    else
-        1.0;
-
-    const ubo_a = @max(limits.minUniformBufferOffsetAlignment, 1);
-    const ssbo_a = @max(limits.minStorageBufferOffsetAlignment, 1);
-    const copy_a = @max(limits.optimalBufferCopyOffsetAlignment, 1);
-    out.dynamic_ring_align = @max(DYNAMIC_RING_ALIGN, @max(ubo_a, @max(ssbo_a, copy_a)));
-    out.buffer_image_granularity = @max(limits.bufferImageGranularity, 1);
-    out.non_coherent_atom_size = @max(limits.nonCoherentAtomSize, 1);
+    const fl = view_h.F_d3d11_resolve_feature_limits(
+        out.sampler_anisotropy,
+        limits.maxSamplerAnisotropy,
+        limits.minUniformBufferOffsetAlignment,
+        limits.minStorageBufferOffsetAlignment,
+        limits.optimalBufferCopyOffsetAlignment,
+        limits.bufferImageGranularity,
+        limits.nonCoherentAtomSize,
+        DYNAMIC_RING_ALIGN,
+    );
+    out.max_sampler_anisotropy = fl.max_sampler_anisotropy;
+    out.dynamic_ring_align = fl.dynamic_ring_align;
+    out.buffer_image_granularity = fl.buffer_image_granularity;
+    out.non_coherent_atom_size = fl.non_coherent_atom_size;
     return out;
 }
 
@@ -791,31 +795,40 @@ pub fn computePipelineKey(
     static_stencil_ref: ?u32,
     uav_mask: u32,
 ) u64 {
-    var h: u64 = 0xCBF2_9CE4_8422_2325;
-    h = mixHash(h, std.mem.readInt(u64, state.vs.blake3_key[0..8], .little));
-    h = mixHash(h, if (state.gs) |gs| std.mem.readInt(u64, gs.blake3_key[0..8], .little) else 0x3333_CCCC);
-    h = mixHash(h, if (state.ps) |ps| std.mem.readInt(u64, ps.blake3_key[0..8], .little) else 0x5555_AAAA);
-    h = mixHash(h, if (state.il) |il| il.state_hash else 0);
-    h = mixHash(h, if (state.rasterizer) |r| r.state_hash else 0x1111);
-    h = mixHash(h, if (state.depth_stencil) |d| d.state_hash else 0x2222);
-    h = mixHash(h, if (state.blend) |b| b.state_hash else 0x3333);
-    h = mixHash(h, @intFromEnum(state.topology));
-    h = mixHash(h, rt_fmts.len);
-    for (rt_fmts) |rf| h = mixHash(h, @intFromEnum(rf));
-    h = mixHash(h, @intFromEnum(depth_fmt));
-    h = mixHash(h, if (has_stencil) 1 else 0);
-    h = mixHash(h, cb_mask);
-    h = mixHash(h, (@as(u64, srv_mask) << 32) | samp_mask);
-    h = mixHash(h, (@as(u64, ssbo_mask) << 32) | uav_mask);
-    if (static_stencil_ref) |sr| h = mixHash(h, sr);
+    var vb_pairs: [32]u64 = undefined;
+    var vb_n: usize = 0;
     if (state.il) |il| {
-        const n = @min(il.element_count, 32);
-        for (0..n) |i| {
+        vb_n = @min(il.element_count, 32);
+        for (0..vb_n) |i| {
             const slot = @min(il.input_elements[i].input_slot, MAX_BOUND_VBS - 1);
-            h = mixHash(h, (@as(u64, slot) << 32) | state.vb_strides[slot]);
+            vb_pairs[i] = (@as(u64, slot) << 32) | state.vb_strides[slot];
         }
     }
-    return h;
+    const rt_ptr: [*c]u32 = if (rt_fmts.len == 0) null else @ptrCast(@constCast(rt_fmts.ptr));
+    const vb_ptr: [*c]u64 = if (vb_n == 0) null else &vb_pairs[0];
+    return view_h.F_d3d11_compute_pipeline_key(
+        std.mem.readInt(u64, state.vs.blake3_key[0..8], .little),
+        if (state.gs) |gs| std.mem.readInt(u64, gs.blake3_key[0..8], .little) else 0x3333_CCCC,
+        if (state.ps) |ps| std.mem.readInt(u64, ps.blake3_key[0..8], .little) else 0x5555_AAAA,
+        if (state.il) |il| il.state_hash else 0,
+        if (state.rasterizer) |r| r.state_hash else 0x1111,
+        if (state.depth_stencil) |d| d.state_hash else 0x2222,
+        if (state.blend) |b| b.state_hash else 0x3333,
+        @intFromEnum(state.topology),
+        rt_ptr,
+        rt_fmts.len,
+        @intFromEnum(depth_fmt),
+        has_stencil,
+        cb_mask,
+        srv_mask,
+        ssbo_mask,
+        samp_mask,
+        static_stencil_ref != null,
+        static_stencil_ref orelse 0,
+        uav_mask,
+        vb_ptr,
+        vb_n,
+    );
 }
 
 pub const GpuDevice = struct {
@@ -2808,179 +2821,77 @@ pub const GpuDevice = struct {
         base_fmt: vk.Format,
         allow_cube_array: bool,
     ) ViewImageParams {
-        const tex_mips: u32 = @max(tex.vk_mip_levels, 1);
-        const tex_layers: u32 = @max(tex.vk_array_layers, 1);
-        const is_cube_img = (tex.desc.MiscFlags & 0x4) != 0 and tex_layers >= 6 and tex.desc.Width == tex.desc.Height;
-        const is_depth_tex = (base_fmt == .d32_sfloat or base_fmt == .d32_sfloat_s8_uint or base_fmt == .d24_unorm_s8_uint or base_fmt == .d16_unorm);
-
-        var out = ViewImageParams{ .format = base_fmt };
-        var view_dxgi: dxgi.DXGI_FORMAT = .UNKNOWN;
-
-        switch (v.kind) {
-            .srv => {
-                view_dxgi = v.srv_desc.Format;
-                const dim = v.srv_desc.ViewDimension;
-                const req_base = @min(v.srv_desc.u0, tex_mips - 1);
-                const rem_mips = tex_mips - req_base;
-                const req_levels = if (v.srv_desc.u1 == 0 or v.srv_desc.u1 == 0xFFFF_FFFF) rem_mips else @min(v.srv_desc.u1, rem_mips);
-                out.base_mip = req_base;
-                out.level_count = @max(req_levels, 1);
-                if (tex.min_lod > 0.0 and out.level_count > 1) {
-                    const max_rel: f32 = @floatFromInt(out.level_count - 1);
-                    out.min_lod_clamp = std.math.clamp(tex.min_lod - @as(f32, @floatFromInt(out.base_mip)), 0.0, max_rel);
-                }
-
-                switch (dim) {
-                    0 => { // UNKNOWN (default SRV created with pDesc == NULL): infer from resource desc
-                        if (is_cube_img and tex_layers > 6 and allow_cube_array) {
-                            out.view_type = 6; // CUBE_ARRAY
-                            out.base_layer = 0;
-                            out.layer_count = (tex_layers / 6) * 6;
-                        } else if (is_cube_img) {
-                            out.view_type = 3; // CUBE
-                            out.base_layer = 0;
-                            out.layer_count = 6;
-                        } else if (tex_layers > 1) {
-                            out.view_type = 5; // 2D_ARRAY
-                            out.base_layer = 0;
-                            out.layer_count = tex_layers;
-                        } else {
-                            out.view_type = 1;
-                            out.base_layer = 0;
-                            out.layer_count = 1;
-                        }
-                    },
-                    3, 5 => { // TEXTURE1DARRAY / TEXTURE2DARRAY
-                        out.view_type = 5;
-                        out.base_layer = @min(v.srv_desc.u2, tex_layers - 1);
-                        const rem = tex_layers - out.base_layer;
-                        out.layer_count = if (v.srv_desc.u3 == 0 or v.srv_desc.u3 == 0xFFFF_FFFF) rem else @max(@min(v.srv_desc.u3, rem), 1);
-                    },
-                    7 => { // TEXTURE2DMSARRAY
-                        out.view_type = 5;
-                        out.base_mip = 0;
-                        out.level_count = 1;
-                        out.base_layer = @min(v.srv_desc.u0, tex_layers - 1);
-                        const rem = tex_layers - out.base_layer;
-                        out.layer_count = if (v.srv_desc.u1 == 0 or v.srv_desc.u1 == 0xFFFF_FFFF) rem else @max(@min(v.srv_desc.u1, rem), 1);
-                    },
-                    9 => { // TEXTURECUBE
-                        if (is_cube_img) {
-                            out.view_type = 3; // CUBE
-                            out.base_layer = 0;
-                            out.layer_count = 6;
-                        } else {
-                            out.view_type = 1;
-                            out.base_layer = 0;
-                            out.layer_count = 1;
-                        }
-                    },
-                    10 => { // TEXTURECUBEARRAY
-                        if (is_cube_img and allow_cube_array) {
-                            out.view_type = 6; // CUBE_ARRAY
-                            out.base_layer = @min(v.srv_desc.u2, tex_layers - 6);
-                            const rem = tex_layers - out.base_layer;
-                            const req_faces = if (v.srv_desc.u3 == 0 or v.srv_desc.u3 == 0xFFFF_FFFF)
-                                (rem / 6) * 6
-                            else
-                                @min(v.srv_desc.u3 *| 6, (rem / 6) * 6);
-                            out.layer_count = @max(req_faces, 6);
-                        } else if (is_cube_img) {
-                            out.view_type = 3;
-                            out.base_layer = 0;
-                            out.layer_count = 6;
-                        } else {
-                            out.view_type = 1;
-                            out.base_layer = 0;
-                            out.layer_count = 1;
-                        }
-                    },
-                    else => { // TEXTURE2D / TEXTURE2DMS / UNKNOWN
-                        out.view_type = 1;
-                        out.base_layer = 0;
-                        out.layer_count = 1;
-                    },
-                }
-
-                if (is_depth_tex) {
-                    out.format = base_fmt;
-                    out.aspect_mask = if (view_dxgi == .X24_TYPELESS_G8_UINT or view_dxgi == .X32_TYPELESS_G8X24_UINT)
-                        vk.ImageAspectFlags.STENCIL
-                    else
-                        vk.ImageAspectFlags.DEPTH;
-                    return out;
-                }
-            },
-            .rtv => {
-                view_dxgi = v.rtv_desc.Format;
-                const dim = v.rtv_desc.ViewDimension;
-                out.base_mip = @min(v.rtv_desc.u0, tex_mips - 1);
-                out.level_count = 1;
-                if (dim == 3 or dim == 5) { // TEXTURE1DARRAY / TEXTURE2DARRAY
-                    out.base_layer = @min(v.rtv_desc.u1, tex_layers - 1);
-                    const rem = tex_layers - out.base_layer;
-                    out.layer_count = if (v.rtv_desc.u2 == 0 or v.rtv_desc.u2 == 0xFFFF_FFFF) rem else @max(@min(v.rtv_desc.u2, rem), 1);
-                    out.view_type = if (out.layer_count > 1 or out.base_layer > 0) 5 else 1;
-                } else if (dim == 7) { // TEXTURE2DMSARRAY
-                    out.base_mip = 0;
-                    out.base_layer = @min(v.rtv_desc.u0, tex_layers - 1);
-                    const rem = tex_layers - out.base_layer;
-                    out.layer_count = if (v.rtv_desc.u1 == 0 or v.rtv_desc.u1 == 0xFFFF_FFFF) rem else @max(@min(v.rtv_desc.u1, rem), 1);
-                    out.view_type = if (out.layer_count > 1 or out.base_layer > 0) 5 else 1;
-                } else {
-                    out.view_type = 1;
-                    out.base_layer = 0;
-                    out.layer_count = 1;
-                }
-            },
-            .uav => {
-                view_dxgi = v.uav_desc.Format;
-                const dim = v.uav_desc.ViewDimension;
-                out.base_mip = @min(v.uav_desc.u0, tex_mips - 1);
-                out.level_count = 1;
-                if (dim == 3 or dim == 5) { // TEXTURE1DARRAY / TEXTURE2DARRAY
-                    out.view_type = 5;
-                    out.base_layer = @min(v.uav_desc.u1, tex_layers - 1);
-                    const rem = tex_layers - out.base_layer;
-                    out.layer_count = if (v.uav_desc.u2 == 0 or v.uav_desc.u2 == 0xFFFF_FFFF) rem else @max(@min(v.uav_desc.u2, rem), 1);
-                } else {
-                    out.view_type = 1;
-                    out.base_layer = 0;
-                    out.layer_count = 1;
-                }
-            },
-            .dsv => {
-                view_dxgi = v.dsv_desc.Format;
-                const dim = v.dsv_desc.ViewDimension;
-                out.base_mip = @min(v.dsv_desc.u0, tex_mips - 1);
-                out.level_count = 1;
-                if (dim == 2 or dim == 4) { // TEXTURE1DARRAY / TEXTURE2DARRAY
-                    out.base_layer = @min(v.dsv_desc.u1, tex_layers - 1);
-                    const rem = tex_layers - out.base_layer;
-                    out.layer_count = if (v.dsv_desc.u2 == 0 or v.dsv_desc.u2 == 0xFFFF_FFFF) rem else @max(@min(v.dsv_desc.u2, rem), 1);
-                    out.view_type = if (out.layer_count > 1 or out.base_layer > 0) 5 else 1;
-                } else if (dim == 6) { // TEXTURE2DMSARRAY
-                    out.base_mip = 0;
-                    out.base_layer = @min(v.dsv_desc.u0, tex_layers - 1);
-                    const rem = tex_layers - out.base_layer;
-                    out.layer_count = if (v.dsv_desc.u1 == 0 or v.dsv_desc.u1 == 0xFFFF_FFFF) rem else @max(@min(v.dsv_desc.u1, rem), 1);
-                    out.view_type = if (out.layer_count > 1 or out.base_layer > 0) 5 else 1;
-                } else {
-                    out.view_type = 1;
-                    out.base_layer = 0;
-                    out.layer_count = 1;
-                }
-                out.format = base_fmt;
-                out.aspect_mask = if (tex.has_stencil) (vk.ImageAspectFlags.DEPTH | vk.ImageAspectFlags.STENCIL) else vk.ImageAspectFlags.DEPTH;
-                return out;
-            },
-        }
-
-        const desired_raw = dxgi.toVkFormat(view_dxgi);
-        out.format = if (desired_raw == .undefined) base_fmt else desired_raw;
-        out.aspect_mask = vk.ImageAspectFlags.COLOR;
-        out.is_a8 = (view_dxgi == .A8_UNORM or tex.desc.Format == .A8_UNORM);
-        return out;
+        const kind_id: u32 = switch (v.kind) {
+            .srv => 0,
+            .rtv => 1,
+            .dsv => 2,
+            .uav => 3,
+        };
+        const view_dxgi: dxgi.DXGI_FORMAT = switch (v.kind) {
+            .srv => v.srv_desc.Format,
+            .rtv => v.rtv_desc.Format,
+            .dsv => v.dsv_desc.Format,
+            .uav => v.uav_desc.Format,
+        };
+        const view_dim: u32 = switch (v.kind) {
+            .srv => v.srv_desc.ViewDimension,
+            .rtv => v.rtv_desc.ViewDimension,
+            .dsv => v.dsv_desc.ViewDimension,
+            .uav => v.uav_desc.ViewDimension,
+        };
+        const d_u0: u32 = switch (v.kind) {
+            .srv => v.srv_desc.u0,
+            .rtv => v.rtv_desc.u0,
+            .dsv => v.dsv_desc.u0,
+            .uav => v.uav_desc.u0,
+        };
+        const d_u1: u32 = switch (v.kind) {
+            .srv => v.srv_desc.u1,
+            .rtv => v.rtv_desc.u1,
+            .dsv => v.dsv_desc.u1,
+            .uav => v.uav_desc.u1,
+        };
+        const d_u2: u32 = switch (v.kind) {
+            .srv => v.srv_desc.u2,
+            .rtv => v.rtv_desc.u2,
+            .dsv => v.dsv_desc.u2,
+            .uav => v.uav_desc.u2,
+        };
+        const d_u3: u32 = switch (v.kind) {
+            .srv => v.srv_desc.u3,
+            else => 0,
+        };
+        const r = view_h.F_d3d11_resolve_tex2d_view(.{
+            .kind = kind_id,
+            .view_dim = view_dim,
+            .view_dxgi_fmt = @intFromEnum(view_dxgi),
+            .view_vk_fmt = @intFromEnum(dxgi.toVkFormat(view_dxgi)),
+            .u0 = d_u0,
+            .u1 = d_u1,
+            .u2 = d_u2,
+            .u3 = d_u3,
+            .tex_mips = tex.vk_mip_levels,
+            .tex_layers = tex.vk_array_layers,
+            .tex_misc_flags = tex.desc.MiscFlags,
+            .tex_width = tex.desc.Width,
+            .tex_height = tex.desc.Height,
+            .tex_dxgi_fmt = @intFromEnum(tex.desc.Format),
+            .base_vk_fmt = @intFromEnum(base_fmt),
+            .tex_has_stencil = tex.has_stencil,
+            .allow_cube_array = allow_cube_array,
+            .tex_min_lod = tex.min_lod,
+        });
+        return .{
+            .view_type = r.view_type,
+            .base_mip = r.base_mip,
+            .level_count = r.level_count,
+            .base_layer = r.base_layer,
+            .layer_count = r.layer_count,
+            .aspect_mask = r.aspect_mask,
+            .format = @enumFromInt(r.format),
+            .is_a8 = r.is_a8,
+            .min_lod_clamp = r.min_lod_clamp,
+        };
     }
 
     fn ensureViewImageView(

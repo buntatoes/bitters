@@ -1,0 +1,279 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright (c) 2026 buntatoes
+#
+# Direct3D 12 resource state to Vulkan Sync2 layout/stage/access mapping and
+# resource size/BPP math in freestanding H (no GC, no libc).
+
+const state_common: U32 = 0
+const state_vertex_cb: U32 = 0x1
+const state_index_buf: U32 = 0x2
+const state_render_target: U32 = 0x4
+const state_uav: U32 = 0x8
+const state_depth_write: U32 = 0x10
+const state_depth_read: U32 = 0x20
+const state_non_ps_srv: U32 = 0x40
+const state_ps_srv: U32 = 0x80
+const state_copy_dest: U32 = 0x400
+const state_copy_source: U32 = 0x800
+
+# VkImageLayout numeric values matching src/vk/types.zig
+const vk_layout_general: U32 = 1
+const vk_layout_color_attachment_optimal: U32 = 2
+const vk_layout_depth_stencil_attachment_optimal: U32 = 3
+const vk_layout_depth_stencil_read_only_optimal: U32 = 4
+const vk_layout_shader_read_only_optimal: U32 = 5
+const vk_layout_transfer_src_optimal: U32 = 6
+const vk_layout_transfer_dst_optimal: U32 = 7
+
+# VkPipelineStageFlags2 values matching src/vk/types.zig
+const stage_vertex_input: U64 = 0x00000004
+const stage_vertex_shader: U64 = 0x00000008
+const stage_fragment_shader: U64 = 0x00000080
+const stage_early_fragment_tests: U64 = 0x00000100
+const stage_late_fragment_tests: U64 = 0x00000200
+const stage_color_attachment_output: U64 = 0x00000400
+const stage_compute_shader: U64 = 0x00000800
+const stage_all_transfer: U64 = 0x00001000
+const stage_all_commands: U64 = 0x00010000
+
+# VkAccessFlags2 values matching src/vk/types.zig
+const access_index_read: U64 = 0x00000002
+const access_vertex_attribute_read: U64 = 0x00000004
+const access_uniform_read: U64 = 0x00000008
+const access_shader_read: U64 = 0x00000020
+const access_shader_write: U64 = 0x00000040
+const access_color_attachment_read: U64 = 0x00000080
+const access_color_attachment_write: U64 = 0x00000100
+const access_depth_stencil_read: U64 = 0x00000200
+const access_depth_stencil_write: U64 = 0x00000400
+const access_transfer_read: U64 = 0x00000800
+const access_transfer_write: U64 = 0x00001000
+const access_memory_read: U64 = 0x00008000
+const access_memory_write: U64 = 0x00010000
+
+def d3d12_state_to_vk_layout(state: U32) -> U32
+  if (state & state_render_target) != 0
+    return vk_layout_color_attachment_optimal
+  end
+  if (state & state_depth_write) != 0
+    return vk_layout_depth_stencil_attachment_optimal
+  end
+  if (state & state_depth_read) != 0
+    return vk_layout_depth_stencil_read_only_optimal
+  end
+  if (state & (state_ps_srv | state_non_ps_srv)) != 0
+    return vk_layout_shader_read_only_optimal
+  end
+  if (state & state_uav) != 0
+    return vk_layout_general
+  end
+  if (state & state_copy_dest) != 0
+    return vk_layout_transfer_dst_optimal
+  end
+  if (state & state_copy_source) != 0
+    return vk_layout_transfer_src_optimal
+  end
+  return vk_layout_general
+end
+
+def d3d12_state_to_vk_stage(state: U32) -> U64
+  if state == state_common
+    return stage_all_commands
+  end
+  s: U64 = 0
+  if (state & state_render_target) != 0
+    s = s | stage_color_attachment_output
+  end
+  if (state & (state_depth_write | state_depth_read)) != 0
+    s = s | stage_early_fragment_tests | stage_late_fragment_tests
+  end
+  if (state & state_ps_srv) != 0
+    s = s | stage_fragment_shader
+  end
+  if (state & state_non_ps_srv) != 0
+    s = s | stage_vertex_shader | stage_compute_shader
+  end
+  if (state & state_uav) != 0
+    s = s | stage_compute_shader | stage_fragment_shader
+  end
+  if (state & (state_copy_dest | state_copy_source)) != 0
+    s = s | stage_all_transfer
+  end
+  if (state & (state_vertex_cb | state_index_buf)) != 0
+    s = s | stage_vertex_input | stage_vertex_shader
+  end
+  if s == 0.to_u64
+    return stage_all_commands
+  end
+  return s
+end
+
+def d3d12_state_to_vk_access(state: U32) -> U64
+  if state == state_common
+    return access_memory_read | access_memory_write
+  end
+  a: U64 = 0
+  if (state & state_render_target) != 0
+    a = a | access_color_attachment_read | access_color_attachment_write
+  end
+  if (state & state_depth_write) != 0
+    a = a | access_depth_stencil_write
+  end
+  if (state & state_depth_read) != 0
+    a = a | access_depth_stencil_read
+  end
+  if (state & (state_ps_srv | state_non_ps_srv)) != 0
+    a = a | access_shader_read
+  end
+  if (state & state_uav) != 0
+    a = a | access_shader_read | access_shader_write
+  end
+  if (state & state_copy_dest) != 0
+    a = a | access_transfer_write
+  end
+  if (state & state_copy_source) != 0
+    a = a | access_transfer_read
+  end
+  if (state & state_vertex_cb) != 0
+    a = a | access_vertex_attribute_read | access_uniform_read
+  end
+  if (state & state_index_buf) != 0
+    a = a | access_index_read
+  end
+  return a
+end
+
+def d3d12_bytes_per_pixel(fmt: U32) -> U32
+  if fmt == 1 or fmt == 2 or fmt == 3 or fmt == 4
+    return 16
+  end
+  if fmt == 5 or fmt == 6 or fmt == 7 or fmt == 8
+    return 12
+  end
+  if fmt == 9 or fmt == 10 or fmt == 11 or fmt == 12 or fmt == 13 or fmt == 14 or fmt == 15 or fmt == 16 or fmt == 17 or fmt == 18 or fmt == 20
+    return 8
+  end
+  if fmt == 49 or fmt == 50 or fmt == 51 or fmt == 52 or fmt == 54 or fmt == 55 or fmt == 56 or fmt == 57 or fmt == 58 or fmt == 59 or fmt == 85 or fmt == 86
+    return 2
+  end
+  if fmt == 61 or fmt == 62 or fmt == 63 or fmt == 64 or fmt == 65
+    return 1
+  end
+  return 4
+end
+
+def d3d12_resource_byte_size(dim: U32, width: U64, height: U32, depth_or_array: U16, dxgi_fmt: U32) -> Usize
+  w: U64 = width
+  if w < 1.to_u64
+    w = 1.to_u64
+  end
+  if dim == 1
+    return w.to_usize
+  end
+  h: U64 = height.to_u64
+  if h < 1.to_u64
+    h = 1.to_u64
+  end
+  d: U64 = depth_or_array.to_u64
+  if d < 1.to_u64
+    d = 1.to_u64
+  end
+  bpp: U64 = d3d12_bytes_per_pixel(dxgi_fmt).to_u64
+  return (w * h * d * bpp).to_usize
+end
+
+def d3d12_align_up_u64(val: U64, align: U64) -> U64
+  if align <= 1.to_u64
+    return val
+  end
+  mask: U64 = align - 1.to_u64
+  return (val + mask) & (0.to_u64 - align)
+end
+
+@[repr(C)]
+struct D3d12CustomHeapProps
+  heap_type: U32
+  cpu_page_property: U32
+  memory_pool: U32
+  creation_node_mask: U32
+  visible_node_mask: U32
+end
+
+# Derives D3D12_HEAP_PROPERTIES for ID3D12Device::GetCustomHeapProperties.
+# heap_type: 1=DEFAULT, 2=UPLOAD, 3=READBACK, 4=CUSTOM.
+def d3d12_custom_heap_properties(heap_type: U32) -> D3d12CustomHeapProps
+  cpu_prop: U32 = 1 # NOT_AVAILABLE
+  if heap_type == 2
+    cpu_prop = 2 # WRITE_COMBINE
+  elsif heap_type == 3
+    cpu_prop = 3 # WRITE_BACK
+  end
+  pool: U32 = 1 # L0
+  if heap_type == 1
+    pool = 2 # L1
+  end
+  return D3d12CustomHeapProps.new(4, cpu_prop, pool, 1, 1)
+end
+
+@[repr(C)]
+struct D3d12FootprintStep
+  offset: U64
+  width: U32
+  height: U32
+  depth: U32
+  row_pitch: U32
+  num_rows: U32
+  pad0: U32
+  row_size_bytes: U64
+  next_offset: U64
+end
+
+# Computes one subresource entry for ID3D12Device::GetCopyableFootprints
+# with D3D12 256-byte row-pitch and 512-byte placement alignment.
+def d3d12_copyable_footprint_step(
+  dim: U32,
+  width: U64,
+  height: U32,
+  depth_or_array: U16,
+  mip_levels: U16,
+  dxgi_fmt: U32,
+  sub: U32,
+  cur_off: U64
+) -> D3d12FootprintStep
+  mips: U32 = mip_levels.to_u32
+  if mips < 1
+    mips = 1
+  end
+  mip: U32 = sub % mips
+  sh31: U32 = mip
+  if sh31 > 31
+    sh31 = 31
+  end
+  sh15: U32 = mip
+  if sh15 > 15
+    sh15 = 15
+  end
+  w64: U64 = width >> sh31.to_u64
+  if w64 < 1.to_u64
+    w64 = 1.to_u64
+  end
+  w: U32 = w64.to_u32
+  h: U32 = height >> sh31
+  if h < 1
+    h = 1
+  end
+  d: U32 = 1
+  if dim == 4
+    d = depth_or_array.to_u32 >> sh15
+    if d < 1
+      d = 1
+    end
+  end
+  bpp: U64 = d3d12_bytes_per_pixel(dxgi_fmt).to_u64
+  unaligned_row: U64 = w.to_u64 * bpp
+  row_pitch_u64: U64 = d3d12_align_up_u64(unaligned_row, 256.to_u64)
+  row_pitch: U32 = row_pitch_u64.to_u32
+  sub_bytes: U64 = row_pitch_u64 * h.to_u64 * d.to_u64
+  next_off: U64 = d3d12_align_up_u64(cur_off + sub_bytes, 512.to_u64)
+  return D3d12FootprintStep.new(cur_off, w, h, d, row_pitch, h, 0, unaligned_row, next_off)
+end

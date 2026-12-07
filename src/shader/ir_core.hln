@@ -1,0 +1,311 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright (c) 2026 buntatoes
+#
+# Shader IR descriptor set binding layout, stage mapping, system-value / SV_*
+# builtin classification, IO type selection, and side-effect classification
+# in freestanding H (no GC, no libc).
+
+# Flat Vulkan descriptor set 0 binding layout bases:
+# - VS/CS: b# 0..15, t# 16..143, s# 144..159, u# 160..223, counter 224+
+# - PS:    offset by +256
+# - GS:    offset by +512
+const bind_cbuffer: U32 = 0
+const bind_srv: U32 = 16
+const bind_sampler: U32 = 144
+const bind_uav: U32 = 160
+const bind_uav_counter: U32 = 224
+const bind_fragment_offset: U32 = 256
+const bind_geometry_offset: U32 = 512
+
+# ShaderStage ordinals: 0=vertex, 1=geometry, 2=fragment, 3=compute.
+def ir_binding_stage_offset(stage: U32) -> U32
+  if stage == 2
+    return bind_fragment_offset
+  elsif stage == 1
+    return bind_geometry_offset
+  end
+  return 0
+end
+
+# DescriptorKind ordinals:
+# 0=uniform_buffer, 1..6=sampled_images/texel_buf, 7=sampler,
+# 8=storage_buffer_ro, 9..13=uav/storage_rw, 14=uav_counter.
+def ir_binding_for(stage: U32, kind: U32, slot: U32) -> U32
+  base: U32 = ir_binding_stage_offset(stage)
+  if kind == 0
+    return base + bind_cbuffer + slot
+  elsif (kind >= 1 and kind <= 6) or kind == 8
+    return base + bind_srv + slot
+  elsif kind == 7
+    return base + bind_sampler + slot
+  elsif kind >= 9 and kind <= 13
+    return base + bind_uav + slot
+  elsif kind == 14
+    return base + bind_uav_counter + slot
+  end
+  return base + bind_srv + slot
+end
+
+# Maps DXBC ProgramType (0=pixel, 1=vertex, 2=geometry, 5=compute) to
+# IR ShaderStage ordinal (0=vertex, 1=geometry, 2=fragment, 3=compute), or -1 if unsupported.
+def ir_map_stage(dxbc_program_type: U32) -> I32
+  if dxbc_program_type == 1
+    return 0
+  elsif dxbc_program_type == 2
+    return 1
+  elsif dxbc_program_type == 0
+    return 2
+  elsif dxbc_program_type == 5
+    return 3
+  end
+  return -1
+end
+
+def ascii_lower(ch: U8) -> U8
+  if ch >= 65.to_u8 and ch <= 90.to_u8
+    return (ch.to_u32 + 32).to_u8
+  end
+  return ch
+end
+
+# Case-insensitive exact match against a fixed lowercase ASCII pattern via FNV-1a + length.
+# Uses two-step check (exact length + case-insensitive hash) plus prefix/suffix byte checks
+# to avoid any collision risk while staying zero-allocation in freestanding H.
+def sem_ci_hash(ptr: Ptr[U8], len: Usize) -> U64
+  h: U64 = 0xCBF29CE484222325
+  i: Usize = 0
+  while i < len
+    b: U64 = ascii_lower(ptr[i]).to_u64
+    h = (h ^ b) * 0x100000001B3
+    i = i + 1
+  end
+  return h
+end
+
+def sem_is_sv_prefix(ptr: Ptr[U8], len: Usize) -> Bool
+  if len < 4
+    return false
+  end
+  return ascii_lower(ptr[0]) == 115.to_u8 and ascii_lower(ptr[1]) == 118.to_u8 and ptr[2] == 95.to_u8
+end
+
+def sem_match_sv_position(ptr: Ptr[U8], len: Usize) -> Bool
+  if len != 11 or !sem_is_sv_prefix(ptr, len)
+    return false
+  end
+  # "sv_position"
+  return ascii_lower(ptr[3]) == 112.to_u8 and ascii_lower(ptr[4]) == 111.to_u8 and ascii_lower(ptr[5]) == 115.to_u8 and ascii_lower(ptr[6]) == 105.to_u8 and ascii_lower(ptr[7]) == 116.to_u8 and ascii_lower(ptr[8]) == 105.to_u8 and ascii_lower(ptr[9]) == 111.to_u8 and ascii_lower(ptr[10]) == 110.to_u8
+end
+
+def sem_match_sv_target(ptr: Ptr[U8], len: Usize) -> Bool
+  if len != 9 or !sem_is_sv_prefix(ptr, len)
+    return false
+  end
+  # "sv_target"
+  return ascii_lower(ptr[3]) == 116.to_u8 and ascii_lower(ptr[4]) == 97.to_u8 and ascii_lower(ptr[5]) == 114.to_u8 and ascii_lower(ptr[6]) == 103.to_u8 and ascii_lower(ptr[7]) == 101.to_u8 and ascii_lower(ptr[8]) == 116.to_u8
+end
+
+def sem_match_sv_depth(ptr: Ptr[U8], len: Usize) -> Bool
+  if len != 8 or !sem_is_sv_prefix(ptr, len)
+    return false
+  end
+  # "sv_depth"
+  return ascii_lower(ptr[3]) == 100.to_u8 and ascii_lower(ptr[4]) == 101.to_u8 and ascii_lower(ptr[5]) == 112.to_u8 and ascii_lower(ptr[6]) == 116.to_u8 and ascii_lower(ptr[7]) == 104.to_u8
+end
+
+def sem_match_sv_isfrontface(ptr: Ptr[U8], len: Usize) -> Bool
+  if len != 14 or !sem_is_sv_prefix(ptr, len)
+    return false
+  end
+  # "sv_isfrontface"
+  a: Bool = ascii_lower(ptr[3]) == 105.to_u8 and ascii_lower(ptr[4]) == 115.to_u8 and ascii_lower(ptr[5]) == 102.to_u8 and ascii_lower(ptr[6]) == 114.to_u8 and ascii_lower(ptr[7]) == 111.to_u8 and ascii_lower(ptr[8]) == 110.to_u8
+  b: Bool = ascii_lower(ptr[9]) == 116.to_u8 and ascii_lower(ptr[10]) == 102.to_u8 and ascii_lower(ptr[11]) == 97.to_u8 and ascii_lower(ptr[12]) == 99.to_u8 and ascii_lower(ptr[13]) == 101.to_u8
+  return a and b
+end
+
+def sem_match_sv_vertexid(ptr: Ptr[U8], len: Usize) -> Bool
+  if len != 11 or !sem_is_sv_prefix(ptr, len)
+    return false
+  end
+  # "sv_vertexid"
+  return ascii_lower(ptr[3]) == 118.to_u8 and ascii_lower(ptr[4]) == 101.to_u8 and ascii_lower(ptr[5]) == 114.to_u8 and ascii_lower(ptr[6]) == 116.to_u8 and ascii_lower(ptr[7]) == 101.to_u8 and ascii_lower(ptr[8]) == 120.to_u8 and ascii_lower(ptr[9]) == 105.to_u8 and ascii_lower(ptr[10]) == 100.to_u8
+end
+
+def sem_match_sv_instanceid(ptr: Ptr[U8], len: Usize) -> Bool
+  if len != 13 or !sem_is_sv_prefix(ptr, len)
+    return false
+  end
+  # "sv_instanceid"
+  a: Bool = ascii_lower(ptr[3]) == 105.to_u8 and ascii_lower(ptr[4]) == 110.to_u8 and ascii_lower(ptr[5]) == 115.to_u8 and ascii_lower(ptr[6]) == 116.to_u8 and ascii_lower(ptr[7]) == 97.to_u8
+  b: Bool = ascii_lower(ptr[8]) == 110.to_u8 and ascii_lower(ptr[9]) == 99.to_u8 and ascii_lower(ptr[10]) == 101.to_u8 and ascii_lower(ptr[11]) == 105.to_u8 and ascii_lower(ptr[12]) == 100.to_u8
+  return a and b
+end
+
+def sem_match_sv_primitiveid(ptr: Ptr[U8], len: Usize) -> Bool
+  if len != 14 or !sem_is_sv_prefix(ptr, len)
+    return false
+  end
+  # "sv_primitiveid"
+  a: Bool = ascii_lower(ptr[3]) == 112.to_u8 and ascii_lower(ptr[4]) == 114.to_u8 and ascii_lower(ptr[5]) == 105.to_u8 and ascii_lower(ptr[6]) == 109.to_u8 and ascii_lower(ptr[7]) == 105.to_u8 and ascii_lower(ptr[8]) == 116.to_u8
+  b: Bool = ascii_lower(ptr[9]) == 105.to_u8 and ascii_lower(ptr[10]) == 118.to_u8 and ascii_lower(ptr[11]) == 101.to_u8 and ascii_lower(ptr[12]) == 105.to_u8 and ascii_lower(ptr[13]) == 100.to_u8
+  return a and b
+end
+
+def sem_match_sv_rt_array_index(ptr: Ptr[U8], len: Usize) -> Bool
+  if len != 25 or !sem_is_sv_prefix(ptr, len)
+    return false
+  end
+  # "sv_rendertargetarrayindex"
+  a: Bool = ascii_lower(ptr[3]) == 114.to_u8 and ascii_lower(ptr[4]) == 101.to_u8 and ascii_lower(ptr[5]) == 110.to_u8 and ascii_lower(ptr[6]) == 100.to_u8 and ascii_lower(ptr[7]) == 101.to_u8 and ascii_lower(ptr[8]) == 114.to_u8
+  b: Bool = ascii_lower(ptr[9]) == 116.to_u8 and ascii_lower(ptr[10]) == 97.to_u8 and ascii_lower(ptr[11]) == 114.to_u8 and ascii_lower(ptr[12]) == 103.to_u8 and ascii_lower(ptr[13]) == 101.to_u8 and ascii_lower(ptr[14]) == 116.to_u8
+  c: Bool = ascii_lower(ptr[15]) == 97.to_u8 and ascii_lower(ptr[16]) == 114.to_u8 and ascii_lower(ptr[17]) == 114.to_u8 and ascii_lower(ptr[18]) == 97.to_u8 and ascii_lower(ptr[19]) == 121.to_u8
+  d: Bool = ascii_lower(ptr[20]) == 105.to_u8 and ascii_lower(ptr[21]) == 110.to_u8 and ascii_lower(ptr[22]) == 100.to_u8 and ascii_lower(ptr[23]) == 101.to_u8 and ascii_lower(ptr[24]) == 120.to_u8
+  return a and b and c and d
+end
+
+def sem_match_sv_gsinstanceid(ptr: Ptr[U8], len: Usize) -> Bool
+  if len != 15 or !sem_is_sv_prefix(ptr, len)
+    return false
+  end
+  # "sv_gsinstanceid"
+  a: Bool = ascii_lower(ptr[3]) == 103.to_u8 and ascii_lower(ptr[4]) == 115.to_u8 and ascii_lower(ptr[5]) == 105.to_u8 and ascii_lower(ptr[6]) == 110.to_u8 and ascii_lower(ptr[7]) == 115.to_u8 and ascii_lower(ptr[8]) == 116.to_u8
+  b: Bool = ascii_lower(ptr[9]) == 97.to_u8 and ascii_lower(ptr[10]) == 110.to_u8 and ascii_lower(ptr[11]) == 99.to_u8 and ascii_lower(ptr[12]) == 101.to_u8 and ascii_lower(ptr[13]) == 105.to_u8 and ascii_lower(ptr[14]) == 100.to_u8
+  return a and b
+end
+
+# Builtin ordinals matching ir.Builtin:
+# 0=none, 1=position, 2=frag_coord, 3=frag_color, 4=frag_depth, 5=front_facing,
+# 6=vertex_id, 7=instance_id, 8=global_invocation_id, 9=workgroup_id,
+# 10=local_invocation_id, 11=local_invocation_index, 12=primitive_id,
+# 13=sample_mask, 14=layer, 15=gs_invocation_id.
+# stage: 0=vertex, 1=geometry, 2=fragment, 3=compute.
+# dir: 0=input, 1=output.
+def ir_map_builtin(stage: U32, dir: U32, sv_type: U32, sem_ptr: Ptr[U8], sem_len: Usize) -> U32
+  if sv_type == 1
+    # position
+    if stage == 2 and dir == 0
+      return 2
+    end
+    if (stage == 0 and dir == 1) or stage == 1
+      return 1
+    end
+    return 0
+  elsif sv_type == 64
+    # target
+    if stage == 2 and dir == 1
+      return 3
+    end
+    return 0
+  elsif sv_type == 65
+    # depth
+    if stage == 2 and dir == 1
+      return 4
+    end
+    return 0
+  elsif sv_type == 9
+    # is_front_face
+    if stage == 2 and dir == 0
+      return 5
+    end
+    return 0
+  elsif sv_type == 6
+    # vertex_id
+    if stage == 0 and dir == 0
+      return 6
+    end
+    return 0
+  elsif sv_type == 8
+    # instance_id
+    if stage == 0 and dir == 0
+      return 7
+    end
+    return 0
+  elsif sv_type == 7
+    # primitive_id
+    return 12
+  elsif sv_type == 4
+    # render_target_array_index
+    if (stage == 0 and dir == 1) or stage == 1 or (stage == 2 and dir == 0)
+      return 14
+    end
+    return 0
+  end
+
+  if sem_match_sv_position(sem_ptr, sem_len)
+    if stage == 2 and dir == 0
+      return 2
+    end
+    if (stage == 0 and dir == 1) or stage == 1
+      return 1
+    end
+    return 0
+  end
+  if sem_match_sv_target(sem_ptr, sem_len)
+    if stage == 2 and dir == 1
+      return 3
+    end
+    return 0
+  end
+  if sem_match_sv_depth(sem_ptr, sem_len)
+    if stage == 2 and dir == 1
+      return 4
+    end
+    return 0
+  end
+  if sem_match_sv_isfrontface(sem_ptr, sem_len)
+    if stage == 2 and dir == 0
+      return 5
+    end
+    return 0
+  end
+  if sem_match_sv_vertexid(sem_ptr, sem_len)
+    if stage == 0 and dir == 0
+      return 6
+    end
+    return 0
+  end
+  if sem_match_sv_instanceid(sem_ptr, sem_len)
+    if stage == 0 and dir == 0
+      return 7
+    end
+    return 0
+  end
+  if sem_match_sv_primitiveid(sem_ptr, sem_len)
+    return 12
+  end
+  if sem_match_sv_rt_array_index(sem_ptr, sem_len)
+    if (stage == 0 and dir == 1) or stage == 1 or (stage == 2 and dir == 0)
+      return 14
+    end
+    return 0
+  end
+  if sem_match_sv_gsinstanceid(sem_ptr, sem_len)
+    if stage == 1 and dir == 0
+      return 15
+    end
+    return 0
+  end
+  return 0
+end
+
+# Maps (DXBC RegisterComponentType, IR Builtin ordinal) to compact IO type tag:
+# 0=u32, 1=i32, 2=bool, 3=f32, 4=vec3u, 5=vec4u, 6=vec4i, 7=vec4f.
+def ir_map_io_type_tag(comp_type: U32, builtin: U32) -> U32
+  if builtin == 6 or builtin == 7 or builtin == 11 or builtin == 12 or builtin == 13
+    return 0
+  elsif builtin == 14 or builtin == 15
+    return 1
+  elsif builtin == 5
+    return 2
+  elsif builtin == 4
+    return 3
+  elsif builtin == 8 or builtin == 9 or builtin == 10
+    return 4
+  end
+  if comp_type == 1
+    return 5
+  elsif comp_type == 2
+    return 6
+  end
+  return 7
+end

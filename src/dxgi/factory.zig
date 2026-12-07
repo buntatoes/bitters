@@ -12,6 +12,7 @@ const vk_vendor = @import("../vk/vendor.zig");
 const dxgi = @import("types.zig");
 const adapter_mod = @import("adapter.zig");
 const swapchain_mod = @import("swapchain.zig");
+const adapter_h = @import("adapter_core_h");
 
 const win_cc = abi.win_cc;
 const HResult = abi.HResult;
@@ -129,9 +130,7 @@ fn isEnvFlagEnabled(name: [*:0]const u8) bool {
 
 /// Returns true if an adapter with `vendor_id` should be hidden by VODKA_HIDE_NVIDIA_GPU / VODKA_HIDE_AMD_GPU.
 pub fn shouldHideAdapterVendor(vendor_id: u32, hide_nvidia: bool, hide_amd: bool) bool {
-    if (hide_nvidia and vendor_id == vk_vendor.NVIDIA) return true;
-    if (hide_amd and vendor_id == vk_vendor.AMD) return true;
-    return false;
+    return adapter_h.F_dxgi_should_hide_vendor(vendor_id, hide_nvidia, hide_amd);
 }
 
 pub const FactoryState = struct {

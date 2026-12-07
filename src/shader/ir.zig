@@ -6,6 +6,7 @@
 
 const std = @import("std");
 const dxbc = @import("dxbc.zig");
+const ir_h = @import("ir_core_h");
 
 pub const ValueId = u32;
 pub const BlockId = u32;
@@ -127,28 +128,11 @@ pub const BindingBase = struct {
     pub const geometry_offset: u32 = 512;
 
     pub fn stageOffset(stage: ShaderStage) u32 {
-        return switch (stage) {
-            .fragment => fragment_offset,
-            .geometry => geometry_offset,
-            else => 0,
-        };
+        return ir_h.F_ir_binding_stage_offset(@intFromEnum(stage));
     }
 
     pub fn bindingFor(stage: ShaderStage, kind: DescriptorKind, slot: u32) u32 {
-        return stageOffset(stage) + switch (kind) {
-            .uniform_buffer => cbuffer + slot,
-            .sampled_image_2d,
-            .sampled_image_3d,
-            .sampled_image_cube,
-            .sampled_image_2d_array,
-            .sampled_image_cube_array,
-            .uniform_texel_buffer,
-            .storage_buffer_ro,
-            => srv + slot,
-            .sampler => sampler + slot,
-            .storage_buffer_rw, .storage_image_2d, .storage_image_2d_array, .storage_image_3d, .storage_texel_buffer => uav + slot,
-            .uav_counter => uav_counter + slot,
-        };
+        return ir_h.F_ir_binding_for(@intFromEnum(stage), @intFromEnum(kind), slot);
     }
 };
 
@@ -459,59 +443,27 @@ pub const LowerError = error{
 };
 
 fn mapStage(pt: dxbc.ProgramType) LowerError!ShaderStage {
-    return switch (pt) {
-        .vertex => .vertex,
-        .geometry => .geometry,
-        .pixel => .fragment,
-        .compute => .compute,
-        else => error.UnsupportedStage,
-    };
+    const mapped = ir_h.F_ir_map_stage(@intFromEnum(pt));
+    if (mapped < 0) return error.UnsupportedStage;
+    return @enumFromInt(@as(u32, @intCast(mapped)));
 }
 
 fn mapBuiltin(stage: ShaderStage, dir: IoDirection, sv: dxbc.SystemValueType, sem: []const u8) Builtin {
-    switch (sv) {
-        .position => {
-            if (stage == .fragment and dir == .input) return .frag_coord;
-            if ((stage == .vertex and dir == .output) or stage == .geometry) return .position;
-            return .none;
-        },
-        .target => return if (stage == .fragment and dir == .output) .frag_color else .none,
-        .depth => return if (stage == .fragment and dir == .output) .frag_depth else .none,
-        .is_front_face => return if (stage == .fragment and dir == .input) .front_facing else .none,
-        .vertex_id => return if (stage == .vertex and dir == .input) .vertex_id else .none,
-        .instance_id => return if (stage == .vertex and dir == .input) .instance_id else .none,
-        .primitive_id => return .primitive_id,
-        .render_target_array_index => return if ((stage == .vertex and dir == .output) or stage == .geometry or (stage == .fragment and dir == .input)) .layer else .none,
-        else => {},
-    }
-    if (std.ascii.eqlIgnoreCase(sem, "SV_Position")) {
-        if (stage == .fragment and dir == .input) return .frag_coord;
-        if ((stage == .vertex and dir == .output) or stage == .geometry) return .position;
-        return .none;
-    }
-    if (std.ascii.eqlIgnoreCase(sem, "SV_Target")) return if (stage == .fragment and dir == .output) .frag_color else .none;
-    if (std.ascii.eqlIgnoreCase(sem, "SV_Depth")) return if (stage == .fragment and dir == .output) .frag_depth else .none;
-    if (std.ascii.eqlIgnoreCase(sem, "SV_IsFrontFace")) return if (stage == .fragment and dir == .input) .front_facing else .none;
-    if (std.ascii.eqlIgnoreCase(sem, "SV_VertexID")) return if (stage == .vertex and dir == .input) .vertex_id else .none;
-    if (std.ascii.eqlIgnoreCase(sem, "SV_InstanceID")) return if (stage == .vertex and dir == .input) .instance_id else .none;
-    if (std.ascii.eqlIgnoreCase(sem, "SV_PrimitiveID")) return .primitive_id;
-    if (std.ascii.eqlIgnoreCase(sem, "SV_RenderTargetArrayIndex")) return if ((stage == .vertex and dir == .output) or stage == .geometry or (stage == .fragment and dir == .input)) .layer else .none;
-    if (std.ascii.eqlIgnoreCase(sem, "SV_GSInstanceID")) return if (stage == .geometry and dir == .input) .gs_invocation_id else .none;
-    return .none;
+    const sp: [*c]u8 = if (sem.len == 0) null else @constCast(sem.ptr);
+    const b = ir_h.F_ir_map_builtin(@intFromEnum(stage), @intFromEnum(dir), @intFromEnum(sv), sp, sem.len);
+    return @enumFromInt(b);
 }
 
 fn mapIoType(comp: dxbc.RegisterComponentType, builtin: Builtin) Type {
-    return switch (builtin) {
-        .vertex_id, .instance_id, .local_invocation_index, .primitive_id, .sample_mask => Type.u32_ty,
-        .layer, .gs_invocation_id => Type.i32_ty,
-        .front_facing => Type.bool_ty,
-        .frag_depth => Type.f32_ty,
-        .global_invocation_id, .workgroup_id, .local_invocation_id => Type.vec3u,
-        else => switch (comp) {
-            .uint32 => Type.vec4u,
-            .sint32 => Type.vec4i,
-            else => Type.vec4f,
-        },
+    return switch (ir_h.F_ir_map_io_type_tag(@intFromEnum(comp), @intFromEnum(builtin))) {
+        0 => Type.u32_ty,
+        1 => Type.i32_ty,
+        2 => Type.bool_ty,
+        3 => Type.f32_ty,
+        4 => Type.vec3u,
+        5 => Type.vec4u,
+        6 => Type.vec4i,
+        else => Type.vec4f,
     };
 }
 

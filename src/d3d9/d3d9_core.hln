@@ -395,3 +395,116 @@ def d3d9_fvf_build_elements(fvf: U32, out_elems: Ptr[D3d9FvfElement]) -> U32
   end
   return count
 end
+
+# Scans a Direct3D 9 DXSO bytecode token stream for the terminating 0xFFFF token,
+# skipping embedded comment payloads (opcode 0xFFFE, payload word count in bits 16..30).
+def d3d9_scan_dxso_word_count(func_ptr: Ptr[U32]) -> Usize
+  i: Usize = 1
+  max_words: Usize = 65536
+  while i < max_words
+    w: U32 = func_ptr[i]
+    op: U32 = w & 0xFFFF
+    if op == 0xFFFF
+      return i + 1
+    end
+    if op == 0xFFFE
+      skip: Usize = ((w >> 16) & 0x7FFF).to_usize
+      i = i + skip
+    end
+    i = i + 1
+  end
+  return 0
+end
+
+# Maps D3DPRIMITIVETYPE (1=POINTLIST..6=TRIANGLEFAN) and primitive count to vertex count.
+def d3d9_prim_count_to_vertex_count(prim: U32, prim_count: U32) -> U32
+  if prim == 1
+    return prim_count
+  elsif prim == 2
+    return prim_count * 2
+  elsif prim == 3
+    return prim_count + 1
+  elsif prim == 4
+    return prim_count * 3
+  elsif prim == 5 or prim == 6
+    return prim_count + 2
+  end
+  return prim_count * 3
+end
+
+# Maps D3DPRIMITIVETYPE to D3D_PRIMITIVE_TOPOLOGY (1=POINTLIST..5=TRIANGLESTRIP).
+def d3d9_topology_to_d3d11(prim: U32) -> U32
+  if prim == 1
+    return 1
+  elsif prim == 2
+    return 2
+  elsif prim == 3
+    return 3
+  elsif prim == 5
+    return 5
+  end
+  return 4
+end
+
+# Maps D3DBLEND (1..10) to D3D11_BLEND, defaulting to ONE (2).
+def d3d9_blend_to_d3d11(b: U32) -> U32
+  if b >= 1 and b <= 10
+    return b
+  end
+  return 2
+end
+
+# Maps D3DCULL (1=NONE, 2=CW->FRONT, 3=CCW->BACK) to D3D11_CULL_MODE.
+def d3d9_cull_to_d3d11(c: U32) -> U32
+  if c >= 1 and c <= 3
+    return c
+  end
+  return 1
+end
+
+# Maps D3DTEXTUREADDRESS (1=WRAP..4=BORDER) to D3D11_TEXTURE_ADDRESS_MODE.
+def d3d9_addr_to_d3d11(a: U32) -> U32
+  if a >= 1 and a <= 4
+    return a
+  end
+  return 1
+end
+
+# Copies a bounded ASCII string into a zero-terminated destination buffer.
+def d3d9_copy_ascii_z(dst: Ptr[U8], dst_cap: Usize, src: Ptr[U8], src_len: Usize) -> Void
+  z: Usize = 0
+  while z < dst_cap
+    dst[z] = 0.to_u8
+    z = z + 1
+  end
+  if dst_cap <= 1
+    return
+  end
+  limit: Usize = dst_cap - 1
+  if src_len < limit
+    limit = src_len
+  end
+  i: Usize = 0
+  while i < limit
+    ch: U8 = src[i]
+    if ch == 0.to_u8
+      return
+    end
+    dst[i] = ch
+    i = i + 1
+  end
+end
+
+# Computes Direct3D 8 surface byte size from D3D9 surface dimensions and format.
+def d3d8_surface_byte_size(width: U32, height: U32, d3d9_fmt: U32) -> U32
+  bpp: U32 = d3d9_format_bpp(d3d9_fmt)
+  return width * height * bpp
+end
+
+# Clamps Direct3D 8 maximum texture dimension to the D3D8 4096 capability limit.
+def d3d8_clamp_max_tex_dim(v: U32) -> U32
+  if v > 4096
+    return 4096
+  end
+  return v
+end

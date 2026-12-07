@@ -7,6 +7,7 @@ const std = @import("std");
 const vk = @import("../vk/types.zig");
 const fmt_h = @import("format_core_h");
 const sc_h = @import("swapchain_core_h");
+const adapter_h = @import("adapter_core_h");
 
 pub const LUID = extern struct {
     LowPart: u32 = 0,
@@ -301,14 +302,10 @@ pub fn supportsTypedUav(fmt: DXGI_FORMAT) bool {
     return fmt_h.F_dxgi_supports_typed_uav(@intFromEnum(fmt));
 }
 
-/// Copies an ASCII/UTF-8 string into a UTF-16LE fixed Windows descriptor buffer.
+/// Copies an ASCII/UTF-8 string into a UTF-16LE fixed Windows descriptor buffer via native H (`adapter_core.hln`).
 pub fn copyAsciiToUtf16(comptime N: usize, dst: *[N]u16, src: []const u8) void {
-    @memset(dst, 0);
-    const len = @min(src.len, N - 1);
-    for (0..len) |i| {
-        if (src[i] == 0) break;
-        dst[i] = src[i];
-    }
+    const src_ptr: [*c]u8 = if (src.len == 0) null else @constCast(src.ptr);
+    adapter_h.F_dxgi_copy_ascii_to_utf16(dst, N, src_ptr, src.len);
 }
 
 test "DXGI format mapping and UTF-16 descriptor helper" {

@@ -11,6 +11,7 @@ const vk = @import("../vk/types.zig");
 const d3d = @import("types.zig");
 const trace = @import("trace.zig");
 const state_h = @import("state_core_h");
+const res_h = @import("resources_core_h");
 
 const win_cc = abi.win_cc;
 const HResult = abi.HResult;
@@ -537,11 +538,12 @@ pub const Texture2D = extern struct {
 
     /// Computes byte offset and surface layout for D3D11 subresource index `sub = array_slice * MipLevels + mip`.
     pub fn subresourceInfo(self: *const Texture2D, sub: u32) ?SubresourceInfo {
+        const idx = res_h.F_d3d11_decompose_subresource(sub, self.desc.MipLevels, self.desc.ArraySize);
+        if (!idx.valid) return null;
         const mips = @max(self.desc.MipLevels, 1);
         const slices = @max(self.desc.ArraySize, 1);
-        const mip = sub % mips;
-        const slice_i = sub / mips;
-        if (slice_i >= slices) return null;
+        const mip = idx.mip;
+        const slice_i = idx.array_slice;
         if (sub == 0) {
             const l0 = d3d.formatRowPitchAndRows(self.desc.Format, self.desc.Width, self.desc.Height);
             const sz = @max(l0.row_pitch * l0.row_count, 1);
@@ -974,89 +976,81 @@ pub const View = extern struct {
 
         switch (self.kind) {
             .srv => {
-                if (self.srv_desc.Format == .UNKNOWN) self.srv_desc.Format = res_fmt;
-                switch (self.srv_desc.ViewDimension) {
-                    2, 4, 8, 9 => { // TEXTURE1D, TEXTURE2D, TEXTURE3D, TEXTURECUBE
-                        if (self.srv_desc.u1 == 0xFFFF_FFFF) {
-                            self.srv_desc.u1 = @max(res_mips -| self.srv_desc.u0, 1);
-                        }
-                    },
-                    3, 5 => { // TEXTURE1DARRAY, TEXTURE2DARRAY
-                        if (self.srv_desc.u1 == 0xFFFF_FFFF) {
-                            self.srv_desc.u1 = @max(res_mips -| self.srv_desc.u0, 1);
-                        }
-                        if (self.srv_desc.u3 == 0xFFFF_FFFF) {
-                            self.srv_desc.u3 = @max(res_slices -| self.srv_desc.u2, 1);
-                        }
-                    },
-                    7 => { // TEXTURE2DMSARRAY
-                        if (self.srv_desc.u1 == 0xFFFF_FFFF) {
-                            self.srv_desc.u1 = @max(res_slices -| self.srv_desc.u0, 1);
-                        }
-                    },
-                    10 => { // TEXTURECUBEARRAY
-                        if (self.srv_desc.u1 == 0xFFFF_FFFF) {
-                            self.srv_desc.u1 = @max(res_mips -| self.srv_desc.u0, 1);
-                        }
-                        if (self.srv_desc.u3 == 0xFFFF_FFFF) {
-                            self.srv_desc.u3 = @max((res_slices -| self.srv_desc.u2) / 6, 1);
-                        }
-                    },
-                    else => {},
-                }
+                const n = res_h.F_d3d11_normalize_view_desc(
+                    @intFromEnum(self.kind),
+                    self.srv_desc.ViewDimension,
+                    @intFromEnum(self.srv_desc.Format),
+                    @intFromEnum(res_fmt),
+                    res_mips,
+                    res_slices,
+                    res_depth,
+                    self.srv_desc.u0,
+                    self.srv_desc.u1,
+                    self.srv_desc.u2,
+                    self.srv_desc.u3,
+                );
+                self.srv_desc.Format = @enumFromInt(n.format);
+                self.srv_desc.u0 = n.u0;
+                self.srv_desc.u1 = n.u1;
+                self.srv_desc.u2 = n.u2;
+                self.srv_desc.u3 = n.u3;
             },
             .rtv => {
-                if (self.rtv_desc.Format == .UNKNOWN) self.rtv_desc.Format = res_fmt;
-                switch (self.rtv_desc.ViewDimension) {
-                    3, 5 => { // TEXTURE1DARRAY, TEXTURE2DARRAY
-                        if (self.rtv_desc.u2 == 0xFFFF_FFFF) {
-                            self.rtv_desc.u2 = @max(res_slices -| self.rtv_desc.u1, 1);
-                        }
-                    },
-                    7 => { // TEXTURE2DMSARRAY
-                        if (self.rtv_desc.u1 == 0xFFFF_FFFF) {
-                            self.rtv_desc.u1 = @max(res_slices -| self.rtv_desc.u0, 1);
-                        }
-                    },
-                    8 => { // TEXTURE3D
-                        if (self.rtv_desc.u2 == 0xFFFF_FFFF) {
-                            self.rtv_desc.u2 = @max(mipDim(res_depth, self.rtv_desc.u0) -| self.rtv_desc.u1, 1);
-                        }
-                    },
-                    else => {},
-                }
+                const n = res_h.F_d3d11_normalize_view_desc(
+                    @intFromEnum(self.kind),
+                    self.rtv_desc.ViewDimension,
+                    @intFromEnum(self.rtv_desc.Format),
+                    @intFromEnum(res_fmt),
+                    res_mips,
+                    res_slices,
+                    res_depth,
+                    self.rtv_desc.u0,
+                    self.rtv_desc.u1,
+                    self.rtv_desc.u2,
+                    0,
+                );
+                self.rtv_desc.Format = @enumFromInt(n.format);
+                self.rtv_desc.u0 = n.u0;
+                self.rtv_desc.u1 = n.u1;
+                self.rtv_desc.u2 = n.u2;
             },
             .uav => {
-                if (self.uav_desc.Format == .UNKNOWN) self.uav_desc.Format = res_fmt;
-                switch (self.uav_desc.ViewDimension) {
-                    3, 5 => { // TEXTURE1DARRAY, TEXTURE2DARRAY
-                        if (self.uav_desc.u2 == 0xFFFF_FFFF) {
-                            self.uav_desc.u2 = @max(res_slices -| self.uav_desc.u1, 1);
-                        }
-                    },
-                    8 => { // TEXTURE3D
-                        if (self.uav_desc.u2 == 0xFFFF_FFFF) {
-                            self.uav_desc.u2 = @max(mipDim(res_depth, self.uav_desc.u0) -| self.uav_desc.u1, 1);
-                        }
-                    },
-                    else => {},
-                }
+                const n = res_h.F_d3d11_normalize_view_desc(
+                    @intFromEnum(self.kind),
+                    self.uav_desc.ViewDimension,
+                    @intFromEnum(self.uav_desc.Format),
+                    @intFromEnum(res_fmt),
+                    res_mips,
+                    res_slices,
+                    res_depth,
+                    self.uav_desc.u0,
+                    self.uav_desc.u1,
+                    self.uav_desc.u2,
+                    0,
+                );
+                self.uav_desc.Format = @enumFromInt(n.format);
+                self.uav_desc.u0 = n.u0;
+                self.uav_desc.u1 = n.u1;
+                self.uav_desc.u2 = n.u2;
             },
             .dsv => {
-                if (self.dsv_desc.Format == .UNKNOWN) self.dsv_desc.Format = res_fmt;
-                switch (self.dsv_desc.ViewDimension) {
-                    2, 4 => { // TEXTURE1DARRAY, TEXTURE2DARRAY
-                        if (self.dsv_desc.u2 == 0xFFFF_FFFF) {
-                            self.dsv_desc.u2 = @max(res_slices -| self.dsv_desc.u1, 1);
-                        }
-                    },
-                    6 => { // TEXTURE2DMSARRAY
-                        if (self.dsv_desc.u1 == 0xFFFF_FFFF) {
-                            self.dsv_desc.u1 = @max(res_slices -| self.dsv_desc.u0, 1);
-                        }
-                    },
-                    else => {},
-                }
+                const n = res_h.F_d3d11_normalize_view_desc(
+                    @intFromEnum(self.kind),
+                    self.dsv_desc.ViewDimension,
+                    @intFromEnum(self.dsv_desc.Format),
+                    @intFromEnum(res_fmt),
+                    res_mips,
+                    res_slices,
+                    res_depth,
+                    self.dsv_desc.u0,
+                    self.dsv_desc.u1,
+                    self.dsv_desc.u2,
+                    0,
+                );
+                self.dsv_desc.Format = @enumFromInt(n.format);
+                self.dsv_desc.u0 = n.u0;
+                self.dsv_desc.u1 = n.u1;
+                self.dsv_desc.u2 = n.u2;
             },
         }
     }
@@ -1438,12 +1432,10 @@ pub const StateObject = extern struct {
             for (0..n) |i| {
                 const e = arr[i];
                 const slot = @min(e.InputSlot, 15);
-                const off: u32 = if (e.AlignedByteOffset == d3d.D3D11_APPEND_ALIGNED_ELEMENT)
-                    slot_offsets[slot]
-                else
-                    e.AlignedByteOffset;
                 const elem_size = d3d.formatBytesPerPixel(e.Format);
-                slot_offsets[slot] = off + elem_size;
+                const off_res = res_h.F_d3d11_resolve_input_element_offset(e.AlignedByteOffset, slot_offsets[slot], elem_size);
+                const off: u32 = off_res.byte_offset;
+                slot_offsets[slot] = off_res.next_slot_cursor;
 
                 var loc: u32 = @intCast(i);
                 var matched = true;
@@ -1591,17 +1583,7 @@ pub const QueryObject = extern struct {
     }
 
     pub fn dataSizeForQuery(query_type: u32) u32 {
-        return switch (query_type) {
-            0 => 4, // D3D11_QUERY_EVENT (BOOL)
-            1 => 8, // D3D11_QUERY_OCCLUSION (UINT64)
-            2 => 8, // D3D11_QUERY_TIMESTAMP (UINT64)
-            3 => 16, // D3D11_QUERY_TIMESTAMP_DISJOINT (UINT64 Frequency + BOOL Disjoint + pad)
-            4 => 88, // D3D11_QUERY_PIPELINE_STATISTICS (11 * UINT64)
-            5 => 4, // D3D11_QUERY_OCCLUSION_PREDICATE (BOOL)
-            6, 7, 8, 9, 10 => 16, // D3D11_QUERY_SO_STATISTICS* (2 * UINT64)
-            11, 12, 13, 14, 15 => 4, // D3D11_QUERY_SO_OVERFLOW_PREDICATE* (BOOL)
-            else => 8,
-        };
+        return res_h.F_d3d11_query_data_size(query_type);
     }
 
     fn qi(self_raw: *anyopaque, _: *const abi.Guid, ppv: *?*anyopaque) callconv(win_cc) i32 {

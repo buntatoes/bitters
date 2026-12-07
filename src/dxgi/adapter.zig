@@ -10,6 +10,7 @@ const vk = @import("../vk/types.zig");
 const vk_loader = @import("../vk/loader.zig");
 const vk_vendor = @import("../vk/vendor.zig");
 const dxgi = @import("types.zig");
+const adapter_h = @import("adapter_core_h");
 
 const win_cc = abi.win_cc;
 const HResult = abi.HResult;
@@ -222,111 +223,40 @@ pub const Output = extern struct {
 
     fn getDisplayModeList(self_raw: *anyopaque, fmt: dxgi.DXGI_FORMAT, _: u32, num_modes: *u32, desc: ?[*]dxgi.DXGI_MODE_DESC) callconv(win_cc) i32 {
         const self = fromOpaque(self_raw);
-        const eff_fmt = if (fmt != .UNKNOWN) fmt else dxgi.DXGI_FORMAT.B8G8R8A8_UNORM;
-        var has_custom_hz = true;
-        for (standard_refresh_rates) |hz| {
-            if (hz == self.refresh_hz) {
-                has_custom_hz = false;
-                break;
-            }
-        }
-        var has_custom_res = true;
-        for (standard_resolutions) |r| {
-            if (r[0] == self.width and r[1] == self.height) {
-                has_custom_res = false;
-                break;
-            }
-        }
-        const max_w = if (self.width > 0) self.width else 1920;
-        const max_h = if (self.height > 0) self.height else 1080;
-
-        var avail: u32 = 0;
+        const out_ptr: [*c]adapter_h.T_DxgiModeDescRaw = if (desc) |arr| @ptrCast(arr) else null;
         const cap: u32 = if (desc != null) num_modes.* else 0;
-        var written: u32 = 0;
-
-        for (standard_resolutions) |r| {
-            if (r[0] > max_w or r[1] > max_h) continue;
-            for (standard_refresh_rates) |hz| {
-                if (desc) |arr| {
-                    if (written < cap) {
-                        arr[written] = .{
-                            .Width = r[0],
-                            .Height = r[1],
-                            .RefreshRate = .{ .Numerator = hz, .Denominator = 1 },
-                            .Format = eff_fmt,
-                            .ScanlineOrdering = .PROGRESSIVE,
-                            .Scaling = .UNSPECIFIED,
-                        };
-                        written += 1;
-                    }
-                }
-                avail += 1;
-            }
-            if (has_custom_hz) {
-                if (desc) |arr| {
-                    if (written < cap) {
-                        arr[written] = .{
-                            .Width = r[0],
-                            .Height = r[1],
-                            .RefreshRate = .{ .Numerator = self.refresh_hz, .Denominator = 1 },
-                            .Format = eff_fmt,
-                            .ScanlineOrdering = .PROGRESSIVE,
-                            .Scaling = .UNSPECIFIED,
-                        };
-                        written += 1;
-                    }
-                }
-                avail += 1;
-            }
-        }
-        if (has_custom_res) {
-            for (standard_refresh_rates) |hz| {
-                if (desc) |arr| {
-                    if (written < cap) {
-                        arr[written] = .{
-                            .Width = self.width,
-                            .Height = self.height,
-                            .RefreshRate = .{ .Numerator = hz, .Denominator = 1 },
-                            .Format = eff_fmt,
-                            .ScanlineOrdering = .PROGRESSIVE,
-                            .Scaling = .UNSPECIFIED,
-                        };
-                        written += 1;
-                    }
-                }
-                avail += 1;
-            }
-            if (has_custom_hz) {
-                if (desc) |arr| {
-                    if (written < cap) {
-                        arr[written] = .{
-                            .Width = self.width,
-                            .Height = self.height,
-                            .RefreshRate = .{ .Numerator = self.refresh_hz, .Denominator = 1 },
-                            .Format = eff_fmt,
-                            .ScanlineOrdering = .PROGRESSIVE,
-                            .Scaling = .UNSPECIFIED,
-                        };
-                        written += 1;
-                    }
-                }
-                avail += 1;
-            }
-        }
-
-        num_modes.* = if (desc != null) written else avail;
+        num_modes.* = adapter_h.F_dxgi_generate_display_modes(
+            self.width,
+            self.height,
+            self.refresh_hz,
+            @intFromEnum(fmt),
+            out_ptr,
+            desc != null,
+            cap,
+        );
         return HResult.S_OK;
     }
 
     fn findClosestMatchingMode(self_raw: *anyopaque, to_match: *const dxgi.DXGI_MODE_DESC, closest: *dxgi.DXGI_MODE_DESC, _: ?*anyopaque) callconv(win_cc) i32 {
         const self = fromOpaque(self_raw);
-        closest.* = to_match.*;
-        if (closest.Width == 0) closest.Width = self.width;
-        if (closest.Height == 0) closest.Height = self.height;
-        if (closest.RefreshRate.Numerator == 0) {
-            closest.RefreshRate = .{ .Numerator = self.refresh_hz, .Denominator = 1 };
-        }
-        if (closest.Format == .UNKNOWN) closest.Format = .B8G8R8A8_UNORM;
+        const req = adapter_h.T_DxgiModeDescRaw{
+            .width = to_match.Width,
+            .height = to_match.Height,
+            .refresh_num = to_match.RefreshRate.Numerator,
+            .refresh_den = to_match.RefreshRate.Denominator,
+            .format = @intFromEnum(to_match.Format),
+            .scanline_ordering = @intFromEnum(to_match.ScanlineOrdering),
+            .scaling = @intFromEnum(to_match.Scaling),
+        };
+        const r = adapter_h.F_dxgi_find_closest_mode(req, self.width, self.height, self.refresh_hz);
+        closest.* = .{
+            .Width = r.width,
+            .Height = r.height,
+            .RefreshRate = .{ .Numerator = r.refresh_num, .Denominator = r.refresh_den },
+            .Format = @enumFromInt(r.format),
+            .ScanlineOrdering = @enumFromInt(r.scanline_ordering),
+            .Scaling = @enumFromInt(r.scaling),
+        };
         return HResult.S_OK;
     }
 

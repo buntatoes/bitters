@@ -16,6 +16,7 @@ const res = @import("resources.zig");
 const executor = @import("executor.zig");
 const trace = @import("trace.zig");
 const game_fixes = @import("../game_fixes.zig");
+const res_h = @import("resources_core_h");
 
 const win_cc = abi.win_cc;
 const HResult = abi.HResult;
@@ -3096,26 +3097,17 @@ pub const Device = extern struct {
         return HResult.E_NOTIMPL;
     }
     fn formatSupportMask(fmt: dxgi.DXGI_FORMAT) u32 {
-        if (dxgi.toVkFormat(fmt) == .undefined) return 0;
-        // Base D3D11_FORMAT_SUPPORT bits 0..24 (including BACK_BUFFER_CAST) plus SHADER_GATHER_COMPARISON (bit 26).
-        // Add TYPED_UNORDERED_ACCESS_VIEW (bit 25 = 0x0200_0000) only for D3D11 UAV-capable formats.
-        var mask: u32 = 0x05FF_FFFF;
-        if (dxgi.supportsTypedUav(fmt)) {
-            mask |= 0x0200_0000;
-        }
-        return mask;
+        return res_h.F_d3d11_format_support_mask(dxgi.toVkFormat(fmt) != .undefined, dxgi.supportsTypedUav(fmt));
     }
     fn formatSupport2Mask(fmt: dxgi.DXGI_FORMAT) u32 {
-        if (dxgi.toVkFormat(fmt) == .undefined) return 0;
-        // D3D11_FORMAT_SUPPORT2: UAV atomic + typed load/store bits (0..7) apply only to UAV-capable formats.
-        return if (dxgi.supportsTypedUav(fmt)) 0x0000_07FF else 0x0000_0700;
+        return res_h.F_d3d11_format_support2_mask(dxgi.toVkFormat(fmt) != .undefined, dxgi.supportsTypedUav(fmt));
     }
     fn checkFormatSupport(_: *anyopaque, fmt: dxgi.DXGI_FORMAT, out: *u32) callconv(win_cc) i32 {
         out.* = formatSupportMask(fmt);
         return HResult.S_OK;
     }
     fn checkMsaa(_: *anyopaque, _: dxgi.DXGI_FORMAT, sample_count: u32, out: *u32) callconv(win_cc) i32 {
-        out.* = if (sample_count == 1 or sample_count == 2 or sample_count == 4) 1 else 0;
+        out.* = res_h.F_d3d11_msaa_quality_levels(sample_count);
         return HResult.S_OK;
     }
     fn checkCounterInfo(_: *anyopaque, _: ?*anyopaque) callconv(win_cc) void {}
@@ -3126,71 +3118,14 @@ pub const Device = extern struct {
         const ptr = data_raw orelse return HResult.E_INVALIDARG;
         if (data_size == 0) return HResult.E_INVALIDARG;
         const buf: [*]u8 = @ptrCast(ptr);
-
-        switch (feature) {
-            0 => { // D3D11_FEATURE_THREADING
-                if (data_size < 8) return HResult.E_INVALIDARG;
-                @memset(buf[0..data_size], 0);
-                std.mem.writeInt(u32, buf[0..4], 1, .little); // DriverConcurrentCreates = TRUE
-                std.mem.writeInt(u32, buf[4..8], 0, .little); // DriverCommandLists = FALSE
-                return HResult.S_OK;
-            },
-            2 => { // D3D11_FEATURE_FORMAT_SUPPORT (InFormat at 0, OutFormatSupport at 4)
-                if (data_size < 8) return HResult.E_INVALIDARG;
-                const in_fmt_raw = std.mem.readInt(u32, buf[0..4], .little);
-                const in_fmt: dxgi.DXGI_FORMAT = @enumFromInt(in_fmt_raw);
-                const sup: u32 = formatSupportMask(in_fmt);
-                std.mem.writeInt(u32, buf[4..8], sup, .little);
-                return HResult.S_OK;
-            },
-            3 => { // D3D11_FEATURE_FORMAT_SUPPORT2 (InFormat at 0, OutFormatSupport2 at 4)
-                if (data_size < 8) return HResult.E_INVALIDARG;
-                const in_fmt_raw = std.mem.readInt(u32, buf[0..4], .little);
-                const in_fmt: dxgi.DXGI_FORMAT = @enumFromInt(in_fmt_raw);
-                const sup2: u32 = formatSupport2Mask(in_fmt);
-                std.mem.writeInt(u32, buf[4..8], sup2, .little);
-                return HResult.S_OK;
-            },
-            4 => { // D3D11_FEATURE_D3D10_X_HARDWARE_OPTIONS
-                if (data_size < 4) return HResult.E_INVALIDARG;
-                @memset(buf[0..data_size], 0);
-                std.mem.writeInt(u32, buf[0..4], 1, .little); // ComputeShaders_Plus_RawAndStructuredBuffers_Via_Shader_4_x
-                return HResult.S_OK;
-            },
-            5 => { // D3D11_FEATURE_D3D11_OPTIONS (14 BOOLs = 56 bytes)
-                if (data_size < 56) return HResult.E_INVALIDARG;
-                @memset(buf[0..data_size], 0);
-                std.mem.writeInt(u32, buf[8..12], 1, .little); // DiscardAPIsSeenByDriver
-                std.mem.writeInt(u32, buf[12..16], 1, .little); // FlagsForUpdateAndCopySeenByDriver
-                std.mem.writeInt(u32, buf[16..20], 1, .little); // ClearView
-                std.mem.writeInt(u32, buf[20..24], 1, .little); // CopyWithOverlap
-                std.mem.writeInt(u32, buf[24..28], 1, .little); // ConstantBufferPartialUpdate
-                std.mem.writeInt(u32, buf[28..32], 1, .little); // ConstantBufferOffsetting
-                std.mem.writeInt(u32, buf[32..36], 1, .little); // MapNoOverwriteOnDynamicConstantBuffer
-                std.mem.writeInt(u32, buf[36..40], 1, .little); // MapNoOverwriteOnDynamicBufferSRV
-                return HResult.S_OK;
-            },
-            9 => { // D3D11_FEATURE_D3D9_SHADOW_SUPPORT
-                if (data_size < 4) return HResult.E_INVALIDARG;
-                @memset(buf[0..data_size], 0);
-                std.mem.writeInt(u32, buf[0..4], 1, .little);
-                return HResult.S_OK;
-            },
-            11 => { // D3D11_FEATURE_D3D9_SIMPLE_INSTANCING_SUPPORT
-                if (data_size < 4) return HResult.E_INVALIDARG;
-                @memset(buf[0..data_size], 0);
-                std.mem.writeInt(u32, buf[0..4], 1, .little);
-                return HResult.S_OK;
-            },
-            1, 6, 7, 8, 10, 12, 13, 14, 15, 16, 17, 18, 19 => {
-                @memset(buf[0..data_size], 0);
-                return HResult.S_OK;
-            },
-            else => {
-                @memset(buf[0..data_size], 0);
-                return HResult.E_INVALIDARG;
-            },
+        var fmt_sup: u32 = 0;
+        var fmt_sup2: u32 = 0;
+        if ((feature == 2 or feature == 3) and data_size >= 8) {
+            const in_fmt: dxgi.DXGI_FORMAT = @enumFromInt(std.mem.readInt(u32, buf[0..4], .little));
+            fmt_sup = formatSupportMask(in_fmt);
+            fmt_sup2 = formatSupport2Mask(in_fmt);
         }
+        return res_h.F_d3d11_check_feature_support(feature, buf, data_size, fmt_sup, fmt_sup2);
     }
     fn getPriv(_: *anyopaque, _: *const abi.Guid, _: *u32, _: ?*anyopaque) callconv(win_cc) i32 {
         return HResult.DXGI_ERROR_NOT_FOUND;
