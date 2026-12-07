@@ -1,0 +1,962 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright (c) 2026 buntatoes
+#
+# GPU frame-profile, pass-batching, and A/B regression analyzer for Bitters logs.
+# Parses bitters-profile, bitters-frame-probe, bitters-present-gpu, bitters-shader,
+# bitters-vk, bitters-draw, and bitters-cs trace lines in a single pass.
+
+import "std/env" as env
+import "std/fs" as fs
+import "std/str" as str
+
+extern "C" def c_printf(fmt: Ptr[U8], ...) -> I32 = "printf"
+extern "C" def c_fprintf(stream: Ptr[Void]?, fmt: Ptr[U8], ...) -> I32 = "fprintf"
+extern "C" def c_snprintf(buf: Ptr[U8], n: Usize, fmt: Ptr[U8], ...) -> I32 = "snprintf"
+extern "C" def c_fputs(s: Ptr[U8], stream: Ptr[Void]?) -> I32 = "fputs"
+extern "C" def c_fread(buf: Ptr[U8], sz: Usize, nmemb: Usize, stream: Ptr[Void]?) -> Usize = "fread"
+extern "C" def hl_eputs(msg: Ptr[U8]) -> Void = "hl_eputs"
+
+class ProfileSample
+  frame: I64
+  window_frames: I64
+  draw_ms: I64
+  ctx_ms: I64
+  map_ms: I64
+  upd_ms: I64
+  query_ms: I64
+  query_beg: I64
+  query_ok: I64
+  gpu_ms: I64
+  tex3d_upd: I64
+  pres_ms: I64
+  wait_ms: I64
+  flushes: I64
+
+  def initialize(
+    @frame: I64,
+    @window_frames: I64,
+    @draw_ms: I64,
+    @ctx_ms: I64,
+    @map_ms: I64,
+    @upd_ms: I64,
+    @query_ms: I64,
+    @query_beg: I64,
+    @query_ok: I64,
+    @gpu_ms: I64,
+    @tex3d_upd: I64,
+    @pres_ms: I64,
+    @wait_ms: I64,
+    @flushes: I64
+  ) -> Void
+  end
+end
+
+class FrameProbe
+  frame: I64
+  width: I64
+  height: I64
+  fmt: I64
+  mean_luma: I64
+  nonblack_pct: I64
+  bright_pct: I64
+  buckets: I64
+  frame_draws: I64
+  pass_begins: I64
+  pass_reuses: I64
+
+  def initialize(
+    @frame: I64,
+    @width: I64,
+    @height: I64,
+    @fmt: I64,
+    @mean_luma: I64,
+    @nonblack_pct: I64,
+    @bright_pct: I64,
+    @buckets: I64,
+    @frame_draws: I64,
+    @pass_begins: I64,
+    @pass_reuses: I64
+  ) -> Void
+  end
+end
+
+class PresentGpu
+  frame: I64
+  src_size: String
+  dst_size: String
+  total_draws: I64
+  gpu_draws: I64
+  flushes: I64
+
+  def initialize(
+    @frame: I64,
+    @src_size: String,
+    @dst_size: String,
+    @total_draws: I64,
+    @gpu_draws: I64,
+    @flushes: I64
+  ) -> Void
+  end
+end
+
+class CountEntry
+  key: String
+  count: I64
+
+  def initialize(@key: String, @count: I64) -> Void
+  end
+end
+
+class BittersSummary
+  total_lines: I64
+  profiles: Array[ProfileSample]
+  probes: Array[FrameProbe]
+  last_present: PresentGpu?
+  shaders_by_kind: Array[CountEntry]
+  shader_ok_total: I64
+  shader_dxbc_bytes: I64
+  shader_spv_words: I64
+  shader_failures: Array[CountEntry]
+  vulkan_errors: Array[CountEntry]
+  draw_failures: Array[CountEntry]
+  dispatch_failures: Array[CountEntry]
+
+  def initialize() -> Void
+    @total_lines = 0
+    @profiles = Array[ProfileSample].new()
+    @probes = Array[FrameProbe].new()
+    @last_present = nil
+    @shaders_by_kind = Array[CountEntry].new()
+    @shader_ok_total = 0
+    @shader_dxbc_bytes = 0
+    @shader_spv_words = 0
+    @shader_failures = Array[CountEntry].new()
+    @vulkan_errors = Array[CountEntry].new()
+    @draw_failures = Array[CountEntry].new()
+    @dispatch_failures = Array[CountEntry].new()
+  end
+end
+
+class ProfileAverages
+  window_count: I64
+  total_frames: I64
+  avg_gpu_ms: F64
+  max_gpu_ms: F64
+  avg_cpu_ms: F64
+  avg_draw_ms: F64
+  avg_ctx_ms: F64
+  avg_map_ms: F64
+  avg_upd_ms: F64
+  avg_query_ms: F64
+  avg_pres_ms: F64
+  avg_wait_ms: F64
+  avg_flushes_per_frame: F64
+  est_gpu_fps: F64
+  est_bound_fps: F64
+
+  def initialize() -> Void
+    @window_count = 0
+    @total_frames = 0
+    @avg_gpu_ms = 0.0
+    @max_gpu_ms = 0.0
+    @avg_cpu_ms = 0.0
+    @avg_draw_ms = 0.0
+    @avg_ctx_ms = 0.0
+    @avg_map_ms = 0.0
+    @avg_upd_ms = 0.0
+    @avg_query_ms = 0.0
+    @avg_pres_ms = 0.0
+    @avg_wait_ms = 0.0
+    @avg_flushes_per_frame = 0.0
+    @est_gpu_fps = 0.0
+    @est_bound_fps = 0.0
+  end
+end
+
+def is_digit(c: U8) -> Bool
+  c >= '0' and c <= '9'
+end
+
+def is_ws(c: U8) -> Bool
+  c == ' ' or c == '\t' or c == '\r' or c == '\n'
+end
+
+def find_from(s: String, needle: String, start: Usize) -> Usize?
+  if needle.len == 0
+    return start
+  end
+  if start + needle.len > s.len
+    return nil
+  end
+  i = start
+  limit = s.len - needle.len
+  while i <= limit
+    j: Usize = 0
+    matched = true
+    while j < needle.len
+      if s[i + j] != needle[j]
+        matched = false
+        break
+      end
+      j += 1
+    end
+    if matched
+      return i
+    end
+    i += 1
+  end
+  nil
+end
+
+def skip_ws(s: String, pos: Usize) -> Usize
+  i = pos
+  while i < s.len and is_ws(s[i])
+    i += 1
+  end
+  i
+end
+
+def read_uint_at(s: String, pos: Usize) -> I64?
+  if pos >= s.len or !is_digit(s[pos])
+    return nil
+  end
+  i = pos
+  acc: I64 = 0
+  while i < s.len and is_digit(s[i])
+    acc = acc * 10 + (s[i] - '0').to_i64
+    i += 1
+  end
+  acc
+end
+
+def uint_end_at(s: String, pos: Usize) -> Usize
+  i = pos
+  while i < s.len and is_digit(s[i])
+    i += 1
+  end
+  i
+end
+
+def read_nonws_at(s: String, pos: Usize) -> String
+  i = pos
+  while i < s.len and !is_ws(s[i])
+    i += 1
+  end
+  s.slice(pos, i).to_string
+end
+
+def extract_after_key_int(line: String, key: String, start: Usize) -> I64?
+  idx = find_from(line, key, start)
+  if idx != nil
+    return read_uint_at(line, idx + key.len)
+  end
+  nil
+end
+
+def extract_after_key_token(line: String, key: String, start: Usize) -> String?
+  idx = find_from(line, key, start)
+  if idx != nil
+    tok = read_nonws_at(line, idx + key.len)
+    if tok.len > 0
+      return tok
+    end
+  end
+  nil
+end
+
+def bump_count(list: Array[CountEntry], key: String) -> Void
+  i: Usize = 0
+  while i < list.len
+    if list[i].key == key
+      list[i].count += 1
+      return
+    end
+    i += 1
+  end
+  list.push(CountEntry.new(key, 1))
+end
+
+def str_lt(a: String, b: String) -> Bool
+  n = a.len
+  if b.len < n
+    n = b.len
+  end
+  i: Usize = 0
+  while i < n
+    if a[i] != b[i]
+      return a[i] < b[i]
+    end
+    i += 1
+  end
+  a.len < b.len
+end
+
+def sort_counts_desc(list: Array[CountEntry]) -> Void
+  i: Usize = 1
+  while i < list.len
+    cur = list[i]
+    j = i
+    while j > 0
+      prev = list[j - 1]
+      swap_needed = prev.count < cur.count or (prev.count == cur.count and str_lt(cur.key, prev.key))
+      if !swap_needed
+        break
+      end
+      list[j] = prev
+      j -= 1
+    end
+    list[j] = cur
+    i += 1
+  end
+end
+
+def sum_counts(list: Array[CountEntry]) -> I64
+  tot: I64 = 0
+  i: Usize = 0
+  while i < list.len
+    tot += list[i].count
+    i += 1
+  end
+  tot
+end
+
+def parse_profile_line(line: String) -> ProfileSample?
+  p0 = find_from(line, "bitters-profile", 0)
+  if p0 == nil
+    return nil
+  end
+  hash_p = find_from(line, "#", p0 + 15)
+  if hash_p == nil
+    return nil
+  end
+  frame_v = read_uint_at(line, hash_p + 1)
+  if frame_v == nil
+    return nil
+  end
+  draw_v = extract_after_key_int(line, "draw=", hash_p)
+  ctx_v = extract_after_key_int(line, "ctx=", hash_p)
+  map_v = extract_after_key_int(line, "map=", hash_p)
+  upd_v = extract_after_key_int(line, "upd=", hash_p)
+  q_v = extract_after_key_int(line, " q=", hash_p)
+  qbeg_v = extract_after_key_int(line, "beg=", hash_p)
+  qok_v = extract_after_key_int(line, "ok=", hash_p)
+  gpu_pos = find_from(line, "gpu=", hash_p)
+  if gpu_pos == nil
+    return nil
+  end
+  gpu_v = read_uint_at(line, gpu_pos + 4)
+  paren_p = find_from(line, "(", gpu_pos + 4)
+  if paren_p == nil
+    return nil
+  end
+  winf_v = read_uint_at(line, paren_p + 1)
+  t3_v = extract_after_key_int(line, "t3upd=", paren_p)
+  pres_v = extract_after_key_int(line, "pres=", paren_p)
+  wait_v = extract_after_key_int(line, "wait=", paren_p)
+  fl_v = extract_after_key_int(line, "flushes=", paren_p)
+
+  if draw_v == nil or ctx_v == nil or map_v == nil or upd_v == nil or q_v == nil or qbeg_v == nil or qok_v == nil or gpu_v == nil or winf_v == nil or t3_v == nil or pres_v == nil or wait_v == nil or fl_v == nil
+    return nil
+  end
+  wf = winf_v
+  if wf < 1
+    wf = 1
+  end
+  ProfileSample.new(
+    frame_v, wf, draw_v, ctx_v, map_v, upd_v,
+    q_v, qbeg_v, qok_v, gpu_v, t3_v, pres_v, wait_v, fl_v
+  )
+end
+
+def parse_frame_probe_line(line: String) -> FrameProbe?
+  p0 = find_from(line, "bitters-frame-probe", 0)
+  if p0 == nil
+    return nil
+  end
+  hash_p = find_from(line, "#", p0 + 19)
+  if hash_p == nil
+    return nil
+  end
+  frame_v = read_uint_at(line, hash_p + 1)
+  if frame_v == nil
+    return nil
+  end
+  colon_p = find_from(line, ":", hash_p + 1)
+  if colon_p == nil
+    return nil
+  end
+  dim_pos = skip_ws(line, colon_p + 1)
+  w_v = read_uint_at(line, dim_pos)
+  if w_v == nil
+    return nil
+  end
+  w_end = uint_end_at(line, dim_pos)
+  if w_end >= line.len or line[w_end] != 'x'
+    return nil
+  end
+  h_v = read_uint_at(line, w_end + 1)
+  if h_v == nil
+    return nil
+  end
+  fmt_v = extract_after_key_int(line, "fmt=", w_end)
+  luma_v = extract_after_key_int(line, "mean_luma=", w_end)
+  nb_v = extract_after_key_int(line, "nonblack_pct=", w_end)
+  br_v = extract_after_key_int(line, "bright_pct=", w_end)
+  bk_v = extract_after_key_int(line, "buckets=", w_end)
+  fd_v = extract_after_key_int(line, "frame_draws=", w_end)
+  if fmt_v == nil or luma_v == nil or nb_v == nil or br_v == nil or bk_v == nil or fd_v == nil
+    return nil
+  end
+  pb_v = extract_after_key_int(line, "pass_begins=", w_end) ?? 0
+  pr_v = extract_after_key_int(line, "pass_reuses=", w_end) ?? 0
+  FrameProbe.new(frame_v, w_v, h_v, fmt_v, luma_v, nb_v, br_v, bk_v, fd_v, pb_v, pr_v)
+end
+
+def parse_present_gpu_line(line: String) -> PresentGpu?
+  p0 = find_from(line, "bitters-present-gpu", 0)
+  if p0 == nil
+    return nil
+  end
+  hash_p = find_from(line, "#", p0 + 19)
+  if hash_p == nil
+    return nil
+  end
+  frame_v = read_uint_at(line, hash_p + 1)
+  if frame_v == nil
+    return nil
+  end
+  colon_p = find_from(line, ":", hash_p + 1)
+  if colon_p == nil
+    return nil
+  end
+  sz_pos = skip_ws(line, colon_p + 1)
+  arrow_p = find_from(line, "->", sz_pos)
+  if arrow_p == nil
+    return nil
+  end
+  src_sz = line.slice(sz_pos, arrow_p).to_string
+  dst_sz = read_nonws_at(line, arrow_p + 2)
+  draws_v = extract_after_key_int(line, "draws=", arrow_p)
+  gpu_v = extract_after_key_int(line, "gpu=", arrow_p)
+  fl_v = extract_after_key_int(line, "flushes=", arrow_p)
+  if draws_v == nil or gpu_v == nil or fl_v == nil
+    return nil
+  end
+  PresentGpu.new(frame_v, src_sz, dst_sz, draws_v, gpu_v, fl_v)
+end
+
+def analyze_lines(lines: Array[String]) -> BittersSummary
+  s = BittersSummary.new()
+  i: Usize = 0
+  while i < lines.len
+    s.total_lines += 1
+    line = str.trim_right(lines[i], "\r")
+    if str.contains(line, "bitters-")
+      if str.contains(line, "bitters-profile")
+        ps = parse_profile_line(line)
+        if ps != nil
+          s.profiles.push(ps)
+        end
+      elsif str.contains(line, "bitters-frame-probe")
+        fp = parse_frame_probe_line(line)
+        if fp != nil
+          s.probes.push(fp)
+        end
+      elsif str.contains(line, "bitters-present-gpu")
+        pg = parse_present_gpu_line(line)
+        if pg != nil
+          s.last_present = pg
+        end
+      elsif str.contains(line, "bitters-shader:")
+        ok_p = find_from(line, "bitters-shader:", 0)
+        if ok_p != nil
+          if str.contains(line, " ok ")
+            kind = extract_after_key_token(line, "kind=", ok_p)
+            len_v = extract_after_key_int(line, "len=", ok_p)
+            words_v = extract_after_key_int(line, "spv_words=", ok_p)
+            if kind != nil and len_v != nil and words_v != nil
+              s.shader_ok_total += 1
+              s.shader_dxbc_bytes += len_v
+              s.shader_spv_words += words_v
+              bump_count(s.shaders_by_kind, kind)
+            end
+          elsif str.contains(line, "compileDxbcToSpirv failed")
+            lp = find_from(line, "(", ok_p)
+            if lp != nil
+              rp = find_from(line, ")", lp + 1)
+              if rp != nil
+                err_s = line.slice(lp + 1, rp).to_string
+                stage_s = extract_after_key_token(line, "stage=", rp)
+                kind_s = extract_after_key_token(line, "kind=", rp)
+                if stage_s != nil and kind_s != nil
+                  op_v = extract_after_key_int(line, "op=", rp)
+                  op_tag = ""
+                  if op_v != nil
+                    op_tag = " op=#{op_v}"
+                  end
+                  bump_count(s.shader_failures, "#{stage_s}/#{kind_s}: #{err_s}#{op_tag}")
+                end
+              end
+            end
+          end
+        end
+      elsif str.contains(line, "bitters-vk:")
+        vp = find_from(line, "bitters-vk:", 0)
+        if vp != nil
+          fn_start = skip_ws(line, vp + 11)
+          fn_name = read_nonws_at(line, fn_start)
+          res_s = extract_after_key_token(line, "res=", fn_start)
+          if fn_name.len > 0 and res_s != nil and str.contains(line, "failed")
+            bump_count(s.vulkan_errors, "#{fn_name} res=#{res_s}")
+          end
+        end
+      elsif str.contains(line, "bitters-draw:")
+        dp = find_from(line, "bitters-draw:", 0)
+        if dp != nil and str.contains(line, "recordDraw") and str.contains(line, "FAILED")
+          err_s = extract_after_key_token(line, "err=", dp)
+          if err_s != nil
+            bump_count(s.draw_failures, err_s)
+          end
+        end
+      elsif str.contains(line, "bitters-cs:")
+        cp = find_from(line, "bitters-cs:", 0)
+        if cp != nil and str.contains(line, "FAILED")
+          fn_start = skip_ws(line, cp + 11)
+          fn_name = read_nonws_at(line, fn_start)
+          err_s = extract_after_key_token(line, "err=", fn_start)
+          if (fn_name == "recordDispatch" or fn_name == "recordDispatchIndirect") and err_s != nil
+            bump_count(s.dispatch_failures, "#{fn_name} err=#{err_s}")
+          end
+        end
+      end
+    end
+    i += 1
+  end
+
+  sort_counts_desc(s.shaders_by_kind)
+  sort_counts_desc(s.shader_failures)
+  sort_counts_desc(s.vulkan_errors)
+  sort_counts_desc(s.draw_failures)
+  sort_counts_desc(s.dispatch_failures)
+  s
+end
+
+def compute_averages(samples: Array[ProfileSample]) -> ProfileAverages?
+  if samples.len == 0
+    return nil
+  end
+  tot_frames: I64 = 0
+  sum_gpu: F64 = 0.0
+  max_gpu: F64 = 0.0
+  sum_draw: F64 = 0.0
+  sum_ctx: F64 = 0.0
+  sum_map: F64 = 0.0
+  sum_upd: F64 = 0.0
+  sum_q: F64 = 0.0
+  sum_pres: F64 = 0.0
+  sum_wait: F64 = 0.0
+
+  i: Usize = 0
+  while i < samples.len
+    p = samples[i]
+    tot_frames += p.window_frames
+    wf = p.window_frames.to_f64
+    g_per = p.gpu_ms.to_f64 / wf
+    if i == 0 or g_per > max_gpu
+      max_gpu = g_per
+    end
+    sum_gpu += p.gpu_ms.to_f64
+    sum_draw += p.draw_ms.to_f64
+    sum_ctx += p.ctx_ms.to_f64
+    sum_map += p.map_ms.to_f64
+    sum_upd += p.upd_ms.to_f64
+    sum_q += p.query_ms.to_f64
+    sum_pres += p.pres_ms.to_f64
+    sum_wait += p.wait_ms.to_f64
+    i += 1
+  end
+
+  ftot = tot_frames.to_f64
+  if ftot < 1.0
+    ftot = 1.0
+  end
+
+  avg = ProfileAverages.new()
+  avg.window_count = samples.len.to_i64
+  avg.total_frames = tot_frames
+  avg.avg_gpu_ms = sum_gpu / ftot
+  avg.max_gpu_ms = max_gpu
+  avg.avg_draw_ms = sum_draw / ftot
+  avg.avg_ctx_ms = sum_ctx / ftot
+  avg.avg_map_ms = sum_map / ftot
+  avg.avg_upd_ms = sum_upd / ftot
+  avg.avg_query_ms = sum_q / ftot
+  avg.avg_pres_ms = sum_pres / ftot
+  avg.avg_wait_ms = sum_wait / ftot
+  avg.avg_cpu_ms = avg.avg_draw_ms + avg.avg_ctx_ms + avg.avg_map_ms + avg.avg_upd_ms + avg.avg_query_ms + avg.avg_pres_ms
+
+  last_s = samples[samples.len - 1]
+  last_f = last_s.frame
+  if last_f < 1
+    last_f = 1
+  end
+  avg.avg_flushes_per_frame = last_s.flushes.to_f64 / last_f.to_f64
+  if avg.avg_gpu_ms > 0.001
+    avg.est_gpu_fps = 1000.0 / avg.avg_gpu_ms
+  end
+  bound_ms = avg.avg_cpu_ms + avg.avg_wait_ms
+  if avg.avg_gpu_ms > bound_ms
+    bound_ms = avg.avg_gpu_ms
+  end
+  if bound_ms > 0.001
+    avg.est_bound_fps = 1000.0 / bound_ms
+  end
+  avg
+end
+
+def pass_reuse_pct(fp: FrameProbe) -> F64
+  tot = fp.pass_begins + fp.pass_reuses
+  if tot > 0
+    return (fp.pass_reuses.to_f64 / tot.to_f64) * 100.0
+  end
+  0.0
+end
+
+def dump_errs(title: String, items: Array[CountEntry]) -> Void
+  if items.len == 0
+    return
+  end
+  _ = c_printf("\n%s:\n", title.cstr)
+  n = items.len
+  if n > 15
+    n = 15
+  end
+  i: Usize = 0
+  while i < n
+    _ = c_printf("  %6lldx  %s\n", items[i].count, items[i].key.cstr)
+    i += 1
+  end
+end
+
+def print_report(label: String, s: BittersSummary) -> Void
+  _ = c_printf("bitters-triage  source=%s  lines=%lld\n", label.cstr, s.total_lines)
+  lp = s.last_present
+  if lp != nil
+    _ = c_printf("  Present:     #%lld  %s->%s  draws=%lld (gpu=%lld)  flushes=%lld\n",
+      lp.frame, lp.src_size.cstr, lp.dst_size.cstr, lp.total_draws, lp.gpu_draws, lp.flushes)
+  end
+
+  sf_sum = sum_counts(s.shader_failures)
+  if s.shader_ok_total > 0 or sf_sum > 0
+    kind_parts = Array[String].new()
+    ki: Usize = 0
+    while ki < s.shaders_by_kind.len
+      kind_parts.push("#{s.shaders_by_kind[ki].key}=#{s.shaders_by_kind[ki].count}")
+      ki += 1
+    end
+    kinds = str.join(kind_parts, " ")
+    _ = c_printf("  Shaders:     ok=%lld (%s)  failed=%lld  dxbc=%.1f KiB -> spirv=%.1f KiB\n",
+      s.shader_ok_total, kinds.cstr, sf_sum,
+      s.shader_dxbc_bytes.to_f64 / 1024.0,
+      (s.shader_spv_words * 4).to_f64 / 1024.0)
+  end
+
+  vk_sum = sum_counts(s.vulkan_errors)
+  dr_sum = sum_counts(s.draw_failures)
+  cs_sum = sum_counts(s.dispatch_failures)
+  if sf_sum + vk_sum + dr_sum + cs_sum > 0
+    _ = c_printf("  GPU Errors:  shader=%lld  vk=%lld  draw=%lld  dispatch=%lld\n",
+      sf_sum, vk_sum, dr_sum, cs_sum)
+  end
+
+  avg = compute_averages(s.profiles)
+  if avg == nil
+    puts("\n  (No bitters-profile windows found; run with BITTERS_PROFILE=1 to capture timing windows.)")
+  else
+    _ = c_printf("\nTiming Summary (%lld windows, %lld frames):\n", avg.window_count, avg.total_frames)
+    _ = c_printf("  GPU time:    %.2f ms/frame avg (%.2f ms/frame peak)  -> ~%.1f GPU FPS\n",
+      avg.avg_gpu_ms, avg.max_gpu_ms, avg.est_gpu_fps)
+    _ = c_printf("  CPU time:    %.2f ms/frame avg (draw=%.2f ctx=%.2f map=%.2f upd=%.2f q=%.2f pres=%.2f)\n",
+      avg.avg_cpu_ms, avg.avg_draw_ms, avg.avg_ctx_ms, avg.avg_map_ms, avg.avg_upd_ms, avg.avg_query_ms, avg.avg_pres_ms)
+    _ = c_printf("  Wait/Flush:  wait=%.2f ms/frame  flushes=%.2f/frame  est_bound=~%.1f FPS\n",
+      avg.avg_wait_ms, avg.avg_flushes_per_frame, avg.est_bound_fps)
+
+    puts("\nPer-Window Breakdown (ms/frame):")
+    _ = c_printf("  %-7s %5s %7s %7s %7s %6s %6s %6s %7s %7s\n",
+      "Frame", "WinF", "GPU", "CPU", "Draw", "Ctx", "Map", "Qry", "GPUFPS", "QryOK%")
+    pi: Usize = 0
+    while pi < s.profiles.len
+      p = s.profiles[pi]
+      wf = p.window_frames.to_f64
+      gpu_ms = p.gpu_ms.to_f64 / wf
+      draw_ms = p.draw_ms.to_f64 / wf
+      ctx_ms = p.ctx_ms.to_f64 / wf
+      map_ms = p.map_ms.to_f64 / wf
+      q_ms = p.query_ms.to_f64 / wf
+      cpu_ms = (p.draw_ms + p.ctx_ms + p.map_ms + p.upd_ms + p.query_ms + p.pres_ms).to_f64 / wf
+      gpu_fps: F64 = 0.0
+      if gpu_ms > 0.001
+        gpu_fps = 1000.0 / gpu_ms
+      end
+      q_pct: F64 = 100.0
+      if p.query_beg > 0
+        q_pct = (p.query_ok.to_f64 / p.query_beg.to_f64) * 100.0
+      end
+      _ = c_printf("  #%-6lld %5lld %7.2f %7.2f %7.2f %6.2f %6.2f %6.2f %7.1f %6.1f%%\n",
+        p.frame, p.window_frames, gpu_ms, cpu_ms, draw_ms, ctx_ms, map_ms, q_ms, gpu_fps, q_pct)
+      pi += 1
+    end
+  end
+
+  if s.probes.len > 0
+    _ = c_printf("\nFrame Probes (%lld samples):\n", s.probes.len.to_i64)
+    _ = c_printf("  %-7s %-10s %5s %8s %7s %7s %7s %9s\n",
+      "Frame", "Size", "Luma", "NonBlk%", "Brgt%", "Bckts", "Draws", "PassReuse")
+    fi: Usize = 0
+    while fi < s.probes.len
+      fp = s.probes[fi]
+      sz = "#{fp.width}x#{fp.height}"
+      _ = c_printf("  #%-6lld %-10s %5lld %7lld%% %6lld%% %7lld %7lld %8.1f%%\n",
+        fp.frame, sz.cstr, fp.mean_luma, fp.nonblack_pct, fp.bright_pct, fp.buckets, fp.frame_draws, pass_reuse_pct(fp))
+      fi += 1
+    end
+  end
+
+  dump_errs("Shader Compilation Failures", s.shader_failures)
+  dump_errs("Vulkan Errors", s.vulkan_errors)
+  dump_errs("Draw Failures", s.draw_failures)
+  dump_errs("Compute Dispatch Failures", s.dispatch_failures)
+end
+
+def fabs_f64(x: F64) -> F64
+  if x < 0.0
+    return -x
+  end
+  x
+end
+
+def print_compare_row(name: String, bv: F64, av: F64, lower_better: Bool) -> Void
+  tag = "WORSE"
+  if fabs_f64(av - bv) < 0.05
+    tag = "="
+  elsif (lower_better and av < bv) or (!lower_better and av > bv)
+    tag = "BETTER"
+  end
+  if fabs_f64(bv) < 0.000001
+    _ = c_printf("  %-18s %8.2f -> %8.2f  (%7s)  %s\n", name.cstr, bv, av, "n/a", tag.cstr)
+  else
+    pct = ((av - bv) / bv) * 100.0
+    buf: StaticArray[U8, 32] = StaticArray[U8, 32].zero()
+    _ = c_snprintf(buf.as_slice.ptr, 32, "%+.1f%%", pct)
+    _ = c_printf("  %-18s %8.2f -> %8.2f  (%7s)  %s\n", name.cstr, bv, av, buf.as_slice.ptr, tag.cstr)
+  end
+end
+
+def print_compare(before_label: String, before: BittersSummary, after_label: String, after: BittersSummary) -> Void
+  puts("bitters-triage [COMPARE]")
+  _ = c_printf("  Before: %s\n", before_label.cstr)
+  _ = c_printf("  After:  %s\n", after_label.cstr)
+
+  ba = compute_averages(before.profiles)
+  aa = compute_averages(after.profiles)
+  if ba != nil and aa != nil
+    puts("\nMetric (ms/frame lower is better):")
+    print_compare_row("GPU ms/frame", ba.avg_gpu_ms, aa.avg_gpu_ms, true)
+    print_compare_row("CPU ms/frame", ba.avg_cpu_ms, aa.avg_cpu_ms, true)
+    print_compare_row("  draw ms/frame", ba.avg_draw_ms, aa.avg_draw_ms, true)
+    print_compare_row("  ctx ms/frame", ba.avg_ctx_ms, aa.avg_ctx_ms, true)
+    print_compare_row("  map ms/frame", ba.avg_map_ms, aa.avg_map_ms, true)
+    print_compare_row("  query ms/frame", ba.avg_query_ms, aa.avg_query_ms, true)
+    print_compare_row("  wait ms/frame", ba.avg_wait_ms, aa.avg_wait_ms, true)
+    print_compare_row("Flushes/frame", ba.avg_flushes_per_frame, aa.avg_flushes_per_frame, true)
+    print_compare_row("Est GPU FPS", ba.est_gpu_fps, aa.est_gpu_fps, false)
+  else
+    puts("\n  (Timing comparison unavailable: one or both logs lack bitters-profile lines.)")
+  end
+
+  if before.probes.len > 0 and after.probes.len > 0
+    bp = before.probes[before.probes.len - 1]
+    ap = after.probes[after.probes.len - 1]
+    puts("\nLast Frame Probe:")
+    _ = c_printf("  Mean luma:     %lld -> %lld\n", bp.mean_luma, ap.mean_luma)
+    _ = c_printf("  Non-black %%:   %lld%% -> %lld%%\n", bp.nonblack_pct, ap.nonblack_pct)
+    _ = c_printf("  Color buckets: %lld -> %lld\n", bp.buckets, ap.buckets)
+    _ = c_printf("  Pass reuse %%:  %.1f%% -> %.1f%%\n", pass_reuse_pct(bp), pass_reuse_pct(ap))
+    if bp.mean_luma > 0 and ap.mean_luma == 0
+      puts("  WARNING: possible black-screen regression (mean_luma dropped to 0)")
+    end
+  end
+end
+
+def print_json(s: BittersSummary) -> Void
+  avg = compute_averages(s.profiles)
+  puts("{")
+  _ = c_printf("  \"total_lines\": %lld,\n", s.total_lines)
+  _ = c_printf("  \"profile_windows\": %lld,\n", s.profiles.len.to_i64)
+  _ = c_printf("  \"shaders_ok\": %lld,\n", s.shader_ok_total)
+  _ = c_printf("  \"shader_failures\": %lld,\n", sum_counts(s.shader_failures))
+  _ = c_printf("  \"vulkan_errors\": %lld,\n", sum_counts(s.vulkan_errors))
+  _ = c_printf("  \"draw_failures\": %lld,\n", sum_counts(s.draw_failures))
+  if avg != nil
+    _ = c_printf("  \"avg_gpu_ms\": %.3f,\n", avg.avg_gpu_ms)
+    _ = c_printf("  \"avg_cpu_ms\": %.3f,\n", avg.avg_cpu_ms)
+    _ = c_printf("  \"avg_flushes_per_frame\": %.3f,\n", avg.avg_flushes_per_frame)
+    _ = c_printf("  \"est_gpu_fps\": %.2f,\n", avg.est_gpu_fps)
+  else
+    puts("  \"avg_gpu_ms\": null,")
+  end
+  if s.probes.len > 0
+    fp = s.probes[s.probes.len - 1]
+    _ = c_printf("  \"last_probe\": {\"frame\": %lld, \"mean_luma\": %lld, \"nonblack_pct\": %lld, \"buckets\": %lld, \"pass_reuse_pct\": %.2f}\n",
+      fp.frame, fp.mean_luma, fp.nonblack_pct, fp.buckets, pass_reuse_pct(fp))
+  else
+    puts("  \"last_probe\": null")
+  end
+  puts("}")
+end
+
+def run_self_test() -> I32
+  sample_a = [
+    "bitters-shader: ok kind=vertex len=1024 spv_words=512",
+    "bitters-shader: ok kind=pixel len=2048 spv_words=1024",
+    "bitters-frame-probe #960: 1920x1080 fmt=24 mean_luma=32 nonblack_pct=81 bright_pct=29 buckets=124 frame_draws=2610 pass_begins=50000 pass_reuses=450000",
+    "bitters-profile #960: draw=360ms ctx=600ms map=60ms upd=12ms q=24ms(beg=1000 ok=1000 z=900 nz=100 e0=0 ovf=0 ssub=950 scur=1000) gpu=1200ms(120) t3upd=4 pres=12ms wait=0ms flushes=960",
+    "bitters-present-gpu #960: 1920x1080->1920x1080 draws=700000 gpu=700000 flushes=960"
+  ]
+  sample_b = [
+    "bitters-profile #960: draw=240ms ctx=360ms map=48ms upd=12ms q=12ms(beg=1000 ok=990 ssub=950 scur=1000) gpu=600ms(120) t3upd=4 pres=12ms wait=0ms flushes=480",
+    "bitters-frame-probe #960: 1920x1080 fmt=24 mean_luma=33 nonblack_pct=82 bright_pct=30 buckets=126 frame_draws=2610 pass_begins=40000 pass_reuses=460000"
+  ]
+  a = analyze_lines(sample_a)
+  b = analyze_lines(sample_b)
+  if a.shader_ok_total != 2 or a.profiles.len != 1 or b.profiles.len != 1
+    hl_eputs("bitters-triage self-test: FAILED (counts)")
+    return 1
+  end
+  av_a = compute_averages(a.profiles)
+  av_b = compute_averages(b.profiles)
+  if av_a == nil or av_b == nil
+    hl_eputs("bitters-triage self-test: FAILED (averages)")
+    return 1
+  end
+  if fabs_f64(av_a.avg_gpu_ms - 10.0) > 0.01 or fabs_f64(av_b.avg_gpu_ms - 5.0) > 0.01 or fabs_f64(av_b.est_gpu_fps - 200.0) > 0.1
+    hl_eputs("bitters-triage self-test: FAILED (gpu metrics)")
+    return 1
+  end
+  if a.probes.len != 1 or fabs_f64(pass_reuse_pct(a.probes[0]) - 90.0) > 0.1
+    hl_eputs("bitters-triage self-test: FAILED (pass_reuse)")
+    return 1
+  end
+  puts("bitters-triage self-test: PASS")
+  0
+end
+
+def print_usage() -> Void
+  hl_eputs("Usage:")
+  hl_eputs("  bitters-triage [--json] <logfile | ->")
+  hl_eputs("  bitters-triage --compare <before.log> <after.log>")
+  hl_eputs("  bitters-triage --self-test")
+end
+
+def split_lines_text(text: String) -> Array[String]
+  out = Array[String].new()
+  start: Usize = 0
+  i: Usize = 0
+  while i < text.len
+    if text[i] == '\n'
+      out.push(text.slice(start, i).to_string)
+      start = i + 1
+    end
+    i += 1
+  end
+  if start < text.len
+    out.push(text.slice(start, text.len).to_string)
+  end
+  out
+end
+
+def read_all_stdin() -> String
+  sf = fs.stdin_file()
+  chunks = Array[String].new()
+  buf: StaticArray[U8, 4096] = StaticArray[U8, 4096].zero()
+  while true
+    match sf.read(buf.as_slice)
+    when .ok(n)
+      if n == 0
+        break
+      end
+      chunks.push(buf.as_slice.slice(0, n).to_string)
+    when .err(_)
+      break
+    end
+  end
+  str.join(chunks, "")
+end
+
+def load_source(path: String) -> BittersSummary?
+  if path == "-"
+    return analyze_lines(split_lines_text(read_all_stdin()))
+  end
+  text = fs.read_file(path)
+  if text == nil
+    msg = "bitters-triage: file not found: #{path}"
+    hl_eputs(msg.cstr)
+    return nil
+  end
+  analyze_lines(split_lines_text(text))
+end
+
+def main() -> I32
+  argv = env.args()
+  if argv.len == 2
+    a1 = argv[1]
+    if a1 == "-h" or a1 == "--help"
+      print_usage()
+      return 0
+    end
+    if a1 == "--self-test"
+      return run_self_test()
+    end
+    if !str.starts_with(a1, "-") or a1 == "-"
+      s = load_source(a1)
+      if s == nil
+        return 1
+      end
+      label = a1
+      if a1 == "-"
+        label = "<stdin>"
+      end
+      print_report(label, s)
+      return 0
+    end
+  elsif argv.len == 3
+    a1 = argv[1]
+    a2 = argv[2]
+    if a1 == "--json"
+      s = load_source(a2)
+      if s == nil
+        return 1
+      end
+      print_json(s)
+      return 0
+    elsif a2 == "--json"
+      s = load_source(a1)
+      if s == nil
+        return 1
+      end
+      print_json(s)
+      return 0
+    end
+  elsif argv.len == 4 and argv[1] == "--compare"
+    b = load_source(argv[2])
+    a = load_source(argv[3])
+    if b == nil or a == nil
+      return 1
+    end
+    print_compare(argv[2], b, argv[3], a)
+    return 0
+  end
+
+  print_usage()
+  2
+end

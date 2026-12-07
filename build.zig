@@ -42,6 +42,26 @@ fn archRequested(filter: []const u8, key: []const u8) bool {
     return false;
 }
 
+const HModuleSpec = struct {
+    import_name: []const u8,
+    src_path: []const u8,
+};
+
+const h_modules = [_]HModuleSpec{
+    .{ .import_name = "vendor_core_h", .src_path = "src/vk/vendor_core.hln" },
+    .{ .import_name = "dxbc_container_h", .src_path = "src/shader/dxbc_container.hln" },
+    .{ .import_name = "simd_core_h", .src_path = "src/simd/simd_core.hln" },
+    .{ .import_name = "format_core_h", .src_path = "src/dxgi/format_core.hln" },
+    .{ .import_name = "barriers_core_h", .src_path = "src/vk/barriers_core.hln" },
+    .{ .import_name = "allocator_core_h", .src_path = "src/vk/allocator_core.hln" },
+    .{ .import_name = "state_core_h", .src_path = "src/d3d11/state_core.hln" },
+    .{ .import_name = "dxso_core_h", .src_path = "src/shader/dxso_core.hln" },
+    .{ .import_name = "root_sig_core_h", .src_path = "src/d3d12/root_sig_core.hln" },
+    .{ .import_name = "swapchain_core_h", .src_path = "src/dxgi/swapchain_core.hln" },
+    .{ .import_name = "d3d9_core_h", .src_path = "src/d3d9/d3d9_core.hln" },
+    .{ .import_name = "dxbc_token_h", .src_path = "src/shader/dxbc_token.hln" },
+};
+
 pub fn build(b: *std.Build) void {
     // Default x86_64 host and release builds to portable x86_64_v2 (SSE4.2 + POPCNT + CMPXCHG16B)
     // so release binaries never emit unguarded AVX2/AVX-512 instructions on Intel 7000+ Celeron/Pentium,
@@ -55,12 +75,27 @@ pub fn build(b: *std.Build) void {
     const with_pe_dlls = b.option(bool, "pe-dlls", "Build multi-arch Windows PE DLLs (default: true)") orelse true;
     const pe_archs = b.option([]const u8, "pe-archs", "Comma-separated Windows PE architectures: x86_64,i386,aarch64 (default: all)") orelse "all";
 
+    // Emit zero-std Zig modules on the fly from H (.hln) sources via `hlc --no-gc --freestanding --emit-zig`.
+    var emitted_h_paths: [h_modules.len]std.Build.LazyPath = undefined;
+    var host_h_mods: [h_modules.len]*std.Build.Module = undefined;
+    for (h_modules, 0..) |spec, idx| {
+        emitted_h_paths[idx] = emitHZigFile(b, spec.import_name, spec.src_path);
+        host_h_mods[idx] = b.createModule(.{
+            .root_source_file = emitted_h_paths[idx],
+            .target = target,
+            .optimize = optimize,
+        });
+    }
+
     // Host core static library & unit tests.
     const bitters_mod = b.createModule(.{
         .root_source_file = b.path("src/root.zig"),
         .target = target,
         .optimize = optimize,
     });
+    for (h_modules, 0..) |spec, idx| {
+        bitters_mod.addImport(spec.import_name, host_h_mods[idx]);
+    }
 
     const lib = b.addLibrary(.{
         .name = "bitters",
@@ -79,6 +114,36 @@ pub fn build(b: *std.Build) void {
     const test_step = b.step("test", "Run Bitters host unit tests");
     const unit_tests = b.addTest(.{ .root_module = bitters_mod });
     test_step.dependOn(&b.addRunArtifact(unit_tests).step);
+
+    // Headless Vulkan golden-pixel test step (uses build.zig H modules + libc + x86_64_v2).
+    const test_gpu_step = b.step("test-gpu", "Run Bitters headless Vulkan golden-pixel contract tests");
+    const gpu_test_mod = b.createModule(.{
+        .root_source_file = b.path("src/contracts_test.zig"),
+        .target = target,
+        .optimize = optimize,
+        .link_libc = true,
+    });
+    for (h_modules, 0..) |spec, idx| {
+        gpu_test_mod.addImport(spec.import_name, host_h_mods[idx]);
+    }
+    const gpu_tests = b.addTest(.{
+        .root_module = gpu_test_mod,
+        .filters = &.{"headless Vulkan"},
+    });
+    test_gpu_step.dependOn(&b.addRunArtifact(gpu_tests).step);
+
+    // Native H log triage CLI tool (replaces legacy F# bitters-triage.fsx).
+    const triage_step = b.step("triage", "Build and self-test the native H bitters-triage CLI");
+    const triage_cmd = b.addSystemCommand(&.{ "hlc", "-O2", "--cpu", "x86-64-v2" });
+    triage_cmd.addFileArg(b.path("tools/bitters_triage.hln"));
+    triage_cmd.addArg("-o");
+    const triage_bin = triage_cmd.addOutputFileArg("bitters-triage");
+    const triage_install = b.addInstallBinFile(triage_bin, "bitters-triage");
+    triage_step.dependOn(&triage_install.step);
+    const triage_self_test = std.Build.Step.Run.create(b, "bitters-triage --self-test");
+    triage_self_test.addFileArg(triage_bin);
+    triage_self_test.addArg("--self-test");
+    triage_step.dependOn(&triage_self_test.step);
 
     // Multi-architecture Windows PE DLL cross-compilation (x86_64, i386, aarch64).
     if (with_pe_dlls) {
@@ -108,6 +173,15 @@ pub fn build(b: *std.Build) void {
                 .optimize = optimize,
                 .link_libc = false,
             });
+            for (h_modules, 0..) |spec, idx| {
+                const win_h_mod = b.createModule(.{
+                    .root_source_file = emitted_h_paths[idx],
+                    .target = win_target,
+                    .optimize = optimize,
+                    .link_libc = false,
+                });
+                core_mod.addImport(spec.import_name, win_h_mod);
+            }
 
             for (pe_dlls) |ds| {
                 const dll_mod = b.createModule(.{
@@ -137,4 +211,11 @@ pub fn build(b: *std.Build) void {
             }
         }
     }
+}
+
+fn emitHZigFile(b: *std.Build, name: []const u8, h_src: []const u8) std.Build.LazyPath {
+    const cmd = b.addSystemCommand(&.{ "hlc", "--no-gc", "--freestanding", "--emit-zig" });
+    cmd.addFileArg(b.path(h_src));
+    cmd.addArg("-o");
+    return cmd.addOutputFileArg(b.fmt("{s}.zig", .{name}));
 }

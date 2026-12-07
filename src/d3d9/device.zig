@@ -27,6 +27,7 @@ const HResult = abi.HResult;
 // D3DPERF Profiler Markers (shared with dllmain.zig exports)
 // ============================================================================
 
+// Direct3D 9 refuses to die like a goddamn raccoon living in a nuclear bunker, so here we are lowering fixed-function state from 2002 onto Vulkan 1.3.
 var g_perf_options: u32 = 0;
 var g_perf_depth: i32 = 0;
 

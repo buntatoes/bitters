@@ -24,9 +24,24 @@ pub fn compileDxbcToSpirv(allocator: std.mem.Allocator, bytes: []const u8) ![]u3
     return compileDxbcToSpirvWithOptions(allocator, bytes, .{});
 }
 
-/// Compiles a DXBC SM 4.0/5.0 shader bytecode container with explicit SPIR-V emission options
-/// (such as gating `OpDemoteToHelperInvocation` -> `OpKill` fallback on devices lacking the feature).
-pub fn compileDxbcToSpirvWithOptions(allocator: std.mem.Allocator, bytes: []const u8, options: spirv.EmitOptions) ![]u32 {
+pub const RET_TYPE_MASK: u8 = 0x03;
+pub const RET_TYPE_DEPTH_COMPARE: u8 = 0x80;
+
+pub const BindingReflection = extern struct {
+    kind: u8 = 0, // @intFromEnum(ir.DescriptorKind)
+    d3d_slot: u16 = 0,
+    ret_type: u8 = 0, // (@intFromEnum(ir.ResourceReturnType) & RET_TYPE_MASK) | optional RET_TYPE_DEPTH_COMPARE
+    binding: u32 = 0,
+};
+
+pub const CompiledSpirv = struct {
+    words: []u32,
+    bindings: []BindingReflection,
+};
+
+/// Compiles a DXBC SM 4.0/5.0 shader bytecode container into SPIR-V 1.6 words plus
+/// declared descriptor binding reflection for exact Vulkan descriptor layout construction.
+pub fn compileDxbcWithReflection(allocator: std.mem.Allocator, bytes: []const u8, options: spirv.EmitOptions) !CompiledSpirv {
     var decoded = try dxbc.decodeModule(allocator, bytes);
     defer decoded.deinit(allocator);
 
@@ -35,7 +50,27 @@ pub fn compileDxbcToSpirvWithOptions(allocator: std.mem.Allocator, bytes: []cons
 
     _ = try ir.optimize(allocator, &ir_mod);
 
-    return spirv.emitSpirvWithOptions(allocator, &ir_mod, options);
+    const words = try spirv.emitSpirvWithOptions(allocator, &ir_mod, options);
+    errdefer allocator.free(words);
+
+    const refl = try allocator.alloc(BindingReflection, ir_mod.bindings.items.len);
+    for (ir_mod.bindings.items, 0..) |b, i| {
+        refl[i] = .{
+            .kind = @intFromEnum(b.kind),
+            .d3d_slot = @intCast(@min(b.d3d_slot, std.math.maxInt(u16))),
+            .ret_type = @intFromEnum(b.ret_type) | (if (b.is_depth_compare) RET_TYPE_DEPTH_COMPARE else 0),
+            .binding = b.binding,
+        };
+    }
+    return .{ .words = words, .bindings = refl };
+}
+
+/// Compiles a DXBC SM 4.0/5.0 shader bytecode container with explicit SPIR-V emission options
+/// (such as gating `OpDemoteToHelperInvocation` -> `OpKill` fallback on devices lacking the feature).
+pub fn compileDxbcToSpirvWithOptions(allocator: std.mem.Allocator, bytes: []const u8, options: spirv.EmitOptions) ![]u32 {
+    const res = try compileDxbcWithReflection(allocator, bytes, options);
+    allocator.free(res.bindings);
+    return res.words;
 }
 
 /// Compiles a DXSO SM 1.x–3.0 shader bytecode blob into a validated-layout
@@ -531,4 +566,210 @@ test "End-to-end compileDxbcToSpirv preserves partial output writes across if/el
     const spv = try compileDxbcToSpirv(allocator, bin);
     defer allocator.free(spv);
     try spirv.validateWithSpirvVal(allocator, spv, "e2e_partial_output_cf");
+}
+
+test "End-to-end compileDxbcToSpirv for SM5 switch, half-float, bitops, and gather4" {
+    const allocator = std.testing.allocator;
+    var words: std.ArrayList(u32) = .empty;
+    defer words.deinit(allocator);
+
+    try words.append(allocator, dxbc.encodeOpcodeToken(.dcl_temps, 2, 0));
+    try words.append(allocator, 3);
+    // dcl_resource t0, dcl_sampler s0
+    {
+        const s = words.items.len;
+        try words.append(allocator, 0);
+        try dxbc.appendSlotOperand(&words, allocator, .resource, 0);
+        try words.append(allocator, 0x5555);
+        words.items[s] = dxbc.encodeOpcodeToken(.dcl_resource, @intCast(words.items.len - s), @intFromEnum(dxbc.ResourceDim.texture2d));
+    }
+    {
+        const s = words.items.len;
+        try words.append(allocator, 0);
+        try dxbc.appendSlotOperand(&words, allocator, .sampler, 0);
+        words.items[s] = dxbc.encodeOpcodeToken(.dcl_sampler, @intCast(words.items.len - s), 0);
+    }
+
+    // f32tof16 r0, v0; f16tof32 r0, r0
+    {
+        const s = words.items.len;
+        try words.append(allocator, 0);
+        try dxbc.appendDstReg(&words, allocator, .temp, 0, 0xF);
+        try dxbc.appendSrcReg(&words, allocator, .input, 0, dxbc.SWIZZLE_XYZW, false, false);
+        words.items[s] = dxbc.encodeOpcodeToken(.f32tof16, @intCast(words.items.len - s), 0);
+    }
+    {
+        const s = words.items.len;
+        try words.append(allocator, 0);
+        try dxbc.appendDstReg(&words, allocator, .temp, 0, 0xF);
+        try dxbc.appendSrcReg(&words, allocator, .temp, 0, dxbc.SWIZZLE_XYZW, false, false);
+        words.items[s] = dxbc.encodeOpcodeToken(.f16tof32, @intCast(words.items.len - s), 0);
+    }
+    // bfi r1, l(4,4,4,4), l(2,2,2,2), l(3,3,3,3), l(0,0,0,0); ubfe r1, l(4,4,4,4), l(2,2,2,2), r1
+    {
+        const s = words.items.len;
+        try words.append(allocator, 0);
+        try dxbc.appendDstReg(&words, allocator, .temp, 1, 0xF);
+        try dxbc.appendImm4u(&words, allocator, .{ 4, 4, 4, 4 });
+        try dxbc.appendImm4u(&words, allocator, .{ 2, 2, 2, 2 });
+        try dxbc.appendImm4u(&words, allocator, .{ 3, 3, 3, 3 });
+        try dxbc.appendImm4u(&words, allocator, .{ 0, 0, 0, 0 });
+        words.items[s] = dxbc.encodeOpcodeToken(.bfi, @intCast(words.items.len - s), 0);
+    }
+    {
+        const s = words.items.len;
+        try words.append(allocator, 0);
+        try dxbc.appendDstReg(&words, allocator, .temp, 1, 0xF);
+        try dxbc.appendImm4u(&words, allocator, .{ 4, 4, 4, 4 });
+        try dxbc.appendImm4u(&words, allocator, .{ 2, 2, 2, 2 });
+        try dxbc.appendSrcReg(&words, allocator, .temp, 1, dxbc.SWIZZLE_XYZW, false, false);
+        words.items[s] = dxbc.encodeOpcodeToken(.ubfe, @intCast(words.items.len - s), 0);
+    }
+    // countbits r1, r1; firstbit_lo r1, r1
+    {
+        const s = words.items.len;
+        try words.append(allocator, 0);
+        try dxbc.appendDstReg(&words, allocator, .temp, 1, 0xF);
+        try dxbc.appendSrcReg(&words, allocator, .temp, 1, dxbc.SWIZZLE_XYZW, false, false);
+        words.items[s] = dxbc.encodeOpcodeToken(.countbits, @intCast(words.items.len - s), 0);
+    }
+    {
+        const s = words.items.len;
+        try words.append(allocator, 0);
+        try dxbc.appendDstReg(&words, allocator, .temp, 1, 0xF);
+        try dxbc.appendSrcReg(&words, allocator, .temp, 1, dxbc.SWIZZLE_XYZW, false, false);
+        words.items[s] = dxbc.encodeOpcodeToken(.firstbit_lo, @intCast(words.items.len - s), 0);
+    }
+    // gather4 r2, v0, t0, s0
+    {
+        const s = words.items.len;
+        try words.append(allocator, 0);
+        try dxbc.appendDstReg(&words, allocator, .temp, 2, 0xF);
+        try dxbc.appendSrcReg(&words, allocator, .input, 0, dxbc.SWIZZLE_XYZW, false, false);
+        try dxbc.appendSlotOperand(&words, allocator, .resource, 0);
+        try dxbc.appendSlotOperand(&words, allocator, .sampler, 0);
+        words.items[s] = dxbc.encodeOpcodeToken(.gather4, @intCast(words.items.len - s), 0);
+    }
+    // switch r1.x -> case 0 -> mov o0, r0 -> break -> default -> mov o0, r2 -> break -> endswitch
+    {
+        const s = words.items.len;
+        try words.append(allocator, 0);
+        try dxbc.appendSrcReg(&words, allocator, .temp, 1, dxbc.packSwizzle(0, 0, 0, 0), false, false);
+        words.items[s] = dxbc.encodeOpcodeToken(.switch_op, @intCast(words.items.len - s), 0);
+    }
+    {
+        const s = words.items.len;
+        try words.append(allocator, 0);
+        try dxbc.appendImm1u(&words, allocator, 0);
+        words.items[s] = dxbc.encodeOpcodeToken(.case_op, @intCast(words.items.len - s), 0);
+    }
+    {
+        const s = words.items.len;
+        try words.append(allocator, 0);
+        try dxbc.appendDstReg(&words, allocator, .output, 0, 0xF);
+        try dxbc.appendSrcReg(&words, allocator, .temp, 0, dxbc.SWIZZLE_XYZW, false, false);
+        words.items[s] = dxbc.encodeOpcodeToken(.mov, @intCast(words.items.len - s), 0);
+    }
+    try words.append(allocator, dxbc.encodeOpcodeToken(.break_op, 1, 0));
+    try words.append(allocator, dxbc.encodeOpcodeToken(.default_op, 1, 0));
+    {
+        const s = words.items.len;
+        try words.append(allocator, 0);
+        try dxbc.appendDstReg(&words, allocator, .output, 0, 0xF);
+        try dxbc.appendSrcReg(&words, allocator, .temp, 2, dxbc.SWIZZLE_XYZW, false, false);
+        words.items[s] = dxbc.encodeOpcodeToken(.mov, @intCast(words.items.len - s), 0);
+    }
+    try words.append(allocator, dxbc.encodeOpcodeToken(.break_op, 1, 0));
+    try words.append(allocator, dxbc.encodeOpcodeToken(.endswitch, 1, 0));
+    try words.append(allocator, dxbc.encodeOpcodeToken(.ret, 1, 0));
+
+    const bin = try dxbc.buildTestDxbc(
+        allocator,
+        .pixel,
+        5,
+        0,
+        &.{.{ .semantic_name = "TEXCOORD", .register = 0 }},
+        &.{.{ .semantic_name = "SV_Target", .system_value_type = .target, .register = 0 }},
+        words.items,
+    );
+    defer allocator.free(bin);
+
+    const spv = try compileDxbcToSpirv(allocator, bin);
+    defer allocator.free(spv);
+    try spirv.validateWithSpirvVal(allocator, spv, "e2e_sm5_switch_bitops");
+}
+
+test "End-to-end compileDxbcToSpirv for SM5 CS with TGSM, sync, atomics, and typed UAV image" {
+    const allocator = std.testing.allocator;
+    var words: std.ArrayList(u32) = .empty;
+    defer words.deinit(allocator);
+
+    try words.append(allocator, dxbc.encodeOpcodeToken(.dcl_thread_group, 4, 0));
+    try words.appendSlice(allocator, &.{ 8, 8, 1 });
+    try words.append(allocator, dxbc.encodeOpcodeToken(.dcl_temps, 2, 0));
+    try words.append(allocator, 1);
+
+    // dcl_tgsm_structured g0, 16, 64
+    {
+        const s = words.items.len;
+        try words.append(allocator, 0);
+        try dxbc.appendSlotOperand(&words, allocator, .thread_group_shared_memory, 0);
+        try words.appendSlice(allocator, &.{ 16, 64 });
+        words.items[s] = dxbc.encodeOpcodeToken(.dcl_tgsm_structured, @intCast(words.items.len - s), 0);
+    }
+    // dcl_uav_typed_texture2d u0
+    {
+        const s = words.items.len;
+        try words.append(allocator, 0);
+        try dxbc.appendSlotOperand(&words, allocator, .unordered_access_view, 0);
+        try words.append(allocator, 0x5555);
+        words.items[s] = dxbc.encodeOpcodeToken(.dcl_uav_typed, @intCast(words.items.len - s), @intFromEnum(dxbc.ResourceDim.texture2d));
+    }
+    // store_tgsm_structured g0, vThreadIDInGroup.x, l(0), l(1,2,3,4)
+    {
+        const s = words.items.len;
+        try words.append(allocator, 0);
+        try dxbc.appendDstReg(&words, allocator, .thread_group_shared_memory, 0, 0xF);
+        try dxbc.appendSpecialSrc(&words, allocator, .input_thread_id_in_group, dxbc.packSwizzle(0, 0, 0, 0));
+        try dxbc.appendImm1u(&words, allocator, 0);
+        try dxbc.appendImm4f(&words, allocator, .{ 1.0, 2.0, 3.0, 4.0 });
+        words.items[s] = dxbc.encodeOpcodeToken(.store_structured, @intCast(words.items.len - s), 0);
+    }
+    // sync_g_t (controls bits 0|1 = 3)
+    try words.append(allocator, dxbc.encodeOpcodeToken(.sync, 1, 3));
+    // atomic_iadd g0, l(0, 0, 0, 0), l(1)
+    {
+        const s = words.items.len;
+        try words.append(allocator, 0);
+        try dxbc.appendSlotOperand(&words, allocator, .thread_group_shared_memory, 0);
+        try dxbc.appendImm4u(&words, allocator, .{ 0, 0, 0, 0 });
+        try dxbc.appendImm1u(&words, allocator, 1);
+        words.items[s] = dxbc.encodeOpcodeToken(.atomic_iadd, @intCast(words.items.len - s), 0);
+    }
+    // ld_uav_typed r0, vThreadGroupID.xyzw, u0
+    {
+        const s = words.items.len;
+        try words.append(allocator, 0);
+        try dxbc.appendDstReg(&words, allocator, .temp, 0, 0xF);
+        try dxbc.appendSpecialSrc(&words, allocator, .input_thread_group_id, dxbc.SWIZZLE_XYZW);
+        try dxbc.appendSlotOperand(&words, allocator, .unordered_access_view, 0);
+        words.items[s] = dxbc.encodeOpcodeToken(.ld_uav_typed, @intCast(words.items.len - s), 0);
+    }
+    // store_uav_typed u0, vThreadID.xyzw, r0
+    {
+        const s = words.items.len;
+        try words.append(allocator, 0);
+        try dxbc.appendDstReg(&words, allocator, .unordered_access_view, 0, 0xF);
+        try dxbc.appendSpecialSrc(&words, allocator, .input_thread_id, dxbc.SWIZZLE_XYZW);
+        try dxbc.appendSrcReg(&words, allocator, .temp, 0, dxbc.SWIZZLE_XYZW, false, false);
+        words.items[s] = dxbc.encodeOpcodeToken(.store_uav_typed, @intCast(words.items.len - s), 0);
+    }
+    try words.append(allocator, dxbc.encodeOpcodeToken(.ret, 1, 0));
+
+    const bin = try dxbc.buildTestDxbc(allocator, .compute, 5, 0, &.{}, &.{}, words.items);
+    defer allocator.free(bin);
+
+    const spv = try compileDxbcToSpirv(allocator, bin);
+    defer allocator.free(spv);
+    try spirv.validateWithSpirvVal(allocator, spv, "e2e_sm5_cs_tgsm_uav");
 }

@@ -1929,13 +1929,7 @@ const Lowerer = struct {
                 return @intCast(idx);
             }
         }
-        const stage_off = ir.BindingBase.stageOffset(self.ir_mod.stage);
-        const binding_num: u32 = stage_off + switch (kind) {
-            .uniform_buffer => ir.BindingBase.cbuffer + slot,
-            .sampled_image_2d, .storage_buffer_ro => ir.BindingBase.srv + slot,
-            .sampler => ir.BindingBase.sampler + slot,
-            .storage_buffer_rw => ir.BindingBase.uav + slot,
-        };
+        const binding_num = ir.BindingBase.bindingFor(self.ir_mod.stage, kind, slot);
         const idx: u32 = @intCast(self.ir_mod.bindings.items.len);
         try self.ir_mod.bindings.append(self.allocator, .{
             .kind = kind,
@@ -2840,22 +2834,28 @@ fn mapStage(pt: dxbc.ProgramType) DxilError!ir.ShaderStage {
 
 fn mapBuiltin(stage: ir.ShaderStage, dir: ir.IoDirection, sv: dxbc.SystemValueType, sem: []const u8) ir.Builtin {
     switch (sv) {
-        .position => return if (stage == .fragment and dir == .input) .frag_coord else .position,
-        .target => return .frag_color,
-        .depth => return .frag_depth,
-        .is_front_face => return .front_facing,
-        .vertex_id => return .vertex_id,
-        .instance_id => return .instance_id,
+        .position => {
+            if (stage == .fragment and dir == .input) return .frag_coord;
+            if ((stage == .vertex and dir == .output) or stage == .geometry) return .position;
+            return .none;
+        },
+        .target => return if (stage == .fragment and dir == .output) .frag_color else .none,
+        .depth => return if (stage == .fragment and dir == .output) .frag_depth else .none,
+        .is_front_face => return if (stage == .fragment and dir == .input) .front_facing else .none,
+        .vertex_id => return if (stage == .vertex and dir == .input) .vertex_id else .none,
+        .instance_id => return if (stage == .vertex and dir == .input) .instance_id else .none,
         else => {},
     }
     if (std.ascii.eqlIgnoreCase(sem, "SV_Position")) {
-        return if (stage == .fragment and dir == .input) .frag_coord else .position;
+        if (stage == .fragment and dir == .input) return .frag_coord;
+        if ((stage == .vertex and dir == .output) or stage == .geometry) return .position;
+        return .none;
     }
-    if (std.ascii.eqlIgnoreCase(sem, "SV_Target")) return .frag_color;
-    if (std.ascii.eqlIgnoreCase(sem, "SV_Depth")) return .frag_depth;
-    if (std.ascii.eqlIgnoreCase(sem, "SV_IsFrontFace")) return .front_facing;
-    if (std.ascii.eqlIgnoreCase(sem, "SV_VertexID")) return .vertex_id;
-    if (std.ascii.eqlIgnoreCase(sem, "SV_InstanceID")) return .instance_id;
+    if (std.ascii.eqlIgnoreCase(sem, "SV_Target")) return if (stage == .fragment and dir == .output) .frag_color else .none;
+    if (std.ascii.eqlIgnoreCase(sem, "SV_Depth")) return if (stage == .fragment and dir == .output) .frag_depth else .none;
+    if (std.ascii.eqlIgnoreCase(sem, "SV_IsFrontFace")) return if (stage == .fragment and dir == .input) .front_facing else .none;
+    if (std.ascii.eqlIgnoreCase(sem, "SV_VertexID")) return if (stage == .vertex and dir == .input) .vertex_id else .none;
+    if (std.ascii.eqlIgnoreCase(sem, "SV_InstanceID")) return if (stage == .vertex and dir == .input) .instance_id else .none;
     return .none;
 }
 

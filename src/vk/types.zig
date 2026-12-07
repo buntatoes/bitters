@@ -42,11 +42,13 @@ pub const CommandBuffer = ?*anyopaque;
 // Non-dispatchable handles (always 64-bit per Vulkan spec across 32-bit and 64-bit targets)
 pub const DeviceMemory = u64;
 pub const Buffer = u64;
+pub const BufferView = u64;
 pub const Image = u64;
 pub const ImageView = u64;
 pub const Sampler = u64;
 pub const Semaphore = u64;
 pub const Fence = u64;
+pub const QueryPool = u64;
 pub const CommandPool = u64;
 pub const Pipeline = u64;
 pub const PipelineLayout = u64;
@@ -93,9 +95,12 @@ pub const StructureType = enum(u32) {
     memory_allocate_info = 5,
     fence_create_info = 8,
     semaphore_create_info = 9,
+    query_pool_create_info = 11,
     buffer_create_info = 12,
+    buffer_view_create_info = 13,
     image_create_info = 14,
     image_view_create_info = 15,
+    image_view_usage_create_info = 1000117002,
     command_pool_create_info = 39,
     command_buffer_allocate_info = 40,
     command_buffer_begin_info = 42,
@@ -111,6 +116,7 @@ pub const StructureType = enum(u32) {
     pipeline_color_blend_state_create_info = 26,
     pipeline_dynamic_state_create_info = 27,
     graphics_pipeline_create_info = 28,
+    compute_pipeline_create_info = 29,
     pipeline_layout_create_info = 30,
     sampler_create_info = 31,
     descriptor_set_layout_create_info = 32,
@@ -134,6 +140,8 @@ pub const StructureType = enum(u32) {
     physical_device_robustness_2_features_ext = 1000286000,
     physical_device_custom_border_color_features_ext = 1000287002,
     physical_device_graphics_pipeline_library_features_ext = 1000320000,
+    physical_device_image_view_min_lod_features_ext = 1000391000,
+    image_view_min_lod_create_info_ext = 1000391001,
     physical_device_vulkan_1_2_features = 51,
     physical_device_vulkan_1_3_features = 53,
     physical_device_vulkan_1_4_features = 55,
@@ -345,6 +353,7 @@ pub const PipelineStageFlags2 = struct {
     pub const DRAW_INDIRECT: u64 = 1 << 1;
     pub const VERTEX_INPUT: u64 = 1 << 2;
     pub const VERTEX_SHADER: u64 = 1 << 3;
+    pub const GEOMETRY_SHADER: u64 = 1 << 6;
     pub const FRAGMENT_SHADER: u64 = 1 << 7;
     pub const EARLY_FRAGMENT_TESTS: u64 = 1 << 8;
     pub const LATE_FRAGMENT_TESTS: u64 = 1 << 9;
@@ -688,6 +697,12 @@ pub const PhysicalDeviceDepthClipEnableFeaturesEXT = extern struct {
     depthClipEnable: u32 = 0,
 };
 
+pub const PhysicalDeviceImageViewMinLodFeaturesEXT = extern struct {
+    sType: StructureType = .physical_device_image_view_min_lod_features_ext,
+    pNext: ?*anyopaque = null,
+    minLod: u32 = 0,
+};
+
 pub const PhysicalDeviceSparseProperties = extern struct {
     residencyStandard2DBlockShape: u32 = 0,
     residencyStandard2DMultisampleBlockShape: u32 = 0,
@@ -864,14 +879,18 @@ pub const DependencyInfo = extern struct {
 pub const BufferUsageFlags = struct {
     pub const TRANSFER_SRC: u32 = 0x0000_0001;
     pub const TRANSFER_DST: u32 = 0x0000_0002;
+    pub const UNIFORM_TEXEL_BUFFER: u32 = 0x0000_0004;
+    pub const STORAGE_TEXEL_BUFFER: u32 = 0x0000_0008;
     pub const UNIFORM_BUFFER: u32 = 0x0000_0010;
     pub const STORAGE_BUFFER: u32 = 0x0000_0020;
     pub const INDEX_BUFFER: u32 = 0x0000_0040;
     pub const VERTEX_BUFFER: u32 = 0x0000_0080;
+    pub const INDIRECT_BUFFER: u32 = 0x0000_0100;
 };
 
 pub const ShaderStageFlags = struct {
     pub const VERTEX: u32 = 0x0000_0001;
+    pub const GEOMETRY: u32 = 0x0000_0008;
     pub const FRAGMENT: u32 = 0x0000_0010;
     pub const COMPUTE: u32 = 0x0000_0020;
     pub const ALL_GRAPHICS: u32 = 0x0000_001F;
@@ -881,6 +900,8 @@ pub const DescriptorType = enum(u32) {
     sampler = 0,
     sampled_image = 2,
     storage_image = 3,
+    uniform_texel_buffer = 4,
+    storage_texel_buffer = 5,
     uniform_buffer = 6,
     storage_buffer = 7,
 };
@@ -1053,6 +1074,28 @@ pub const ComponentMapping = extern struct {
     g: u32 = 0,
     b: u32 = 0,
     a: u32 = 0,
+};
+
+pub const BufferViewCreateInfo = extern struct {
+    sType: StructureType = .buffer_view_create_info,
+    pNext: ?*const anyopaque = null,
+    flags: u32 = 0,
+    buffer: Buffer = NULL_HANDLE,
+    format: Format = .r32g32b32a32_sfloat,
+    offset: u64 = 0,
+    range: u64 = WHOLE_SIZE,
+};
+
+pub const ImageViewUsageCreateInfo = extern struct {
+    sType: StructureType = .image_view_usage_create_info,
+    pNext: ?*const anyopaque = null,
+    usage: u32 = 0,
+};
+
+pub const ImageViewMinLodCreateInfoEXT = extern struct {
+    sType: StructureType = .image_view_min_lod_create_info_ext,
+    pNext: ?*const anyopaque = null,
+    minLod: f32 = 0.0,
 };
 
 pub const ImageViewCreateInfo = extern struct {
@@ -1353,6 +1396,16 @@ pub const GraphicsPipelineCreateInfo = extern struct {
     basePipelineIndex: i32 = -1,
 };
 
+pub const ComputePipelineCreateInfo = extern struct {
+    sType: StructureType = .compute_pipeline_create_info,
+    pNext: ?*const anyopaque = null,
+    flags: u32 = 0,
+    stage: PipelineShaderStageCreateInfo,
+    layout: PipelineLayout = NULL_HANDLE,
+    basePipelineHandle: Pipeline = NULL_HANDLE,
+    basePipelineIndex: i32 = -1,
+};
+
 pub const CommandPoolCreateInfo = extern struct {
     sType: StructureType = .command_pool_create_info,
     pNext: ?*const anyopaque = null,
@@ -1373,6 +1426,12 @@ pub const CommandBufferBeginInfo = extern struct {
     pNext: ?*const anyopaque = null,
     flags: u32 = 1, // ONE_TIME_SUBMIT
     pInheritanceInfo: ?*const anyopaque = null,
+};
+
+pub const ClearColorValue = extern union {
+    float32: [4]f32,
+    int32: [4]i32,
+    uint32: [4]u32,
 };
 
 pub const ClearValue = extern union {
@@ -1413,6 +1472,12 @@ pub const ImageSubresourceLayers = extern struct {
     layerCount: u32 = 1,
 };
 
+pub const BufferCopy = extern struct {
+    srcOffset: u64 = 0,
+    dstOffset: u64 = 0,
+    size: u64 = 0,
+};
+
 pub const BufferImageCopy = extern struct {
     bufferOffset: u64 = 0,
     bufferRowLength: u32 = 0,
@@ -1427,6 +1492,14 @@ pub const ImageBlit = extern struct {
     srcOffsets: [2]Offset3D = .{ .{}, .{} },
     dstSubresource: ImageSubresourceLayers = .{},
     dstOffsets: [2]Offset3D = .{ .{}, .{} },
+};
+
+pub const ImageCopy = extern struct {
+    srcSubresource: ImageSubresourceLayers = .{},
+    srcOffset: Offset3D = .{},
+    dstSubresource: ImageSubresourceLayers = .{},
+    dstOffset: Offset3D = .{},
+    extent: Extent3D = .{},
 };
 
 pub const SubmitInfo = extern struct {
@@ -1445,6 +1518,15 @@ pub const FenceCreateInfo = extern struct {
     sType: StructureType = .fence_create_info,
     pNext: ?*const anyopaque = null,
     flags: u32 = 0,
+};
+
+pub const QueryPoolCreateInfo = extern struct {
+    sType: StructureType = .query_pool_create_info,
+    pNext: ?*const anyopaque = null,
+    flags: u32 = 0,
+    queryType: u32 = 0, // 0 = VK_QUERY_TYPE_OCCLUSION
+    queryCount: u32 = 0,
+    pipelineStatistics: u32 = 0,
 };
 
 test "Vulkan ABI struct sizes and API version packing" {

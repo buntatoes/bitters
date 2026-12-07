@@ -1,0 +1,402 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright (c) 2026 buntatoes
+#
+# DXGI swapchain configuration, present mode negotiation, color-space mapping,
+# and frame pacer math in freestanding H (no GC, no libc).
+
+const max_fps_ceiling: U32 = 500
+const default_max_fps: U32 = 500
+
+const vk_present_immediate: U32 = 0
+const vk_present_mailbox: U32 = 1
+const vk_present_fifo: U32 = 2
+const vk_present_fifo_latest_ready_ext: U32 = 1000361000
+
+const vk_cs_srgb_nonlinear: U32 = 0
+const vk_cs_extended_srgb_linear_ext: U32 = 1000104002
+const vk_cs_hdr10_st2084_ext: U32 = 1000104008
+
+const vk_fmt_undefined: U32 = 0
+const vk_fmt_r8g8b8a8_unorm: U32 = 37
+const vk_fmt_r8g8b8a8_srgb: U32 = 43
+const vk_fmt_b8g8r8a8_unorm: U32 = 44
+const vk_fmt_b8g8r8a8_srgb: U32 = 50
+
+const vk_usage_transfer_src: U32 = 0x00000001
+const vk_usage_transfer_dst: U32 = 0x00000002
+const vk_usage_color_attachment: U32 = 0x00000010
+
+const vk_alpha_opaque: U32 = 0x00000001
+const vk_alpha_pre_multiplied: U32 = 0x00000002
+const vk_alpha_post_multiplied: U32 = 0x00000004
+const vk_alpha_inherit: U32 = 0x00000008
+
+@[repr(C)]
+struct SwapchainSurfaceCaps
+  min_image_count: U32
+  max_image_count: U32
+  current_w: U32
+  current_h: U32
+  min_w: U32
+  min_h: U32
+  max_w: U32
+  max_h: U32
+  supported_composite_alpha: U32
+  supported_usage_flags: U32
+end
+
+@[repr(C)]
+struct SwapchainResolvedConfig
+  min_image_count: U32
+  image_format: U32
+  image_color_space: U32
+  image_usage: U32
+  composite_alpha: U32
+  present_mode: U32
+  extent_w: U32
+  extent_h: U32
+end
+
+def is_ascii_ws(b: U8) -> Bool
+  return b == 32.to_u8 or b == 9.to_u8 or b == 13.to_u8 or b == 10.to_u8
+end
+
+def ascii_lower(b: U8) -> U8
+  if b >= 65.to_u8 and b <= 90.to_u8
+    return b + 32.to_u8
+  end
+  return b
+end
+
+def parse_fps_str(ptr: Ptr[U8], len: Usize) -> U32
+  if len == 0.to_usize
+    return 0xFFFFFFFF
+  end
+  start: Usize = 0
+  while start < len and is_ascii_ws(ptr[start])
+    start = start + 1
+  end
+  end_idx: Usize = len
+  while end_idx > start and is_ascii_ws(ptr[end_idx - 1])
+    end_idx = end_idx - 1
+  end
+  if end_idx <= start
+    return 0xFFFFFFFF
+  end
+  n: Usize = end_idx - start
+  if n == 1.to_usize and ptr[start] == 48.to_u8
+    return 0
+  end
+  if n == 9.to_usize
+    c0: U8 = ascii_lower(ptr[start + 0])
+    c1: U8 = ascii_lower(ptr[start + 1])
+    c2: U8 = ascii_lower(ptr[start + 2])
+    c3: U8 = ascii_lower(ptr[start + 3])
+    c4: U8 = ascii_lower(ptr[start + 4])
+    c5: U8 = ascii_lower(ptr[start + 5])
+    c6: U8 = ascii_lower(ptr[start + 6])
+    c7: U8 = ascii_lower(ptr[start + 7])
+    c8: U8 = ascii_lower(ptr[start + 8])
+    if c0 == 117.to_u8 and c1 == 110.to_u8 and c2 == 108.to_u8 and c3 == 105.to_u8 and c4 == 109.to_u8 and c5 == 105.to_u8 and c6 == 116.to_u8 and c7 == 101.to_u8 and c8 == 100.to_u8
+      return 0
+    end
+  end
+  val: U64 = 0
+  i: Usize = start
+  while i < end_idx
+    ch: U8 = ptr[i]
+    if ch < 48.to_u8 or ch > 57.to_u8
+      return default_max_fps
+    end
+    d: U64 = (ch - 48.to_u8).to_u64
+    val = val * 10 + d
+    if val > 0xFFFFFFFF
+      return default_max_fps
+    end
+    i = i + 1
+  end
+  if val == 0
+    return 0
+  end
+  if val > max_fps_ceiling.to_u64
+    return max_fps_ceiling
+  end
+  return val.to_u32
+end
+
+def swapchain_parse_fps_limit(bitters_ptr: Ptr[U8], bitters_len: Usize, pisco_ptr: Ptr[U8], pisco_len: Usize) -> U32
+  r1: U32 = parse_fps_str(bitters_ptr, bitters_len)
+  if r1 != 0xFFFFFFFF
+    return r1
+  end
+  r2: U32 = parse_fps_str(pisco_ptr, pisco_len)
+  if r2 != 0xFFFFFFFF
+    return r2
+  end
+  return default_max_fps
+end
+
+def swapchain_frame_interval_ns(fps_limit: U32) -> U64
+  if fps_limit == 0
+    return 0
+  end
+  eff: U64 = fps_limit.to_u64
+  if eff > max_fps_ceiling.to_u64
+    eff = max_fps_ceiling.to_u64
+  end
+  return 1000000000 / eff
+end
+
+def swapchain_compute_sleep_ns(last_present_ns: U64, now_ns: U64, fps_limit: U32) -> U64
+  if fps_limit == 0 or last_present_ns == 0 or now_ns < last_present_ns
+    return 0
+  end
+  interval: U64 = swapchain_frame_interval_ns(fps_limit)
+  elapsed: U64 = now_ns - last_present_ns
+  if elapsed >= interval
+    return 0
+  end
+  return interval - elapsed
+end
+
+# Maps DXGI_COLOR_SPACE_TYPE to VkColorSpaceKHR (returns 0xFFFFFFFF if unsupported).
+def dxgi_color_space_to_vk(cs: U32) -> U32
+  if cs == 0
+    return vk_cs_srgb_nonlinear
+  end
+  if cs == 1
+    return vk_cs_extended_srgb_linear_ext
+  end
+  if cs == 12
+    return vk_cs_hdr10_st2084_ext
+  end
+  return 0xFFFFFFFF
+end
+
+def swapchain_choose_composite_alpha(supported_mask: U32) -> U32
+  if (supported_mask & vk_alpha_opaque) != 0
+    return vk_alpha_opaque
+  end
+  if (supported_mask & vk_alpha_pre_multiplied) != 0
+    return vk_alpha_pre_multiplied
+  end
+  if (supported_mask & vk_alpha_post_multiplied) != 0
+    return vk_alpha_post_multiplied
+  end
+  if (supported_mask & vk_alpha_inherit) != 0
+    return vk_alpha_inherit
+  end
+  if supported_mask != 0
+    bit: U32 = 1
+    shift: U32 = 0
+    while shift < 32
+      if (supported_mask & bit) != 0
+        return bit
+      end
+      bit = bit << 1
+      shift = shift + 1
+    end
+  end
+  return vk_alpha_opaque
+end
+
+def has_present_mode(modes: Ptr[U32], count: Usize, target: U32) -> Bool
+  i: Usize = 0
+  while i < count
+    if modes[i] == target
+      return true
+    end
+    i = i + 1
+  end
+  return false
+end
+
+def swapchain_choose_present_mode(modes: Ptr[U32], count: Usize, sync_interval: U32, allow_tearing: Bool) -> U32
+  if sync_interval >= 1
+    if has_present_mode(modes, count, vk_present_fifo_latest_ready_ext)
+      return vk_present_fifo_latest_ready_ext
+    end
+    return vk_present_fifo
+  end
+  if allow_tearing and has_present_mode(modes, count, vk_present_immediate)
+    return vk_present_immediate
+  end
+  if has_present_mode(modes, count, vk_present_mailbox)
+    return vk_present_mailbox
+  end
+  if has_present_mode(modes, count, vk_present_fifo_latest_ready_ext)
+    return vk_present_fifo_latest_ready_ext
+  end
+  if has_present_mode(modes, count, vk_present_immediate)
+    return vk_present_immediate
+  end
+  return vk_present_fifo
+end
+
+def clamp_u32(v: U32, lo: U32, hi: U32) -> U32
+  if v < lo
+    return lo
+  end
+  if v > hi
+    return hi
+  end
+  return v
+end
+
+# Formats array is packed as pairs of u32: [fmt0, cs0, fmt1, cs1, ...] matching VkSurfaceFormatKHR.
+def swapchain_resolve_config(caps: SwapchainSurfaceCaps, fmt_pairs: Ptr[U32], fmt_count: Usize, modes: Ptr[U32], mode_count: Usize, requested_count: U32, requested_fmt: U32, requested_dxgi_cs: U32, vendor_max_images: U32, requested_w: U32, requested_h: U32, scale_to_surface_extent: Bool, sync_interval: U32, allow_tearing: Bool) -> SwapchainResolvedConfig
+  present_mode: U32 = swapchain_choose_present_mode(modes, mode_count, sync_interval, allow_tearing)
+
+  mapped_cs: U32 = dxgi_color_space_to_vk(requested_dxgi_cs)
+  desired_cs: U32 = mapped_cs
+  if mapped_cs == 0xFFFFFFFF
+    desired_cs = vk_cs_srgb_nonlinear
+  end
+  chosen_fmt: U32 = requested_fmt
+  if requested_fmt == vk_fmt_undefined
+    chosen_fmt = vk_fmt_b8g8r8a8_unorm
+  end
+  chosen_cs: U32 = vk_cs_srgb_nonlinear
+
+  if fmt_count > 0.to_usize
+    matched: Bool = false
+    i: Usize = 0
+    while i < fmt_count
+      sf_fmt: U32 = fmt_pairs[i * 2]
+      sf_cs: U32 = fmt_pairs[i * 2 + 1]
+      if sf_fmt == chosen_fmt and sf_cs == desired_cs
+        chosen_cs = sf_cs
+        matched = true
+        break
+      end
+      i = i + 1
+    end
+    if !matched and desired_cs != vk_cs_srgb_nonlinear
+      i = 0
+      while i < fmt_count
+        sf_fmt: U32 = fmt_pairs[i * 2]
+        sf_cs: U32 = fmt_pairs[i * 2 + 1]
+        if sf_cs == desired_cs
+          chosen_fmt = sf_fmt
+          chosen_cs = sf_cs
+          matched = true
+          break
+        end
+        i = i + 1
+      end
+    end
+    if !matched
+      i = 0
+      while i < fmt_count
+        sf_fmt: U32 = fmt_pairs[i * 2]
+        sf_cs: U32 = fmt_pairs[i * 2 + 1]
+        if sf_fmt == chosen_fmt
+          chosen_cs = sf_cs
+          matched = true
+          break
+        end
+        i = i + 1
+      end
+    end
+    if !matched
+      want_srgb: Bool = chosen_fmt == vk_fmt_r8g8b8a8_srgb or chosen_fmt == vk_fmt_b8g8r8a8_srgb
+      chosen_fmt = fmt_pairs[0]
+      chosen_cs = fmt_pairs[1]
+      found_exact_gamma: Bool = false
+      i = 0
+      while i < fmt_count
+        sf_fmt: U32 = fmt_pairs[i * 2]
+        sf_cs: U32 = fmt_pairs[i * 2 + 1]
+        is_srgb: Bool = sf_fmt == vk_fmt_b8g8r8a8_srgb or sf_fmt == vk_fmt_r8g8b8a8_srgb
+        is_unorm: Bool = sf_fmt == vk_fmt_b8g8r8a8_unorm or sf_fmt == vk_fmt_r8g8b8a8_unorm
+        if (want_srgb and is_srgb) or (!want_srgb and is_unorm)
+          chosen_fmt = sf_fmt
+          chosen_cs = sf_cs
+          found_exact_gamma = true
+          break
+        end
+        i = i + 1
+      end
+      if !found_exact_gamma
+        i = 0
+        while i < fmt_count
+          sf_fmt: U32 = fmt_pairs[i * 2]
+          sf_cs: U32 = fmt_pairs[i * 2 + 1]
+          if sf_fmt == vk_fmt_b8g8r8a8_unorm or sf_fmt == vk_fmt_r8g8b8a8_unorm
+            chosen_fmt = sf_fmt
+            chosen_cs = sf_cs
+            break
+          end
+          i = i + 1
+        end
+      end
+    end
+  end
+
+  extent_w: U32 = requested_w
+  extent_h: U32 = requested_h
+  if scale_to_surface_extent and caps.current_w != 0xFFFFFFFF and caps.current_w > 0 and caps.current_h > 0
+    extent_w = caps.current_w
+    extent_h = caps.current_h
+  else
+    if caps.min_w > 0 and caps.max_w >= caps.min_w
+      extent_w = clamp_u32(extent_w, caps.min_w, caps.max_w)
+    end
+    if caps.min_h > 0 and caps.max_h >= caps.min_h
+      extent_h = clamp_u32(extent_h, caps.min_h, caps.max_h)
+    end
+  end
+
+  min_desired: U32 = 2
+  if present_mode == vk_present_mailbox or present_mode == vk_present_immediate or present_mode == vk_present_fifo_latest_ready_ext
+    min_desired = 3
+  end
+  desired_imgs: U32 = min_desired
+  if requested_count > min_desired
+    desired_imgs = requested_count
+  end
+
+  if vendor_max_images > 0
+    floor_imgs: U32 = 1
+    if caps.min_image_count > 1
+      floor_imgs = caps.min_image_count
+    end
+    eff_cap: U32 = floor_imgs
+    if vendor_max_images > floor_imgs
+      eff_cap = vendor_max_images
+    end
+    if caps.max_image_count > 0
+      eff_cap = clamp_u32(vendor_max_images, floor_imgs, caps.max_image_count)
+    end
+    if desired_imgs > eff_cap
+      desired_imgs = eff_cap
+    end
+  end
+  if caps.min_image_count > 0 and desired_imgs < caps.min_image_count
+    desired_imgs = caps.min_image_count
+  end
+  if caps.max_image_count > 0 and desired_imgs > caps.max_image_count
+    desired_imgs = caps.max_image_count
+  end
+
+  desired_usage: U32 = vk_usage_color_attachment | vk_usage_transfer_dst | vk_usage_transfer_src
+  masked_usage: U32 = vk_usage_color_attachment
+  if caps.supported_usage_flags != 0
+    masked_usage = desired_usage & caps.supported_usage_flags
+  end
+  final_usage: U32 = vk_usage_color_attachment
+  if masked_usage != 0
+    final_usage = masked_usage
+  end
+
+  return SwapchainResolvedConfig.new(
+    desired_imgs,
+    chosen_fmt,
+    chosen_cs,
+    final_usage,
+    swapchain_choose_composite_alpha(caps.supported_composite_alpha),
+    present_mode,
+    extent_w,
+    extent_h,
+  )
+end

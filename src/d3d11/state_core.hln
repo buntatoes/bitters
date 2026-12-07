@@ -1,0 +1,293 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright (c) 2026 buntatoes
+#
+# Native H D3D11 -> Vulkan pipeline/sampler/blend/depth/stencil state tables,
+# mipmap dimension math, and backbuffer luminance / color-bucket pixel analyzer.
+
+@[repr(C)]
+struct VkFilterSpec
+  min: U32
+  mag: U32
+  mip: U32
+end
+
+@[repr(U8)]
+enum PixelFormatClass
+  rgba8 = 0
+  bgra8 = 1
+  r10g10b10a2 = 2
+end
+
+@[repr(C)]
+struct Rgb8
+  r: U8
+  g: U8
+  b: U8
+  pad: U8
+end
+
+@[repr(C)]
+struct BackbufferProbeStats
+  width: U32
+  height: U32
+  sampled_pixels: U32
+  mean_luma: U32
+  nonblack_pct: U32
+  bright_pct: U32
+  color_buckets: U32
+end
+
+@[nogc]
+def d3d_topology_to_vk(topo: U32) -> U32
+  if topo == 1
+    return 0 # POINTLIST
+  elsif topo == 2
+    return 1 # LINELIST
+  elsif topo == 3
+    return 2 # LINESTRIP
+  elsif topo == 4
+    return 3 # TRIANGLELIST
+  elsif topo == 5
+    return 4 # TRIANGLESTRIP
+  end
+  3
+end
+
+@[nogc]
+def d3d_cull_mode_to_vk(cull: U32) -> U32
+  if cull == 1
+    return 0 # NONE
+  elsif cull == 2
+    return 1 # FRONT
+  elsif cull == 3
+    return 2 # BACK
+  end
+  0
+end
+
+@[nogc]
+def d3d_compare_func_to_vk(func: U32) -> U32
+  if func >= 1 and func <= 8
+    return func - 1
+  end
+  1
+end
+
+@[nogc]
+def d3d_blend_factor_to_vk(factor: U32) -> U32
+  if factor == 1
+    return 0  # ZERO
+  elsif factor == 2
+    return 1  # ONE
+  elsif factor == 3
+    return 2  # SRC_COLOR
+  elsif factor == 4
+    return 3  # INV_SRC_COLOR
+  elsif factor == 5
+    return 6  # SRC_ALPHA
+  elsif factor == 6
+    return 7  # INV_SRC_ALPHA
+  elsif factor == 7
+    return 8  # DEST_ALPHA
+  elsif factor == 8
+    return 9  # INV_DEST_ALPHA
+  elsif factor == 9
+    return 4  # DEST_COLOR
+  elsif factor == 10
+    return 5  # INV_DEST_COLOR
+  elsif factor == 11
+    return 14 # SRC_ALPHA_SAT
+  elsif factor == 14
+    return 10 # BLEND_FACTOR -> CONSTANT_COLOR
+  elsif factor == 15
+    return 11 # INV_BLEND_FACTOR -> ONE_MINUS_CONSTANT_COLOR
+  elsif factor == 16
+    return 15 # SRC1_COLOR
+  elsif factor == 17
+    return 16 # INV_SRC1_COLOR
+  elsif factor == 18
+    return 17 # SRC1_ALPHA
+  elsif factor == 19
+    return 18 # INV_SRC1_ALPHA
+  end
+  1
+end
+
+@[nogc]
+def d3d_blend_op_to_vk(op: U32) -> U32
+  if op >= 1 and op <= 5
+    return op - 1
+  end
+  0
+end
+
+@[nogc]
+def d3d_address_mode_to_vk(mode: U32) -> U32
+  if mode >= 1 and mode <= 4
+    return mode - 1
+  end
+  2
+end
+
+@[nogc]
+def d3d_stencil_op_to_vk(op: U32) -> U32
+  if op >= 1 and op <= 8
+    return op - 1
+  end
+  0
+end
+
+@[nogc]
+def d3d_border_color_to_vk(r: F32, g: F32, b: F32, a: F32) -> U32
+  half: F32 = 0.5.to_f32
+  if r >= half or g >= half or b >= half
+    return 4 # VK_BORDER_COLOR_FLOAT_OPAQUE_WHITE
+  end
+  if a >= half
+    return 2 # VK_BORDER_COLOR_FLOAT_OPAQUE_BLACK
+  end
+  0 # VK_BORDER_COLOR_FLOAT_TRANSPARENT_BLACK
+end
+
+@[nogc]
+def d3d_filter_to_vk(filter: U32) -> VkFilterSpec
+  min_f: U32 = 0
+  if (filter & 0x10) != 0
+    min_f = 1
+  end
+  mag_f: U32 = 0
+  if (filter & 0x04) != 0
+    mag_f = 1
+  end
+  mip_f: U32 = 0
+  if (filter & 0x01) != 0
+    mip_f = 1
+  end
+  VkFilterSpec.new(min_f, mag_f, mip_f)
+end
+
+@[nogc]
+def compute_full_mip_levels(w: U32, h: U32, d: U32) -> U32
+  dim = w
+  if h > dim
+    dim = h
+  end
+  if d > dim
+    dim = d
+  end
+  if dim <= 1
+    return 1
+  end
+  mips: U32 = 1
+  while dim > 1
+    dim = dim >> 1
+    mips += 1
+  end
+  mips
+end
+
+@[nogc]
+def mip_dim(dim: U32, mip: U32) -> U32
+  if mip >= 32
+    return 1
+  end
+  v = dim >> mip
+  if v < 1
+    return 1
+  end
+  v
+end
+
+@[nogc]
+def classify_backbuffer_format(dxgi_fmt: U32) -> PixelFormatClass
+  if dxgi_fmt == 87 or dxgi_fmt == 90 or dxgi_fmt == 91
+    return PixelFormatClass.bgra8
+  elsif dxgi_fmt == 23 or dxgi_fmt == 24
+    return PixelFormatClass.r10g10b10a2
+  end
+  PixelFormatClass.rgba8
+end
+
+@[nogc]
+def decode_pixel_rgb8(data: Ptr[U8], off: Usize, fmt_class: PixelFormatClass) -> Rgb8
+  if fmt_class == PixelFormatClass.rgba8
+    return Rgb8.new(data[off + 0], data[off + 1], data[off + 2], 0)
+  elsif fmt_class == PixelFormatClass.bgra8
+    return Rgb8.new(data[off + 2], data[off + 1], data[off + 0], 0)
+  end
+  w = data[off + 0].to_u32 | (data[off + 1].to_u32 << 8) | (data[off + 2].to_u32 << 16) | (data[off + 3].to_u32 << 24)
+  r10 = w & 0x3FF.to_u32
+  g10 = (w >> 10) & 0x3FF.to_u32
+  b10 = (w >> 20) & 0x3FF.to_u32
+  Rgb8.new((r10 >> 2).to_u8, (g10 >> 2).to_u8, (b10 >> 2).to_u8, 0)
+end
+
+@[nogc]
+def analyze_backbuffer_pixels(
+  data: Ptr[U8]?,
+  data_len: Usize,
+  width: U32,
+  height: U32,
+  row_pitch: Usize,
+  fmt_class: PixelFormatClass
+) -> BackbufferProbeStats
+  if data == nil or width == 0 or height == 0 or row_pitch < width.to_usize * 4 or data_len < row_pitch * height.to_usize
+    return BackbufferProbeStats.new(width, height, 0, 0, 0, 0, 0)
+  end
+
+  step_x = width / 160
+  if step_x < 1
+    step_x = 1
+  end
+  step_y = height / 90
+  if step_y < 1
+    step_y = 1
+  end
+
+  sum_luma: U64 = 0
+  nonblack: U32 = 0
+  bright: U32 = 0
+  sampled: U32 = 0
+  buckets = StaticArray[U8, 512].zero()
+  unique_buckets: U32 = 0
+
+  y: U32 = 0
+  while y < height
+    row = y.to_usize * row_pitch
+    x: U32 = 0
+    while x < width
+      off = row + x.to_usize * 4
+      rgb = decode_pixel_rgb8(data, off, fmt_class)
+      r = rgb.r.to_u32
+      g = rgb.g.to_u32
+      b = rgb.b.to_u32
+      luma = (r * 77 + g * 150 + b * 29) >> 8
+      sum_luma += luma.to_u64
+      if r > 8 or g > 8 or b > 8
+        nonblack += 1
+      end
+      if luma >= 40
+        bright += 1
+      end
+      bidx = (((r >> 5) << 6) | ((g >> 5) << 3) | (b >> 5)).to_usize
+      if buckets[bidx] == 0
+        buckets[bidx] = 1
+        unique_buckets += 1
+      end
+      sampled += 1
+      x += step_x
+    end
+    y += step_y
+  end
+
+  mean_luma: U32 = 0
+  nonblack_pct: U32 = 0
+  bright_pct: U32 = 0
+  if sampled > 0
+    mean_luma = (sum_luma / sampled.to_u64).to_u32
+    nonblack_pct = (nonblack * 100) / sampled
+    bright_pct = (bright * 100) / sampled
+  end
+
+  BackbufferProbeStats.new(width, height, sampled, mean_luma, nonblack_pct, bright_pct, unique_buckets)
+end

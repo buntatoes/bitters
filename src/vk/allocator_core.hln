@@ -1,0 +1,238 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright (c) 2026 buntatoes
+#
+# Native H Vulkan GPU memory-type selection, ReBAR/classic-BAR/unified-iGPU spill
+# routing, alignment math, and sorted free-list block allocation planning.
+
+const mem_flag_device_local: U32 = 0x00000001
+const mem_flag_host_visible: U32 = 0x00000002
+const mem_flag_host_coherent: U32 = 0x00000004
+const mem_flag_host_cached: U32 = 0x00000008
+
+const rebar_min_heap_bytes: U64 = 536870912 # 512 MiB
+
+# Domain enum matching src/vk/allocator.zig
+const domain_device_local: U8 = 0
+const domain_host_visible_rebar: U8 = 1
+const domain_host_cached_readback: U8 = 2
+
+# RebarMode enum matching src/vk/vendor.zig
+const rebar_mode_classic_256m: U8 = 0
+const rebar_mode_full: U8 = 1
+const rebar_mode_unified: U8 = 2
+
+@[repr(C)]
+struct MemTypeDesc
+  property_flags: U32
+  heap_index: U32
+end
+
+@[repr(C)]
+struct MemHeapDesc
+  size: U64
+  flags: U32
+  pad: U32
+end
+
+@[repr(C)]
+struct MemorySelectionResult
+  found: Bool
+  is_rebar_heap: Bool
+  spilled_to_system_ram: Bool
+  pad: U8
+  memory_type_index: U32
+  property_flags: U32
+  heap_index: U32
+end
+
+@[repr(C)]
+struct FreeRangeAllocPlan
+  fits: Bool
+  action: U8 # 0=remove, 1=trim_front, 2=trim_back, 3=split
+  pad0: U16
+  pad1: U32
+  aligned_start: U64
+  first_offset: U64
+  first_size: U64
+  second_offset: U64
+  second_size: U64
+end
+
+@[nogc]
+def align_forward_u64(val: U64, alignment: U64) -> U64
+  a = alignment
+  if a <= 1
+    return val
+  end
+  rem = val % a
+  if rem == 0
+    return val
+  end
+  val + (a - rem)
+end
+
+@[nogc]
+def find_matching_mem_type(
+  types_ptr: Ptr[MemTypeDesc],
+  type_count: U32,
+  heaps_ptr: Ptr[MemHeapDesc],
+  heap_count: U32,
+  type_bits: U32,
+  required: U32,
+  forbidden: U32,
+  min_heap_bytes: U64
+) -> MemorySelectionResult
+  n_types = type_count
+  if n_types > 32
+    n_types = 32
+  end
+  n_heaps = heap_count
+  if n_heaps > 16
+    n_heaps = 16
+  end
+
+  i: U32 = 0
+  while i < n_types
+    bit = 1.to_u32 << i
+    if (type_bits & bit) != 0
+      mt = types_ptr[i.to_usize]
+      if (mt.property_flags & required) == required and (mt.property_flags & forbidden) == 0
+        if mt.heap_index < n_heaps
+          hsz = heaps_ptr[mt.heap_index.to_usize].size
+          if hsz >= min_heap_bytes
+            is_rebar = ((mt.property_flags & mem_flag_device_local) != 0 and (mt.property_flags & mem_flag_host_visible) != 0 and hsz >= rebar_min_heap_bytes)
+            return MemorySelectionResult.new(true, is_rebar, false, 0, i, mt.property_flags, mt.heap_index)
+          end
+        end
+      end
+    end
+    i += 1
+  end
+  MemorySelectionResult.new(false, false, false, 0, 0, 0, 0)
+end
+
+@[nogc]
+def select_memory_type_core(
+  types_ptr: Ptr[MemTypeDesc],
+  type_count: U32,
+  heaps_ptr: Ptr[MemHeapDesc],
+  heap_count: U32,
+  domain: U8,
+  rebar_mode: U8,
+  unified_igpu: Bool,
+  rebar_budget_bytes: U64,
+  memory_type_bits: U32,
+  rebar_used_bytes: U64,
+  vram_pressure: Bool
+) -> MemorySelectionResult
+  dev = mem_flag_device_local
+  host = mem_flag_host_visible
+  coh = mem_flag_host_coherent
+  cached = mem_flag_host_cached
+
+  if domain == domain_device_local
+    if !unified_igpu
+      r = find_matching_mem_type(types_ptr, type_count, heaps_ptr, heap_count, memory_type_bits, dev, host, 0)
+      if r.found
+        return r
+      end
+    end
+    r1 = find_matching_mem_type(types_ptr, type_count, heaps_ptr, heap_count, memory_type_bits, dev, 0, 0)
+    if r1.found
+      return r1
+    end
+    return find_matching_mem_type(types_ptr, type_count, heaps_ptr, heap_count, memory_type_bits, 0, 0, 0)
+  elsif domain == domain_host_visible_rebar
+    if rebar_mode == rebar_mode_full
+      within_budget = (!vram_pressure) and rebar_budget_bytes > 0 and rebar_used_bytes < rebar_budget_bytes
+      if within_budget
+        r = find_matching_mem_type(types_ptr, type_count, heaps_ptr, heap_count, memory_type_bits, dev | host | coh, 0, rebar_min_heap_bytes)
+        if r.found
+          return MemorySelectionResult.new(true, true, false, 0, r.memory_type_index, r.property_flags, r.heap_index)
+        end
+      end
+      s1 = find_matching_mem_type(types_ptr, type_count, heaps_ptr, heap_count, memory_type_bits, host | coh, dev, 0)
+      if s1.found
+        return MemorySelectionResult.new(true, false, true, 0, s1.memory_type_index, s1.property_flags, s1.heap_index)
+      end
+      s2 = find_matching_mem_type(types_ptr, type_count, heaps_ptr, heap_count, memory_type_bits, host | coh, 0, 0)
+      if s2.found
+        return MemorySelectionResult.new(true, s2.is_rebar_heap, true, 0, s2.memory_type_index, s2.property_flags, s2.heap_index)
+      end
+      return find_matching_mem_type(types_ptr, type_count, heaps_ptr, heap_count, memory_type_bits, host, 0, 0)
+    elsif rebar_mode == rebar_mode_classic_256m
+      c1 = find_matching_mem_type(types_ptr, type_count, heaps_ptr, heap_count, memory_type_bits, host | coh, dev, 0)
+      if c1.found
+        return MemorySelectionResult.new(true, false, false, 0, c1.memory_type_index, c1.property_flags, c1.heap_index)
+      end
+      c2 = find_matching_mem_type(types_ptr, type_count, heaps_ptr, heap_count, memory_type_bits, host, dev, 0)
+      if c2.found
+        return MemorySelectionResult.new(true, false, false, 0, c2.memory_type_index, c2.property_flags, c2.heap_index)
+      end
+      c3 = find_matching_mem_type(types_ptr, type_count, heaps_ptr, heap_count, memory_type_bits, host | coh, 0, 0)
+      if c3.found
+        return c3
+      end
+      return find_matching_mem_type(types_ptr, type_count, heaps_ptr, heap_count, memory_type_bits, host, 0, 0)
+    else
+      u1 = find_matching_mem_type(types_ptr, type_count, heaps_ptr, heap_count, memory_type_bits, dev | host | coh, 0, 0)
+      if u1.found
+        return u1
+      end
+      u2 = find_matching_mem_type(types_ptr, type_count, heaps_ptr, heap_count, memory_type_bits, host | coh, 0, 0)
+      if u2.found
+        return u2
+      end
+      return find_matching_mem_type(types_ptr, type_count, heaps_ptr, heap_count, memory_type_bits, host, 0, 0)
+    end
+  else
+    # domain_host_cached_readback
+    if rebar_mode == rebar_mode_classic_256m
+      r0 = find_matching_mem_type(types_ptr, type_count, heaps_ptr, heap_count, memory_type_bits, host | cached | coh, dev, 0)
+      if r0.found
+        return r0
+      end
+      r1 = find_matching_mem_type(types_ptr, type_count, heaps_ptr, heap_count, memory_type_bits, host | cached, dev, 0)
+      if r1.found
+        return r1
+      end
+      r2 = find_matching_mem_type(types_ptr, type_count, heaps_ptr, heap_count, memory_type_bits, host | coh, dev, 0)
+      if r2.found
+        return r2
+      end
+    end
+    m0 = find_matching_mem_type(types_ptr, type_count, heaps_ptr, heap_count, memory_type_bits, host | cached | coh, 0, 0)
+    if m0.found
+      return m0
+    end
+    m1 = find_matching_mem_type(types_ptr, type_count, heaps_ptr, heap_count, memory_type_bits, host | cached, 0, 0)
+    if m1.found
+      return m1
+    end
+    m2 = find_matching_mem_type(types_ptr, type_count, heaps_ptr, heap_count, memory_type_bits, host | coh, 0, 0)
+    if m2.found
+      return m2
+    end
+    return find_matching_mem_type(types_ptr, type_count, heaps_ptr, heap_count, memory_type_bits, host, 0, 0)
+  end
+end
+
+@[nogc]
+def plan_free_range_alloc(range_offset: U64, range_size: U64, req_size: U64, alignment: U64) -> FreeRangeAllocPlan
+  aligned_start = align_forward_u64(range_offset, alignment)
+  padding = aligned_start - range_offset
+  if padding + req_size > range_size
+    return FreeRangeAllocPlan.new(false, 0, 0, 0, 0, 0, 0, 0, 0)
+  end
+  alloc_end = aligned_start + req_size
+  range_end = range_offset + range_size
+
+  if padding == 0 and alloc_end == range_end
+    return FreeRangeAllocPlan.new(true, 0, 0, 0, aligned_start, 0, 0, 0, 0)
+  elsif padding == 0
+    return FreeRangeAllocPlan.new(true, 1, 0, 0, aligned_start, alloc_end, range_end - alloc_end, 0, 0)
+  elsif alloc_end == range_end
+    return FreeRangeAllocPlan.new(true, 2, 0, 0, aligned_start, range_offset, padding, 0, 0)
+  end
+  FreeRangeAllocPlan.new(true, 3, 0, 0, aligned_start, range_offset, padding, alloc_end, range_end - alloc_end)
+end

@@ -1,0 +1,148 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright (c) 2026 buntatoes
+#
+# Zero-copy DXBC container header validator and chunk lookup kernel.
+
+@[repr(U8)]
+enum DxbcParseStatus
+  ok = 0
+  too_short = 1
+  invalid_magic = 2
+  invalid_container_size = 3
+  invalid_chunk_table = 4
+  invalid_chunk_bounds = 5
+end
+
+@[repr(C)]
+struct DxbcHeaderInfo
+  status: DxbcParseStatus
+  version: U32
+  total_size: U32
+  chunk_count: U32
+end
+
+@[repr(C)]
+struct DxbcChunkSpan
+  found: Bool
+  fourcc_le: U32
+  data_offset: U32
+  data_size: U32
+end
+
+# Little-endian FourCC tags
+const tag_isgn: U32 = 0x4E475349
+const tag_osgn: U32 = 0x4E47534F
+const tag_osg5: U32 = 0x3547534F
+const tag_isg1: U32 = 0x31475349
+const tag_osg1: U32 = 0x3147534F
+const tag_shdr: U32 = 0x52444853
+const tag_shex: U32 = 0x58454853
+
+@[nogc]
+def read_u32_le(ptr: Ptr[U8], off: Usize) -> U32
+  b0 = ptr[off].to_u32
+  b1 = ptr[off + 1].to_u32
+  b2 = ptr[off + 2].to_u32
+  b3 = ptr[off + 3].to_u32
+  b0 | (b1 << 8) | (b2 << 16) | (b3 << 24)
+end
+
+@[nogc]
+def dxbc_parse_container(bytes_ptr: Ptr[U8]?, bytes_len: Usize) -> DxbcHeaderInfo
+  if bytes_len < 32 or bytes_ptr == nil
+    return DxbcHeaderInfo.new(DxbcParseStatus.too_short, 0, 0, 0)
+  end
+  # Magic: "DXBC" = 0x43425844 little-endian
+  if read_u32_le(bytes_ptr, 0) != 0x43425844
+    return DxbcHeaderInfo.new(DxbcParseStatus.invalid_magic, 0, 0, 0)
+  end
+
+  version = read_u32_le(bytes_ptr, 20)
+  total_size = read_u32_le(bytes_ptr, 24)
+  chunk_count = read_u32_le(bytes_ptr, 28)
+
+  if total_size < 32 or total_size.to_u64 > bytes_len.to_u64
+    return DxbcHeaderInfo.new(DxbcParseStatus.invalid_container_size, 0, 0, 0)
+  end
+
+  total_u64 = total_size.to_u64
+  table_bytes: U64 = chunk_count.to_u64 * 4
+  table_end: U64 = 32 + table_bytes
+  if table_end > total_u64
+    return DxbcHeaderInfo.new(DxbcParseStatus.invalid_chunk_table, 0, 0, 0)
+  end
+
+  i: U32 = 0
+  while i < chunk_count
+    off_pos: Usize = 32 + i.to_usize * 4
+    chunk_off = read_u32_le(bytes_ptr, off_pos)
+    hdr_end: U64 = chunk_off.to_u64 + 8
+    if hdr_end > total_u64
+      return DxbcHeaderInfo.new(DxbcParseStatus.invalid_chunk_bounds, 0, 0, 0)
+    end
+    chunk_size = read_u32_le(bytes_ptr, chunk_off.to_usize + 4)
+    payload_end: U64 = hdr_end + chunk_size.to_u64
+    if payload_end > total_u64
+      return DxbcHeaderInfo.new(DxbcParseStatus.invalid_chunk_bounds, 0, 0, 0)
+    end
+    i += 1
+  end
+
+  DxbcHeaderInfo.new(DxbcParseStatus.ok, version, total_size, chunk_count)
+end
+
+@[nogc]
+def dxbc_get_chunk(bytes_ptr: Ptr[U8]?, bytes_len: Usize, chunk_count: U32, index: U32) -> DxbcChunkSpan
+  if bytes_ptr == nil or index >= chunk_count or bytes_len < 32
+    return DxbcChunkSpan.new(false, 0, 0, 0)
+  end
+  off_pos: Usize = 32 + index.to_usize * 4
+  chunk_off = read_u32_le(bytes_ptr, off_pos)
+  fourcc = read_u32_le(bytes_ptr, chunk_off.to_usize)
+  chunk_size = read_u32_le(bytes_ptr, chunk_off.to_usize + 4)
+  DxbcChunkSpan.new(true, fourcc, chunk_off + 8, chunk_size)
+end
+
+@[nogc]
+def dxbc_find_chunk(bytes_ptr: Ptr[U8]?, bytes_len: Usize, chunk_count: U32, tag_le: U32) -> DxbcChunkSpan
+  i: U32 = 0
+  while i < chunk_count
+    c = dxbc_get_chunk(bytes_ptr, bytes_len, chunk_count, i)
+    if c.found and c.fourcc_le == tag_le
+      return c
+    end
+    i += 1
+  end
+  DxbcChunkSpan.new(false, 0, 0, 0)
+end
+
+@[nogc]
+def dxbc_find_shader_chunk(bytes_ptr: Ptr[U8]?, bytes_len: Usize, chunk_count: U32) -> DxbcChunkSpan
+  shex = dxbc_find_chunk(bytes_ptr, bytes_len, chunk_count, tag_shex)
+  if shex.found
+    return shex
+  end
+  dxbc_find_chunk(bytes_ptr, bytes_len, chunk_count, tag_shdr)
+end
+
+@[nogc]
+def dxbc_find_isgn_chunk(bytes_ptr: Ptr[U8]?, bytes_len: Usize, chunk_count: U32) -> DxbcChunkSpan
+  isg1 = dxbc_find_chunk(bytes_ptr, bytes_len, chunk_count, tag_isg1)
+  if isg1.found
+    return isg1
+  end
+  dxbc_find_chunk(bytes_ptr, bytes_len, chunk_count, tag_isgn)
+end
+
+@[nogc]
+def dxbc_find_osgn_chunk(bytes_ptr: Ptr[U8]?, bytes_len: Usize, chunk_count: U32) -> DxbcChunkSpan
+  osg1 = dxbc_find_chunk(bytes_ptr, bytes_len, chunk_count, tag_osg1)
+  if osg1.found
+    return osg1
+  end
+  osg5 = dxbc_find_chunk(bytes_ptr, bytes_len, chunk_count, tag_osg5)
+  if osg5.found
+    return osg5
+  end
+  dxbc_find_chunk(bytes_ptr, bytes_len, chunk_count, tag_osgn)
+end

@@ -1,50 +1,34 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (c) 2026 buntatoes
 //
-// Portable @Vector SIMD vertex attribute conversion and index buffer expansion kernels.
+// Vertex attribute conversion and index buffer expansion kernels backed by
+// native H (`simd_core.hln`) with runtime-gated AVX2 assembly fast-path on x86_64.
 
 const std = @import("std");
 const builtin = @import("builtin");
 const simd_root = @import("root.zig");
-
-const Vec4f32 = @Vector(4, f32);
-const Vec4u8 = @Vector(4, u8);
-const Vec4f16 = @Vector(4, f16);
-const Vec8u16 = @Vector(8, u16);
-const Vec8u32 = @Vector(8, u32);
-
-const inv_255: Vec4f32 = @splat(1.0 / 255.0);
+const simd_h = @import("simd_core_h");
 
 /// Converts legacy D3D9 packed D3DCOLOR (0xAARRGGBB / BGRA bytes in memory)
 /// into normalized RGBA f32 [r, g, b, a] in [0.0, 1.0].
 pub fn unpackD3dColorToRgbaF32(dst: [][4]f32, src: []const u32) void {
     std.debug.assert(dst.len >= src.len);
-    for (src, 0..) |packed_bgra, i| {
-        const bytes: [4]u8 = @bitCast(packed_bgra);
-        const rgba = Vec4u8{ bytes[2], bytes[1], bytes[0], bytes[3] };
-        const f: Vec4f32 = @floatFromInt(rgba);
-        dst[i] = f * inv_255;
-    }
+    if (src.len == 0) return;
+    simd_h.F_unpack_d3d_color_to_rgba_f32(@ptrCast(dst.ptr), @constCast(src.ptr), src.len);
 }
 
 /// Converts normalized UBYTE4N vertex attributes into 4x f32 [0.0, 1.0].
 pub fn unpackUbyte4nToF32(dst: [][4]f32, src: []const [4]u8) void {
     std.debug.assert(dst.len >= src.len);
-    for (src, 0..) |v, i| {
-        const vec: Vec4u8 = v;
-        const f: Vec4f32 = @floatFromInt(vec);
-        dst[i] = f * inv_255;
-    }
+    if (src.len == 0) return;
+    simd_h.F_unpack_ubyte4n_to_f32(@ptrCast(dst.ptr), @ptrCast(@constCast(src.ptr)), src.len);
 }
 
-/// Widens FLOAT16x4 vertex attributes into FLOAT32x4 using vector float casts.
+/// Widens FLOAT16x4 vertex attributes into FLOAT32x4 via native H IEEE-754 half decoder.
 pub fn unpackFloat16x4ToF32(dst: [][4]f32, src: []const [4]f16) void {
     std.debug.assert(dst.len >= src.len);
-    for (src, 0..) |v, i| {
-        const h: Vec4f16 = v;
-        const f: Vec4f32 = @floatCast(h);
-        dst[i] = f;
-    }
+    if (src.len == 0) return;
+    simd_h.F_unpack_float16x4_bits_to_f32_bits(@ptrCast(dst.ptr), @ptrCast(@constCast(src.ptr)), src.len);
 }
 
 const use_llvm_avx2_asm = (builtin.cpu.arch == .x86_64 and builtin.zig_backend == .stage2_llvm);
@@ -73,7 +57,7 @@ fn widenIndicesU16ToU32Avx2Chunks(dst: [*]u32, src: [*]const u16, chunks8: usize
 }
 
 /// Widens a 16-bit index buffer into 32-bit indices, using runtime-gated AVX2 `vpmovzxwd`
-/// on capable x86_64 CPUs and portable `@Vector(8, u16) -> @Vector(8, u32)` elsewhere.
+/// on capable x86_64 CPUs and native H elsewhere.
 pub fn widenIndicesU16ToU32(dst: []u32, src: []const u16) void {
     std.debug.assert(dst.len >= src.len);
     var i: usize = 0;
@@ -86,14 +70,8 @@ pub fn widenIndicesU16ToU32(dst: []u32, src: []const u16) void {
         }
     }
 
-    while (i + 8 <= src.len) : (i += 8) {
-        const v16: Vec8u16 = src[i..][0..8].*;
-        const v32: Vec8u32 = v16;
-        dst[i..][0..8].* = v32;
-    }
-
-    while (i < src.len) : (i += 1) {
-        dst[i] = src[i];
+    if (i < src.len) {
+        simd_h.F_widen_indices_u16_to_u32(dst.ptr + i, @constCast(src.ptr + i), src.len - i);
     }
 }
 
@@ -101,18 +79,8 @@ pub fn widenIndicesU16ToU32(dst: []u32, src: []const u16) void {
 /// Returns the number of u32 indices written (3 * (src.len - 2) for src.len >= 3).
 pub fn expandTriangleFanU16ToListU32(dst: []u32, src: []const u16) usize {
     if (src.len < 3) return 0;
-    const tri_count = src.len - 2;
-    std.debug.assert(dst.len >= tri_count * 3);
-
-    const anchor: u32 = src[0];
-    var out: usize = 0;
-    for (0..tri_count) |t| {
-        dst[out + 0] = anchor;
-        dst[out + 1] = src[t + 1];
-        dst[out + 2] = src[t + 2];
-        out += 3;
-    }
-    return out;
+    std.debug.assert(dst.len >= (src.len - 2) * 3);
+    return simd_h.F_expand_triangle_fan_u16_to_list_u32(dst.ptr, @constCast(src.ptr), src.len);
 }
 
 test "SIMD D3DCOLOR, UBYTE4N, and FLOAT16x4 vertex unpack kernels" {

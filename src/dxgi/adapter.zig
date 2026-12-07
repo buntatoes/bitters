@@ -54,6 +54,7 @@ pub const IDXGIAdapter1Vtbl = extern struct {
     GetDesc: *const fn (*anyopaque, *dxgi.DXGI_ADAPTER_DESC) callconv(win_cc) i32,
     CheckInterfaceSupport: *const fn (*anyopaque, *const abi.Guid, ?*i64) callconv(win_cc) i32,
     // IDXGIAdapter1 (10)
+    // Twelve COM vtable slots just to ask a chunk of angry sand what its goddamn name is.
     GetDesc1: *const fn (*anyopaque, *dxgi.DXGI_ADAPTER_DESC1) callconv(win_cc) i32,
 };
 

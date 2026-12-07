@@ -7,6 +7,7 @@
 const std = @import("std");
 const ir = @import("ir.zig");
 const spirv = @import("spirv.zig");
+const dxso_h = @import("dxso_core_h");
 
 pub const END_TOKEN: u32 = 0x0000_FFFF;
 pub const COMMENT_OPCODE: u16 = 0xFFFE;
@@ -246,55 +247,43 @@ pub const DxsoError = error{
     OutOfMemory,
 };
 
-/// Returns true if `bytes` begins with a valid DXSO SM 1.x..3.0 version token.
+/// Returns true if `bytes` begins with a valid DXSO SM 1.x..3.0 version token via native H (`dxso_core.hln`).
 pub fn isDxsoBytecode(bytes: []const u8) bool {
-    if (bytes.len < 8 or (bytes.len & 3) != 0) return false;
-    const tok = std.mem.readInt(u32, bytes[0..4], .little);
-    const magic: u16 = @truncate(tok >> 16);
-    const major: u8 = @truncate((tok >> 8) & 0xFF);
-    const minor: u8 = @truncate(tok & 0xFF);
-    if (magic != VS_MAGIC and magic != PS_MAGIC) return false;
-    return major >= 1 and major <= 3 and minor <= 4;
+    const ptr: [*c]u8 = if (bytes.len > 0) @constCast(bytes.ptr) else null;
+    return dxso_h.F_dxso_is_bytecode(ptr, bytes.len);
 }
 
 pub fn decodeRegType(tok: u32) DxsoRegType {
-    const lo: u8 = @truncate((tok >> 28) & 0x7);
-    const hi: u8 = @truncate((tok >> 11) & 0x3);
-    return @enumFromInt(lo | (hi << 3));
+    return @enumFromInt(dxso_h.F_dxso_decode_reg_type(tok));
 }
 
 pub fn decodeDstToken(tok: u32) DxsoDstOperand {
-    const raw_shift: u4 = @truncate((tok >> 24) & 0xF);
-    const shift_scale: i8 = if (raw_shift >= 8)
-        @as(i8, @intCast(raw_shift)) - 16
-    else
-        @as(i8, @intCast(raw_shift));
-    const mask_raw: u4 = @truncate((tok >> 16) & 0xF);
+    const d = dxso_h.F_dxso_decode_dst_token(tok);
     return .{
-        .reg_type = decodeRegType(tok),
-        .reg_num = @truncate(tok & 0x7FF),
-        .write_mask = if (mask_raw == 0) 0xF else mask_raw,
-        .saturate = ((tok >> 20) & 0x1) != 0,
-        .partial_precision = ((tok >> 20) & 0x2) != 0,
-        .centroid = ((tok >> 20) & 0x4) != 0,
-        .shift_scale = shift_scale,
-        .relative = (tok & (1 << 13)) != 0,
+        .reg_type = @enumFromInt(d.reg_type),
+        .reg_num = d.reg_num,
+        .write_mask = @truncate(d.write_mask),
+        .saturate = d.saturate,
+        .partial_precision = d.partial_precision,
+        .centroid = d.centroid,
+        .shift_scale = d.shift_scale,
+        .relative = d.relative,
     };
 }
 
 pub fn decodeSrcToken(tok: u32) DxsoSrcOperand {
-    const sw: u8 = @truncate((tok >> 16) & 0xFF);
+    const s = dxso_h.F_dxso_decode_src_token(tok);
     return .{
-        .reg_type = decodeRegType(tok),
-        .reg_num = @truncate(tok & 0x7FF),
+        .reg_type = @enumFromInt(s.reg_type),
+        .reg_num = s.reg_num,
         .swizzle = .{
-            @truncate((sw >> 0) & 0x3),
-            @truncate((sw >> 2) & 0x3),
-            @truncate((sw >> 4) & 0x3),
-            @truncate((sw >> 6) & 0x3),
+            @truncate(s.sw0),
+            @truncate(s.sw1),
+            @truncate(s.sw2),
+            @truncate(s.sw3),
         },
-        .modifier = @enumFromInt(@as(u4, @truncate((tok >> 24) & 0xF))),
-        .relative = (tok & (1 << 13)) != 0,
+        .modifier = @enumFromInt(@as(u4, @truncate(s.modifier))),
+        .relative = s.relative,
     };
 }
 
@@ -304,33 +293,8 @@ const OpArity = struct {
 };
 
 fn defaultOpcodeArity(op: DxsoOpcode, ver: DxsoVersion) OpArity {
-    return switch (op) {
-        .nop, .ret, .else_op, .endif, .endrep, .endloop, .break_op, .phase => .{ .has_dst = false, .src_count = 0 },
-        .if_op, .rep, .call, .label, .texkill => .{ .has_dst = false, .src_count = 1 },
-        .ifc, .breakc, .callnz, .loop, .breakp => .{ .has_dst = false, .src_count = 2 },
-        .mov, .rcp, .rsq, .exp, .expp, .log, .logp, .frc, .abs, .nrm, .lit, .mova, .dsx, .dsy, .texcoord, .texdepth => .{
-            .has_dst = true,
-            .src_count = 1,
-        },
-        .sincos => .{
-            .has_dst = true,
-            .src_count = if (ver.major >= 3) 1 else 3,
-        },
-        .add, .sub, .mul, .dp3, .dp4, .min, .max, .slt, .sge, .dst, .pow, .crs, .m4x4, .m4x3, .m3x4, .m3x3, .m3x2, .setp, .bem, .texbem, .texbeml => .{
-            .has_dst = true,
-            .src_count = 2,
-        },
-        .texld => if (ver.major == 1 and ver.minor < 4)
-            .{ .has_dst = true, .src_count = 0 }
-        else if (ver.major == 1 and ver.minor == 4)
-            .{ .has_dst = true, .src_count = 1 }
-        else
-            .{ .has_dst = true, .src_count = 2 },
-        .texldl => .{ .has_dst = true, .src_count = 2 },
-        .mad, .lrp, .cmp, .cnd, .sgn, .dp2add => .{ .has_dst = true, .src_count = 3 },
-        .texldd => .{ .has_dst = true, .src_count = 4 },
-        else => .{ .has_dst = false, .src_count = 0 },
-    };
+    const a = dxso_h.F_dxso_default_opcode_arity(@intFromEnum(op), ver.major, ver.minor);
+    return .{ .has_dst = a.has_dst, .src_count = a.src_count };
 }
 
 /// Decodes a DXSO byte buffer (little-endian u32 token stream) into a `DxsoModule`.
@@ -646,13 +610,7 @@ const LowerCtx = struct {
                 return @intCast(idx);
             }
         }
-        const stage_off = ir.BindingBase.stageOffset(self.ir_mod.stage);
-        const binding_num: u32 = stage_off + switch (kind) {
-            .uniform_buffer => ir.BindingBase.cbuffer + slot,
-            .sampled_image_2d, .storage_buffer_ro => ir.BindingBase.srv + slot,
-            .sampler => ir.BindingBase.sampler + slot,
-            .storage_buffer_rw => ir.BindingBase.uav + slot,
-        };
+        const binding_num = ir.BindingBase.bindingFor(self.ir_mod.stage, kind, slot);
         const idx: u32 = @intCast(self.ir_mod.bindings.items.len);
         try self.ir_mod.bindings.append(self.allocator, .{
             .kind = kind,

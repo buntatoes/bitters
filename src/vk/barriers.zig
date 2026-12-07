@@ -6,6 +6,7 @@
 
 const std = @import("std");
 const vk = @import("types.zig");
+const barriers_h = @import("barriers_core_h");
 
 pub const ImageAccess = struct {
     layout: vk.ImageLayout = .undefined,
@@ -44,8 +45,21 @@ pub const BarrierTracker = struct {
         self.pending_buffers.clearRetainingCapacity();
     }
 
+    /// Removes a destroyed or newly created image handle from tracked layout/hazard state
+    /// so driver handle recycling never reuses stale layouts or elides UNDEFINED transitions.
+    pub fn forgetImage(self: *BarrierTracker, image: vk.Image) void {
+        if (image == vk.NULL_HANDLE) return;
+        _ = self.image_states.remove(image);
+    }
+
+    /// Removes a destroyed or newly created buffer handle from tracked hazard state.
+    pub fn forgetBuffer(self: *BarrierTracker, buffer: vk.Buffer) void {
+        if (buffer == vk.NULL_HANDLE) return;
+        _ = self.buffer_states.remove(buffer);
+    }
+
     /// Transitions an image to the desired layout/stage/access, queueing a VkImageMemoryBarrier2
-    /// only when a layout change or write hazard requires synchronization.
+    /// only when a layout change or write hazard requires synchronization (evaluated in native H).
     pub fn transitionImage(
         self: *BarrierTracker,
         image: vk.Image,
@@ -55,21 +69,30 @@ pub const BarrierTracker = struct {
         const gop = try self.image_states.getOrPut(self.gpa, image);
         const prev: ImageAccess = if (gop.found_existing) gop.value_ptr.* else .{};
 
-        const layout_changed = prev.layout != next.layout;
-        const needs_sync = layout_changed or prev.is_write or (next.is_write and prev.access != vk.AccessFlags2.NONE);
-
-        gop.value_ptr.* = next;
-
-        if (!needs_sync) {
-            return false;
-        }
+        const ev = barriers_h.F_eval_image_transition(
+            @intFromEnum(prev.layout),
+            prev.stage,
+            prev.access,
+            prev.is_write,
+            @intFromEnum(next.layout),
+            next.stage,
+            next.access,
+            next.is_write,
+        );
+        gop.value_ptr.* = .{
+            .layout = @enumFromInt(ev.new_layout),
+            .stage = ev.new_stage,
+            .access = ev.new_access,
+            .is_write = ev.new_is_write,
+        };
+        if (!ev.emit_barrier) return false;
 
         try self.pending_images.append(self.gpa, .{
-            .srcStageMask = if (prev.stage == vk.PipelineStageFlags2.NONE) vk.PipelineStageFlags2.TOP_OF_PIPE else prev.stage,
-            .srcAccessMask = prev.access,
+            .srcStageMask = ev.barrier_src_stage,
+            .srcAccessMask = ev.barrier_src_access,
             .dstStageMask = next.stage,
             .dstAccessMask = next.access,
-            .oldLayout = prev.layout,
+            .oldLayout = @enumFromInt(ev.barrier_old_layout),
             .newLayout = next.layout,
             .image = image,
             .subresourceRange = .{ .aspectMask = aspect_mask },
@@ -77,7 +100,7 @@ pub const BarrierTracker = struct {
         return true;
     }
 
-    /// Records a buffer usage and queues a VkBufferMemoryBarrier2 on RAW / WAR / WAW hazards.
+    /// Records a buffer usage and queues a VkBufferMemoryBarrier2 on RAW / WAR / WAW hazards (evaluated in native H).
     pub fn accessBuffer(
         self: *BarrierTracker,
         buffer: vk.Buffer,
@@ -86,14 +109,24 @@ pub const BarrierTracker = struct {
         const gop = try self.buffer_states.getOrPut(self.gpa, buffer);
         const prev: BufferAccess = if (gop.found_existing) gop.value_ptr.* else .{};
 
-        const needs_sync = prev.is_write or (next.is_write and prev.access != vk.AccessFlags2.NONE);
-        gop.value_ptr.* = next;
-
-        if (!needs_sync) return false;
+        const ev = barriers_h.F_eval_buffer_access(
+            prev.stage,
+            prev.access,
+            prev.is_write,
+            next.stage,
+            next.access,
+            next.is_write,
+        );
+        gop.value_ptr.* = .{
+            .stage = ev.new_stage,
+            .access = ev.new_access,
+            .is_write = ev.new_is_write,
+        };
+        if (!ev.emit_barrier) return false;
 
         try self.pending_buffers.append(self.gpa, .{
-            .srcStageMask = prev.stage,
-            .srcAccessMask = prev.access,
+            .srcStageMask = ev.barrier_src_stage,
+            .srcAccessMask = ev.barrier_src_access,
             .dstStageMask = next.stage,
             .dstAccessMask = next.access,
             .buffer = buffer,
@@ -178,4 +211,50 @@ test "BarrierTracker elides redundant read-after-read and emits exact Sync2 layo
 
     tracker.resetPending();
     try std.testing.expect(!tracker.hasPending());
+}
+
+test "BarrierTracker accumulates concurrent read stages and clears recycled handles on forget" {
+    var tracker = BarrierTracker.init(std.testing.allocator);
+    defer tracker.deinit();
+
+    const tex: vk.Image = 0xCC01;
+    // Initial transition to SHADER_READ_ONLY_OPTIMAL in FRAGMENT_SHADER
+    try std.testing.expect(try tracker.transitionImage(tex, vk.ImageAspectFlags.COLOR, .{
+        .layout = .shader_read_only_optimal,
+        .stage = vk.PipelineStageFlags2.FRAGMENT_SHADER,
+        .access = vk.AccessFlags2.SHADER_SAMPLED_READ,
+        .is_write = false,
+    }));
+    tracker.resetPending();
+
+    // Subsequent read in VERTEX_SHADER is elided, but FRAGMENT_SHADER must remain tracked.
+    try std.testing.expect(!try tracker.transitionImage(tex, vk.ImageAspectFlags.COLOR, .{
+        .layout = .shader_read_only_optimal,
+        .stage = vk.PipelineStageFlags2.VERTEX_SHADER,
+        .access = vk.AccessFlags2.SHADER_SAMPLED_READ,
+        .is_write = false,
+    }));
+
+    // Subsequent write must wait on BOTH FRAGMENT_SHADER and VERTEX_SHADER.
+    try std.testing.expect(try tracker.transitionImage(tex, vk.ImageAspectFlags.COLOR, .{
+        .layout = .transfer_dst_optimal,
+        .stage = vk.PipelineStageFlags2.COPY,
+        .access = vk.AccessFlags2.TRANSFER_WRITE,
+        .is_write = true,
+    }));
+    try std.testing.expectEqual(
+        vk.PipelineStageFlags2.FRAGMENT_SHADER | vk.PipelineStageFlags2.VERTEX_SHADER,
+        tracker.pending_images.items[0].srcStageMask,
+    );
+    tracker.resetPending();
+
+    // After forgetting a destroyed handle, reusing the exact same handle must transition from UNDEFINED.
+    tracker.forgetImage(tex);
+    try std.testing.expect(try tracker.transitionImage(tex, vk.ImageAspectFlags.COLOR, .{
+        .layout = .transfer_dst_optimal,
+        .stage = vk.PipelineStageFlags2.COPY,
+        .access = vk.AccessFlags2.TRANSFER_WRITE,
+        .is_write = true,
+    }));
+    try std.testing.expectEqual(vk.ImageLayout.undefined, tracker.pending_images.items[0].oldLayout);
 }

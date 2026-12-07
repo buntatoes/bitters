@@ -6,11 +6,13 @@
 const std = @import("std");
 const ir = @import("ir.zig");
 
+// SPIR-V 1.6 magic header: four sacred bytes proving we summoned Khronos's ancient binary eldritch shit-goblin instead of feeding the driver raw potato salad.
 pub const SPIRV_MAGIC: u32 = 0x0723_0203;
 pub const SPIRV_VERSION_1_6: u32 = 0x0001_0600;
 pub const SPIRV_GENERATOR: u32 = 0;
 
 /// Khronos SPIR-V 1.6 instruction opcodes.
+// Every single SPIR-V SSA ID must obey strict RPO dominance or spirv-val will kick our teeth straight into our ass.
 pub const SpvOp = enum(u16) {
     nop = 0,
     name = 5,
@@ -55,7 +57,13 @@ pub const SpvOp = enum(u16) {
     image_sample_dref_implicit_lod = 89,
     image_sample_dref_explicit_lod = 90,
     image_fetch = 95,
+    image_gather = 96,
+    image_dref_gather = 97,
+    image_read = 98,
+    image_write = 99,
     image_query_size_lod = 103,
+    image_query_size = 104,
+    image_query_lod = 105,
     image_query_levels = 106,
     convert_f_to_u = 109,
     convert_f_to_s = 110,
@@ -66,12 +74,15 @@ pub const SpvOp = enum(u16) {
     f_negate = 127,
     i_add = 128,
     f_add = 129,
+    i_sub = 130,
     i_mul = 132,
     f_mul = 133,
     u_div = 134,
     f_div = 136,
     u_mod = 137,
     dot = 148,
+    i_add_carry = 149,
+    i_sub_borrow = 150,
     u_mul_extended = 151,
     s_mul_extended = 152,
     select = 169,
@@ -92,17 +103,37 @@ pub const SpvOp = enum(u16) {
     bitwise_xor = 198,
     bitwise_and = 199,
     not = 200,
+    bit_field_insert = 201,
+    bit_field_s_extract = 202,
+    bit_field_u_extract = 203,
+    bit_reverse = 204,
+    bit_count = 205,
     dpdx = 207,
     dpdy = 208,
     dpdx_fine = 210,
     dpdy_fine = 211,
     dpdx_coarse = 212,
     dpdy_coarse = 213,
+    emit_vertex = 218,
+    end_primitive = 219,
+    control_barrier = 224,
+    memory_barrier = 225,
+    atomic_exchange = 229,
+    atomic_compare_exchange = 230,
+    atomic_i_add = 234,
+    atomic_s_min = 236,
+    atomic_u_min = 237,
+    atomic_s_max = 238,
+    atomic_u_max = 239,
+    atomic_and = 242,
+    atomic_or = 243,
+    atomic_xor = 244,
     loop_merge = 246,
     selection_merge = 247,
     label = 248,
     branch = 249,
     branch_conditional = 250,
+    switch_op = 251,
     kill = 252,
     ret = 253,
     demote_to_helper_invocation = 5380,
@@ -110,8 +141,16 @@ pub const SpvOp = enum(u16) {
 
 pub const Capability = struct {
     pub const shader: u32 = 1;
+    pub const geometry: u32 = 2;
+    pub const image_gather_extended: u32 = 25;
+    pub const sample_rate_shading: u32 = 35;
+    pub const sampled_cube_array: u32 = 45;
+    pub const sampled_buffer: u32 = 46;
+    pub const image_buffer: u32 = 47;
     pub const image_query: u32 = 50;
     pub const derivative_control: u32 = 51;
+    pub const storage_image_read_without_format: u32 = 55;
+    pub const storage_image_write_without_format: u32 = 56;
     pub const demote_to_helper_invocation: u32 = 5379;
 };
 
@@ -119,6 +158,8 @@ pub const ImageOperands = struct {
     pub const bias: u32 = 0x01;
     pub const lod: u32 = 0x02;
     pub const grad: u32 = 0x04;
+    pub const const_offset: u32 = 0x08;
+    pub const offset: u32 = 0x10;
 };
 
 pub const AddressingModel = struct {
@@ -131,14 +172,25 @@ pub const MemoryModel = struct {
 
 pub const ExecutionModel = struct {
     pub const vertex: u32 = 0;
+    pub const geometry: u32 = 3;
     pub const fragment: u32 = 4;
     pub const gl_compute: u32 = 5;
 };
 
 pub const ExecutionMode = struct {
+    pub const invocations: u32 = 0;
     pub const origin_upper_left: u32 = 7;
-    pub const local_size: u32 = 17;
     pub const depth_replacing: u32 = 12;
+    pub const local_size: u32 = 17;
+    pub const input_points: u32 = 19;
+    pub const input_lines: u32 = 20;
+    pub const input_lines_adjacency: u32 = 21;
+    pub const triangles: u32 = 22;
+    pub const input_triangles_adjacency: u32 = 23;
+    pub const output_vertices: u32 = 26;
+    pub const output_points: u32 = 27;
+    pub const output_line_strip: u32 = 28;
+    pub const output_triangle_strip: u32 = 29;
 };
 
 pub const StorageClass = enum(u32) {
@@ -146,6 +198,7 @@ pub const StorageClass = enum(u32) {
     input = 1,
     uniform = 2,
     output = 3,
+    workgroup = 4,
     function = 7,
     storage_buffer = 12,
 };
@@ -154,7 +207,11 @@ pub const Decoration = struct {
     pub const block: u32 = 2;
     pub const array_stride: u32 = 6;
     pub const built_in: u32 = 11;
+    pub const no_perspective: u32 = 13;
     pub const flat: u32 = 14;
+    pub const centroid: u32 = 16;
+    pub const sample: u32 = 17;
+    pub const invariant: u32 = 18;
     pub const non_writable: u32 = 24;
     pub const location: u32 = 30;
     pub const binding: u32 = 33;
@@ -164,10 +221,16 @@ pub const Decoration = struct {
 
 pub const BuiltIn = struct {
     pub const position: u32 = 0;
+    pub const primitive_id: u32 = 7;
+    pub const invocation_id: u32 = 8;
+    pub const layer: u32 = 9;
     pub const frag_coord: u32 = 15;
     pub const front_facing: u32 = 17;
     pub const frag_depth: u32 = 22;
+    pub const workgroup_id: u32 = 26;
+    pub const local_invocation_id: u32 = 27;
     pub const global_invocation_id: u32 = 28;
+    pub const local_invocation_index: u32 = 29;
     pub const vertex_index: u32 = 42;
     pub const instance_index: u32 = 43;
 };
@@ -193,7 +256,15 @@ pub const GlslStd450 = struct {
     pub const u_max: u32 = 41;
     pub const s_max: u32 = 42;
     pub const f_clamp: u32 = 43;
+    pub const n_min: u32 = 79;
+    pub const n_max: u32 = 80;
+    pub const n_clamp: u32 = 81;
     pub const fma: u32 = 50;
+    pub const pack_half_2x16: u32 = 58;
+    pub const unpack_half_2x16: u32 = 62;
+    pub const find_i_lsb: u32 = 73;
+    pub const find_s_msb: u32 = 74;
+    pub const find_u_msb: u32 = 75;
 };
 
 const PtrKey = struct {
@@ -205,6 +276,7 @@ const BindingResources = struct {
     var_id: u32,
     kind: ir.DescriptorKind,
     stride_bytes: u32,
+    ret_type: ir.ResourceReturnType = .float,
 };
 
 const Emitter = struct {
@@ -237,12 +309,15 @@ const Emitter = struct {
     ty_vec3u: u32 = 0,
     ty_vec4u: u32 = 0,
     ty_vec2i: u32 = 0,
+    ty_vec3i: u32 = 0,
     ty_vec4i: u32 = 0,
     ty_struct_vec4i_x2: u32 = 0,
     ty_struct_vec4u_x2: u32 = 0,
     ty_img_2d: u32 = 0,
     ty_sampler: u32 = 0,
     ty_sampled_img_2d: u32 = 0,
+    img_kind_types: [16][3]u32 = @splat(@splat(0)),
+    sampled_img_kind_types: [16][3]u32 = @splat(@splat(0)),
     ty_fn_void: u32 = 0,
 
     // Deduplication caches
@@ -388,6 +463,9 @@ const Emitter = struct {
         self.ty_vec2i = self.allocId();
         try self.emitInst(&self.sec_types_globals, .type_vector, &.{ self.ty_vec2i, self.ty_i32, 2 });
 
+        self.ty_vec3i = self.allocId();
+        try self.emitInst(&self.sec_types_globals, .type_vector, &.{ self.ty_vec3i, self.ty_i32, 3 });
+
         self.ty_vec4i = self.allocId();
         try self.emitInst(&self.sec_types_globals, .type_vector, &.{ self.ty_vec4i, self.ty_i32, 4 });
 
@@ -416,14 +494,35 @@ const Emitter = struct {
     }
 
     fn getImage2dType(self: *Emitter) !u32 {
-        if (self.ty_img_2d == 0) {
-            self.ty_img_2d = self.allocId();
-            // OpTypeImage %id %f32 Dim2D(1) Depth(2=unspecified) Arrayed(0) MS(0) Sampled(1) FormatUnknown(0)
-            try self.emitInst(&self.sec_types_globals, .type_image, &.{
-                self.ty_img_2d, self.ty_f32, 1, 2, 0, 0, 1, 0,
-            });
+        return self.getImageTypeForKind(.sampled_image_2d, .float);
+    }
+
+    fn getImageTypeForKind(self: *Emitter, kind: ir.DescriptorKind, ret_type: ir.ResourceReturnType) !u32 {
+        const ki = @intFromEnum(kind);
+        const ri = @intFromEnum(ret_type);
+        if (self.img_kind_types[ki][ri] == 0) {
+            const id = self.allocId();
+            const scalar_ty = switch (ret_type) {
+                .uint => self.ty_u32,
+                .sint => self.ty_i32,
+                .float => self.ty_f32,
+            };
+            switch (kind) {
+                .sampled_image_3d => try self.emitInst(&self.sec_types_globals, .type_image, &.{ id, scalar_ty, 2, 2, 0, 0, 1, 0 }),
+                .sampled_image_cube => try self.emitInst(&self.sec_types_globals, .type_image, &.{ id, scalar_ty, 3, 2, 0, 0, 1, 0 }),
+                .sampled_image_2d_array => try self.emitInst(&self.sec_types_globals, .type_image, &.{ id, scalar_ty, 1, 2, 1, 0, 1, 0 }),
+                .sampled_image_cube_array => try self.emitInst(&self.sec_types_globals, .type_image, &.{ id, scalar_ty, 3, 2, 1, 0, 1, 0 }),
+                .uniform_texel_buffer => try self.emitInst(&self.sec_types_globals, .type_image, &.{ id, scalar_ty, 5, 0, 0, 0, 1, 0 }),
+                .storage_texel_buffer => try self.emitInst(&self.sec_types_globals, .type_image, &.{ id, scalar_ty, 5, 0, 0, 0, 2, 0 }),
+                .storage_image_2d => try self.emitInst(&self.sec_types_globals, .type_image, &.{ id, scalar_ty, 1, 0, 0, 0, 2, 0 }),
+                .storage_image_2d_array => try self.emitInst(&self.sec_types_globals, .type_image, &.{ id, scalar_ty, 1, 0, 1, 0, 2, 0 }),
+                .storage_image_3d => try self.emitInst(&self.sec_types_globals, .type_image, &.{ id, scalar_ty, 2, 0, 0, 0, 2, 0 }),
+                else => try self.emitInst(&self.sec_types_globals, .type_image, &.{ id, scalar_ty, 1, 2, 0, 0, 1, 0 }),
+            }
+            self.img_kind_types[ki][ri] = id;
+            if (kind == .sampled_image_2d and ret_type == .float) self.ty_img_2d = id;
         }
-        return self.ty_img_2d;
+        return self.img_kind_types[ki][ri];
     }
 
     fn getSamplerType(self: *Emitter) !u32 {
@@ -435,12 +534,20 @@ const Emitter = struct {
     }
 
     fn getSampledImage2dType(self: *Emitter) !u32 {
-        if (self.ty_sampled_img_2d == 0) {
-            const img = try self.getImage2dType();
-            self.ty_sampled_img_2d = self.allocId();
-            try self.emitInst(&self.sec_types_globals, .type_sampled_image, &.{ self.ty_sampled_img_2d, img });
+        return self.getSampledImageTypeForKind(.sampled_image_2d, .float);
+    }
+
+    fn getSampledImageTypeForKind(self: *Emitter, kind: ir.DescriptorKind, ret_type: ir.ResourceReturnType) !u32 {
+        const ki = @intFromEnum(kind);
+        const ri = @intFromEnum(ret_type);
+        if (self.sampled_img_kind_types[ki][ri] == 0) {
+            const img = try self.getImageTypeForKind(kind, ret_type);
+            const id = self.allocId();
+            try self.emitInst(&self.sec_types_globals, .type_sampled_image, &.{ id, img });
+            self.sampled_img_kind_types[ki][ri] = id;
+            if (kind == .sampled_image_2d and ret_type == .float) self.ty_sampled_img_2d = id;
         }
-        return self.ty_sampled_img_2d;
+        return self.sampled_img_kind_types[ki][ri];
     }
 
     fn mapIrType(self: *Emitter, ty: ir.Type) u32 {
@@ -466,6 +573,7 @@ const Emitter = struct {
                 },
                 .i32 => switch (v.count) {
                     2 => self.ty_vec2i,
+                    3 => self.ty_vec3i,
                     else => self.ty_vec4i,
                 },
                 else => self.ty_vec4f,
@@ -572,10 +680,34 @@ const Emitter = struct {
         return id;
     }
 
-    fn loadSampledImage2d(self: *Emitter, tex_var: u32, samp_var: u32) !u32 {
-        const img_ty = try self.getImage2dType();
+    fn getConstImageOffset(self: *Emitter, kind: ir.DescriptorKind, offset_opt: ?[3]i8) !?u32 {
+        const off = offset_opt orelse return null;
+        if (off[0] == 0 and off[1] == 0 and off[2] == 0) return null;
+        return switch (kind) {
+            .sampled_image_2d, .sampled_image_2d_array => blk: {
+                const c0 = try self.getConstI32(off[0]);
+                const c1 = try self.getConstI32(off[1]);
+                const id = self.allocId();
+                try self.emitInst(&self.sec_types_globals, .constant_composite, &.{ self.ty_vec2i, id, c0, c1 });
+                break :blk id;
+            },
+            .sampled_image_3d => blk: {
+                const c0 = try self.getConstI32(off[0]);
+                const c1 = try self.getConstI32(off[1]);
+                const c2 = try self.getConstI32(off[2]);
+                const id = self.allocId();
+                try self.emitInst(&self.sec_types_globals, .constant_composite, &.{ self.ty_vec3i, id, c0, c1, c2 });
+                break :blk id;
+            },
+            // SPIR-V forbids ConstOffset on Cube, CubeArray, and Buffer images.
+            else => null,
+        };
+    }
+
+    fn loadSampledImageForKind(self: *Emitter, tex_var: u32, samp_var: u32, kind: ir.DescriptorKind, ret_type: ir.ResourceReturnType) !u32 {
+        const img_ty = try self.getImageTypeForKind(kind, ret_type);
         const samp_ty = try self.getSamplerType();
-        const si_ty = try self.getSampledImage2dType();
+        const si_ty = try self.getSampledImageTypeForKind(kind, ret_type);
 
         const img_val = self.allocId();
         try self.emitInst(&self.sec_func, .load, &.{ img_ty, img_val, tex_var });
@@ -635,26 +767,81 @@ pub fn emitSpirvWithOptions(allocator: std.mem.Allocator, ir_mod: *const ir.IrMo
     var em = Emitter{ .allocator = allocator };
     defer em.deinit();
 
-    // 1. Capabilities (scan live instructions for optional capabilities)
+    // 1. Capabilities (scan live instructions and bindings for optional capabilities)
     var needs_image_query = false;
+    var needs_image_gather_extended = false;
     var needs_deriv_control = false;
     var needs_demote = false;
+    var needs_cube_array = false;
+    var needs_sampled_buffer = false;
+    var needs_image_buffer = false;
+    var needs_storage_read = false;
+    var needs_storage_write = false;
+    for (ir_mod.bindings.items) |b| {
+        if (b.kind == .sampled_image_cube_array) needs_cube_array = true;
+        if (b.kind == .uniform_texel_buffer) needs_sampled_buffer = true;
+        if (b.kind == .storage_texel_buffer) needs_image_buffer = true;
+    }
     for (ir_mod.blocks.items) |blk| {
         for (blk.insts.items) |vid| {
             switch (ir_mod.values.items[vid].op) {
-                .resinfo_2d => needs_image_query = true,
+                .resinfo_2d, .lod_query => needs_image_query = true,
                 .ddx_coarse, .ddx_fine, .ddy_coarse, .ddy_fine => needs_deriv_control = true,
                 .demote => needs_demote = true,
+                .load_uav_typed => needs_storage_read = true,
+                .store_uav_typed => needs_storage_write = true,
+                .gather4 => |g| {
+                    if (g.dyn_offset != null) needs_image_gather_extended = true;
+                },
+                .gather4_c => |g| {
+                    if (g.dyn_offset != null) needs_image_gather_extended = true;
+                },
                 else => {},
             }
         }
     }
+    var needs_geometry_cap = (ir_mod.stage == .geometry);
+    var needs_sample_rate_shading = false;
+    for (ir_mod.io_vars.items) |io| {
+        if (io.builtin == .layer) {
+            needs_geometry_cap = true;
+        }
+        if (ir_mod.stage == .fragment and io.direction == .input and
+            (io.interp == .linear_sample or io.interp == .linear_noperspective_sample))
+        {
+            needs_sample_rate_shading = true;
+        }
+    }
     try em.emitInst(&em.sec_caps, .capability, &.{Capability.shader});
+    if (needs_geometry_cap) {
+        try em.emitInst(&em.sec_caps, .capability, &.{Capability.geometry});
+    }
+    if (needs_sample_rate_shading) {
+        try em.emitInst(&em.sec_caps, .capability, &.{Capability.sample_rate_shading});
+    }
+    if (needs_sampled_buffer) {
+        try em.emitInst(&em.sec_caps, .capability, &.{Capability.sampled_buffer});
+    }
+    if (needs_image_buffer) {
+        try em.emitInst(&em.sec_caps, .capability, &.{Capability.image_buffer});
+    }
+    if (needs_cube_array) {
+        try em.emitInst(&em.sec_caps, .capability, &.{Capability.sampled_cube_array});
+    }
     if (needs_image_query) {
         try em.emitInst(&em.sec_caps, .capability, &.{Capability.image_query});
     }
+    if (needs_image_gather_extended) {
+        try em.emitInst(&em.sec_caps, .capability, &.{Capability.image_gather_extended});
+    }
     if (needs_deriv_control) {
         try em.emitInst(&em.sec_caps, .capability, &.{Capability.derivative_control});
+    }
+    if (needs_storage_read) {
+        try em.emitInst(&em.sec_caps, .capability, &.{Capability.storage_image_read_without_format});
+    }
+    if (needs_storage_write) {
+        try em.emitInst(&em.sec_caps, .capability, &.{Capability.storage_image_write_without_format});
     }
     if (needs_demote and options.supports_demote_to_helper_invocation) {
         try em.emitInst(&em.sec_caps, .capability, &.{Capability.demote_to_helper_invocation});
@@ -680,19 +867,61 @@ pub fn emitSpirvWithOptions(allocator: std.mem.Allocator, ir_mod: *const ir.IrMo
     // 5. Global I/O variables + decorations
     const io_var_ids = try allocator.alloc(u32, ir_mod.io_vars.items.len);
     defer allocator.free(io_var_ids);
+    const io_is_gs_pos_block = try allocator.alloc(bool, ir_mod.io_vars.items.len);
+    defer allocator.free(io_is_gs_pos_block);
+    @memset(io_is_gs_pos_block, false);
     var has_frag_depth = false;
 
     for (ir_mod.io_vars.items, 0..) |io, idx| {
         const sc: StorageClass = if (io.direction == .input) .input else .output;
-        const pointee_ty = em.mapIrType(io.ty);
-        const ptr_ty = try em.getPtrType(sc, pointee_ty);
+        const elem_ty = em.mapIrType(io.ty);
+        const is_gs_arrayed_in = (ir_mod.stage == .geometry and io.direction == .input and
+            io.builtin != .primitive_id and io.builtin != .gs_invocation_id);
+
+        if (is_gs_arrayed_in) {
+            const vtx_cnt_id = try em.getConstU32(@max(ir_mod.gs_input_vertices, 1));
+            if (io.builtin == .position) {
+                // Vulkan SPIR-V requires Geometry Shader input BuiltIn Position inside a Block struct array.
+                const blk_ty = em.allocId();
+                try em.emitInst(&em.sec_types_globals, .type_struct, &.{ blk_ty, elem_ty });
+                try em.emitDecorate(blk_ty, Decoration.block, &.{});
+                try em.emitMemberDecorate(blk_ty, 0, Decoration.built_in, &.{BuiltIn.position});
+                const arr_ty = em.allocId();
+                try em.emitInst(&em.sec_types_globals, .type_array, &.{ arr_ty, blk_ty, vtx_cnt_id });
+                const ptr_ty = try em.getPtrType(.input, arr_ty);
+                const var_id = em.allocId();
+                try em.emitInst(&em.sec_types_globals, .variable, &.{ ptr_ty, var_id, @intFromEnum(StorageClass.input) });
+                io_var_ids[idx] = var_id;
+                io_is_gs_pos_block[idx] = true;
+                try interface_vars.append(allocator, var_id);
+                continue;
+            }
+            const arr_ty = em.allocId();
+            try em.emitInst(&em.sec_types_globals, .type_array, &.{ arr_ty, elem_ty, vtx_cnt_id });
+            const ptr_ty = try em.getPtrType(.input, arr_ty);
+            const var_id = em.allocId();
+            try em.emitInst(&em.sec_types_globals, .variable, &.{ ptr_ty, var_id, @intFromEnum(StorageClass.input) });
+            io_var_ids[idx] = var_id;
+            try interface_vars.append(allocator, var_id);
+            try em.emitDecorate(var_id, Decoration.location, &.{io.location});
+            continue;
+        }
+
+        const ptr_ty = try em.getPtrType(sc, elem_ty);
         const var_id = em.allocId();
         try em.emitInst(&em.sec_types_globals, .variable, &.{ ptr_ty, var_id, @intFromEnum(sc) });
         io_var_ids[idx] = var_id;
         try interface_vars.append(allocator, var_id);
 
         switch (io.builtin) {
-            .position => try em.emitDecorate(var_id, Decoration.built_in, &.{BuiltIn.position}),
+            .position => {
+                try em.emitDecorate(var_id, Decoration.built_in, &.{BuiltIn.position});
+                // Mark vertex/geometry BuiltIn Position invariant so depth prepass and base pass
+                // shaders produce bit-identical clip-space Z for D3D11_COMPARISON_EQUAL depth tests.
+                if (io.direction == .output and (ir_mod.stage == .vertex or ir_mod.stage == .geometry)) {
+                    try em.emitDecorate(var_id, Decoration.invariant, &.{});
+                }
+            },
             .frag_coord => try em.emitDecorate(var_id, Decoration.built_in, &.{BuiltIn.frag_coord}),
             .frag_depth => {
                 try em.emitDecorate(var_id, Decoration.built_in, &.{BuiltIn.frag_depth});
@@ -702,14 +931,51 @@ pub fn emitSpirvWithOptions(allocator: std.mem.Allocator, ir_mod: *const ir.IrMo
             .vertex_id => try em.emitDecorate(var_id, Decoration.built_in, &.{BuiltIn.vertex_index}),
             .instance_id => try em.emitDecorate(var_id, Decoration.built_in, &.{BuiltIn.instance_index}),
             .global_invocation_id => try em.emitDecorate(var_id, Decoration.built_in, &.{BuiltIn.global_invocation_id}),
-            .frag_color, .none => {
+            .workgroup_id => try em.emitDecorate(var_id, Decoration.built_in, &.{BuiltIn.workgroup_id}),
+            .local_invocation_id => try em.emitDecorate(var_id, Decoration.built_in, &.{BuiltIn.local_invocation_id}),
+            .local_invocation_index => try em.emitDecorate(var_id, Decoration.built_in, &.{BuiltIn.local_invocation_index}),
+            .layer => {
+                try em.emitDecorate(var_id, Decoration.built_in, &.{BuiltIn.layer});
+                if (ir_mod.stage == .fragment and io.direction == .input) {
+                    try em.emitDecorate(var_id, Decoration.flat, &.{});
+                }
+            },
+            .gs_invocation_id => try em.emitDecorate(var_id, Decoration.built_in, &.{BuiltIn.invocation_id}),
+            .primitive_id => {
+                if (ir_mod.stage == .geometry) {
+                    try em.emitDecorate(var_id, Decoration.built_in, &.{BuiltIn.primitive_id});
+                } else {
+                    try em.emitDecorate(var_id, Decoration.location, &.{io.location});
+                    if (ir_mod.stage == .fragment and io.direction == .input) {
+                        try em.emitDecorate(var_id, Decoration.flat, &.{});
+                    }
+                }
+            },
+            .sample_mask, .frag_color, .none => {
                 try em.emitDecorate(var_id, Decoration.location, &.{io.location});
                 if (ir_mod.stage == .fragment and io.direction == .input) {
                     const is_int = switch (io.ty) {
                         .scalar => |s| s == .i32 or s == .u32,
                         .vector => |v| v.elem == .i32 or v.elem == .u32,
                     };
-                    if (is_int) try em.emitDecorate(var_id, Decoration.flat, &.{});
+                    if (is_int or io.interp == .constant) {
+                        try em.emitDecorate(var_id, Decoration.flat, &.{});
+                    } else {
+                        switch (io.interp) {
+                            .linear_centroid => try em.emitDecorate(var_id, Decoration.centroid, &.{}),
+                            .linear_noperspective => try em.emitDecorate(var_id, Decoration.no_perspective, &.{}),
+                            .linear_noperspective_centroid => {
+                                try em.emitDecorate(var_id, Decoration.no_perspective, &.{});
+                                try em.emitDecorate(var_id, Decoration.centroid, &.{});
+                            },
+                            .linear_sample => try em.emitDecorate(var_id, Decoration.sample, &.{}),
+                            .linear_noperspective_sample => {
+                                try em.emitDecorate(var_id, Decoration.no_perspective, &.{});
+                                try em.emitDecorate(var_id, Decoration.sample, &.{});
+                            },
+                            else => {},
+                        }
+                    }
                 }
             },
         }
@@ -738,8 +1004,18 @@ pub fn emitSpirvWithOptions(allocator: std.mem.Allocator, ir_mod: *const ir.IrMo
                 try em.emitInst(&em.sec_types_globals, .variable, &.{ ptr_ty, v, @intFromEnum(StorageClass.uniform) });
                 break :blk v;
             },
-            .sampled_image_2d => blk: {
-                const img_ty = try em.getImage2dType();
+            .sampled_image_2d,
+            .sampled_image_3d,
+            .sampled_image_cube,
+            .sampled_image_2d_array,
+            .sampled_image_cube_array,
+            .uniform_texel_buffer,
+            .storage_texel_buffer,
+            .storage_image_2d,
+            .storage_image_2d_array,
+            .storage_image_3d,
+            => blk: {
+                const img_ty = try em.getImageTypeForKind(b.kind, b.ret_type);
                 const ptr_ty = try em.getPtrType(.uniform_constant, img_ty);
                 const v = em.allocId();
                 try em.emitInst(&em.sec_types_globals, .variable, &.{ ptr_ty, v, @intFromEnum(StorageClass.uniform_constant) });
@@ -752,7 +1028,7 @@ pub fn emitSpirvWithOptions(allocator: std.mem.Allocator, ir_mod: *const ir.IrMo
                 try em.emitInst(&em.sec_types_globals, .variable, &.{ ptr_ty, v, @intFromEnum(StorageClass.uniform_constant) });
                 break :blk v;
             },
-            .storage_buffer_ro, .storage_buffer_rw => blk: {
+            .storage_buffer_ro, .storage_buffer_rw, .uav_counter => blk: {
                 const rta_ty = em.allocId();
                 try em.emitInst(&em.sec_types_globals, .type_runtime_array, &.{ rta_ty, em.ty_u32 });
                 try em.emitDecorate(rta_ty, Decoration.array_stride, &.{4});
@@ -780,18 +1056,52 @@ pub fn emitSpirvWithOptions(allocator: std.mem.Allocator, ir_mod: *const ir.IrMo
             .var_id = var_id,
             .kind = b.kind,
             .stride_bytes = if (b.stride_bytes >= 4) b.stride_bytes else 4,
+            .ret_type = b.ret_type,
         };
+    }
+
+    // 6b. Workgroup TGSM globals (g#)
+    const tgsm_var_ids = try allocator.alloc(u32, ir_mod.tgsm_decls.items.len);
+    defer allocator.free(tgsm_var_ids);
+    for (ir_mod.tgsm_decls.items, 0..) |td, ti| {
+        const len_const = try em.getConstU32(@max(td.word_count, 1));
+        const arr_ty = em.allocId();
+        try em.emitInst(&em.sec_types_globals, .type_array, &.{ arr_ty, em.ty_u32, len_const });
+        const ptr_ty = try em.getPtrType(.workgroup, arr_ty);
+        const v = em.allocId();
+        try em.emitInst(&em.sec_types_globals, .variable, &.{ ptr_ty, v, @intFromEnum(StorageClass.workgroup) });
+        tgsm_var_ids[ti] = v;
+        try interface_vars.append(allocator, v);
     }
 
     // 7. EntryPoint + ExecutionModes
     const exec_model: u32 = switch (ir_mod.stage) {
         .vertex => ExecutionModel.vertex,
+        .geometry => ExecutionModel.geometry,
         .fragment => ExecutionModel.fragment,
         .compute => ExecutionModel.gl_compute,
     };
     try em.emitEntryPoint(exec_model, main_fn_id, "main", interface_vars.items);
 
     switch (ir_mod.stage) {
+        .geometry => {
+            const in_mode: u32 = switch (ir_mod.gs_input_primitive) {
+                1 => ExecutionMode.input_points,
+                2 => ExecutionMode.input_lines,
+                6 => ExecutionMode.input_lines_adjacency,
+                7 => ExecutionMode.input_triangles_adjacency,
+                else => ExecutionMode.triangles,
+            };
+            const out_mode: u32 = switch (ir_mod.gs_output_topology) {
+                1 => ExecutionMode.output_points,
+                3 => ExecutionMode.output_line_strip,
+                else => ExecutionMode.output_triangle_strip,
+            };
+            try em.emitInst(&em.sec_modes, .execution_mode, &.{ main_fn_id, in_mode });
+            try em.emitInst(&em.sec_modes, .execution_mode, &.{ main_fn_id, ExecutionMode.invocations, @max(ir_mod.gs_invocations, 1) });
+            try em.emitInst(&em.sec_modes, .execution_mode, &.{ main_fn_id, out_mode });
+            try em.emitInst(&em.sec_modes, .execution_mode, &.{ main_fn_id, ExecutionMode.output_vertices, @max(ir_mod.gs_max_output_vertices, 1) });
+        },
         .fragment => {
             try em.emitInst(&em.sec_modes, .execution_mode, &.{ main_fn_id, ExecutionMode.origin_upper_left });
             if (has_frag_depth) {
@@ -874,7 +1184,7 @@ pub fn emitSpirvWithOptions(allocator: std.mem.Allocator, ir_mod: *const ir.IrMo
         defer allocator.free(visited);
         @memset(visited, false);
 
-        const Frame = struct { blk: usize, stage: u8 };
+        const Frame = struct { blk: usize, stage: usize };
         var stack: std.ArrayList(Frame) = .empty;
         defer stack.deinit(allocator);
 
@@ -887,8 +1197,12 @@ pub fn emitSpirvWithOptions(allocator: std.mem.Allocator, ir_mod: *const ir.IrMo
             const top = &stack.items[stack.items.len - 1];
             const b = &ir_mod.blocks.items[top.blk];
             var next_succ: ?usize = null;
+            const max_stage: usize = 4 + switch (b.terminator) {
+                .switch_branch => |sb| sb.cases.len,
+                else => 0,
+            };
 
-            while (top.stage < 4 and next_succ == null) {
+            while (top.stage < max_stage and next_succ == null) {
                 const st = top.stage;
                 top.stage += 1;
                 switch (st) {
@@ -904,13 +1218,22 @@ pub fn emitSpirvWithOptions(allocator: std.mem.Allocator, ir_mod: *const ir.IrMo
                     2 => switch (b.terminator) {
                         .branch => |t| next_succ = t,
                         .cond_branch => |cb| next_succ = cb.false_block,
+                        .switch_branch => |sb| next_succ = sb.default_block,
                         .ret, .none => {},
                     },
                     3 => switch (b.terminator) {
                         .cond_branch => |cb| next_succ = cb.true_block,
                         else => {},
                     },
-                    else => {},
+                    else => {
+                        const case_idx = st - 4;
+                        switch (b.terminator) {
+                            .switch_branch => |sb| {
+                                if (case_idx < sb.cases.len) next_succ = sb.cases[case_idx].target;
+                            },
+                            else => {},
+                        }
+                    },
                 }
                 if (next_succ) |ns| {
                     if (ns >= n_blocks or visited[ns]) next_succ = null;
@@ -976,6 +1299,26 @@ pub fn emitSpirvWithOptions(allocator: std.mem.Allocator, ir_mod: *const ir.IrMo
                     const res = em.allocId();
                     try em.emitInst(&em.sec_func, .load, &.{ res_ty, res, io_var_ids[li.io_index] });
                     val_ids[vid] = res;
+                },
+                .load_gs_input => |lgi| {
+                    const res_ty = em.mapIrType(inst.ty);
+                    const ptr_ty = try em.getPtrType(.input, res_ty);
+                    const ptr_id = em.allocId();
+                    if (io_is_gs_pos_block[lgi.io_index]) {
+                        const c0 = try em.getConstU32(0);
+                        try em.emitInst(&em.sec_func, .access_chain, &.{ ptr_ty, ptr_id, io_var_ids[lgi.io_index], val_ids[lgi.vertex_index], c0 });
+                    } else {
+                        try em.emitInst(&em.sec_func, .access_chain, &.{ ptr_ty, ptr_id, io_var_ids[lgi.io_index], val_ids[lgi.vertex_index] });
+                    }
+                    const res = em.allocId();
+                    try em.emitInst(&em.sec_func, .load, &.{ res_ty, res, ptr_id });
+                    val_ids[vid] = res;
+                },
+                .emit_vertex => {
+                    try em.emitInst(&em.sec_func, .emit_vertex, &.{});
+                },
+                .end_primitive => {
+                    try em.emitInst(&em.sec_func, .end_primitive, &.{});
                 },
                 .store_output => |so| {
                     const io_ty = ir_mod.io_vars.items[so.io_index].ty;
@@ -1066,119 +1409,266 @@ pub fn emitSpirvWithOptions(allocator: std.mem.Allocator, ir_mod: *const ir.IrMo
                     val_ids[vid] = res;
                 },
                 .sample_2d => |s| {
-                    const si_val = try em.loadSampledImage2d(
-                        binding_res[s.texture_binding].var_id,
+                    const br = binding_res[s.texture_binding];
+                    const si_val = try em.loadSampledImageForKind(
+                        br.var_id,
                         binding_res[s.sampler_binding].var_id,
+                        br.kind,
+                        br.ret_type,
                     );
+                    const off_id = try em.getConstImageOffset(br.kind, s.const_offset);
                     const res = em.allocId();
                     if (ir_mod.stage == .fragment) {
-                        try em.emitInst(&em.sec_func, .image_sample_implicit_lod, &.{
-                            em.ty_vec4f, res, si_val, val_ids[s.coord],
-                        });
+                        if (off_id) |oid| {
+                            try em.emitInst(&em.sec_func, .image_sample_implicit_lod, &.{
+                                em.ty_vec4f, res, si_val, val_ids[s.coord], ImageOperands.const_offset, oid,
+                            });
+                        } else {
+                            try em.emitInst(&em.sec_func, .image_sample_implicit_lod, &.{
+                                em.ty_vec4f, res, si_val, val_ids[s.coord],
+                            });
+                        }
                     } else {
                         const lod0 = try em.getConstF32(0.0);
-                        try em.emitInst(&em.sec_func, .image_sample_explicit_lod, &.{
-                            em.ty_vec4f, res, si_val, val_ids[s.coord], ImageOperands.lod, lod0,
-                        });
+                        if (off_id) |oid| {
+                            try em.emitInst(&em.sec_func, .image_sample_explicit_lod, &.{
+                                em.ty_vec4f, res, si_val, val_ids[s.coord], ImageOperands.lod | ImageOperands.const_offset, lod0, oid,
+                            });
+                        } else {
+                            try em.emitInst(&em.sec_func, .image_sample_explicit_lod, &.{
+                                em.ty_vec4f, res, si_val, val_ids[s.coord], ImageOperands.lod, lod0,
+                            });
+                        }
                     }
                     val_ids[vid] = res;
                 },
                 .sample_2d_lod => |s| {
-                    const si_val = try em.loadSampledImage2d(
-                        binding_res[s.texture_binding].var_id,
+                    const br = binding_res[s.texture_binding];
+                    const si_val = try em.loadSampledImageForKind(
+                        br.var_id,
                         binding_res[s.sampler_binding].var_id,
+                        br.kind,
+                        br.ret_type,
                     );
+                    const off_id = try em.getConstImageOffset(br.kind, s.const_offset);
                     const res = em.allocId();
-                    try em.emitInst(&em.sec_func, .image_sample_explicit_lod, &.{
-                        em.ty_vec4f, res, si_val, val_ids[s.coord], ImageOperands.lod, val_ids[s.lod],
-                    });
-                    val_ids[vid] = res;
-                },
-                .sample_2d_bias => |s| {
-                    const si_val = try em.loadSampledImage2d(
-                        binding_res[s.texture_binding].var_id,
-                        binding_res[s.sampler_binding].var_id,
-                    );
-                    const res = em.allocId();
-                    if (ir_mod.stage == .fragment) {
-                        try em.emitInst(&em.sec_func, .image_sample_implicit_lod, &.{
-                            em.ty_vec4f, res, si_val, val_ids[s.coord], ImageOperands.bias, val_ids[s.bias],
+                    if (off_id) |oid| {
+                        try em.emitInst(&em.sec_func, .image_sample_explicit_lod, &.{
+                            em.ty_vec4f, res, si_val, val_ids[s.coord], ImageOperands.lod | ImageOperands.const_offset, val_ids[s.lod], oid,
                         });
                     } else {
                         try em.emitInst(&em.sec_func, .image_sample_explicit_lod, &.{
-                            em.ty_vec4f, res, si_val, val_ids[s.coord], ImageOperands.lod, val_ids[s.bias],
+                            em.ty_vec4f, res, si_val, val_ids[s.coord], ImageOperands.lod, val_ids[s.lod],
                         });
                     }
                     val_ids[vid] = res;
                 },
-                .sample_2d_grad => |s| {
-                    const si_val = try em.loadSampledImage2d(
-                        binding_res[s.texture_binding].var_id,
+                .sample_2d_bias => |s| {
+                    const br = binding_res[s.texture_binding];
+                    const si_val = try em.loadSampledImageForKind(
+                        br.var_id,
                         binding_res[s.sampler_binding].var_id,
+                        br.kind,
+                        br.ret_type,
                     );
+                    const off_id = try em.getConstImageOffset(br.kind, s.const_offset);
                     const res = em.allocId();
-                    try em.emitInst(&em.sec_func, .image_sample_explicit_lod, &.{
-                        em.ty_vec4f, res, si_val, val_ids[s.coord], ImageOperands.grad, val_ids[s.ddx], val_ids[s.ddy],
-                    });
+                    if (ir_mod.stage == .fragment) {
+                        if (off_id) |oid| {
+                            try em.emitInst(&em.sec_func, .image_sample_implicit_lod, &.{
+                                em.ty_vec4f, res, si_val, val_ids[s.coord], ImageOperands.bias | ImageOperands.const_offset, val_ids[s.bias], oid,
+                            });
+                        } else {
+                            try em.emitInst(&em.sec_func, .image_sample_implicit_lod, &.{
+                                em.ty_vec4f, res, si_val, val_ids[s.coord], ImageOperands.bias, val_ids[s.bias],
+                            });
+                        }
+                    } else {
+                        if (off_id) |oid| {
+                            try em.emitInst(&em.sec_func, .image_sample_explicit_lod, &.{
+                                em.ty_vec4f, res, si_val, val_ids[s.coord], ImageOperands.lod | ImageOperands.const_offset, val_ids[s.bias], oid,
+                            });
+                        } else {
+                            try em.emitInst(&em.sec_func, .image_sample_explicit_lod, &.{
+                                em.ty_vec4f, res, si_val, val_ids[s.coord], ImageOperands.lod, val_ids[s.bias],
+                            });
+                        }
+                    }
+                    val_ids[vid] = res;
+                },
+                .sample_2d_grad => |s| {
+                    const br = binding_res[s.texture_binding];
+                    const si_val = try em.loadSampledImageForKind(
+                        br.var_id,
+                        binding_res[s.sampler_binding].var_id,
+                        br.kind,
+                        br.ret_type,
+                    );
+                    const off_id = try em.getConstImageOffset(br.kind, s.const_offset);
+                    const res = em.allocId();
+                    if (off_id) |oid| {
+                        try em.emitInst(&em.sec_func, .image_sample_explicit_lod, &.{
+                            em.ty_vec4f, res, si_val, val_ids[s.coord], ImageOperands.grad | ImageOperands.const_offset, val_ids[s.ddx], val_ids[s.ddy], oid,
+                        });
+                    } else {
+                        try em.emitInst(&em.sec_func, .image_sample_explicit_lod, &.{
+                            em.ty_vec4f, res, si_val, val_ids[s.coord], ImageOperands.grad, val_ids[s.ddx], val_ids[s.ddy],
+                        });
+                    }
                     val_ids[vid] = res;
                 },
                 .sample_2d_dref => |s| {
-                    const si_val = try em.loadSampledImage2d(
-                        binding_res[s.texture_binding].var_id,
+                    const br = binding_res[s.texture_binding];
+                    const si_val = try em.loadSampledImageForKind(
+                        br.var_id,
                         binding_res[s.sampler_binding].var_id,
+                        br.kind,
+                        br.ret_type,
                     );
+                    const off_id = try em.getConstImageOffset(br.kind, s.const_offset);
                     const res = em.allocId();
                     if (ir_mod.stage == .fragment) {
-                        try em.emitInst(&em.sec_func, .image_sample_dref_implicit_lod, &.{
-                            em.ty_f32, res, si_val, val_ids[s.coord], val_ids[s.dref],
-                        });
+                        if (off_id) |oid| {
+                            try em.emitInst(&em.sec_func, .image_sample_dref_implicit_lod, &.{
+                                em.ty_f32, res, si_val, val_ids[s.coord], val_ids[s.dref], ImageOperands.const_offset, oid,
+                            });
+                        } else {
+                            try em.emitInst(&em.sec_func, .image_sample_dref_implicit_lod, &.{
+                                em.ty_f32, res, si_val, val_ids[s.coord], val_ids[s.dref],
+                            });
+                        }
                     } else {
                         const lod0 = try em.getConstF32(0.0);
+                        if (off_id) |oid| {
+                            try em.emitInst(&em.sec_func, .image_sample_dref_explicit_lod, &.{
+                                em.ty_f32, res, si_val, val_ids[s.coord], val_ids[s.dref], ImageOperands.lod | ImageOperands.const_offset, lod0, oid,
+                            });
+                        } else {
+                            try em.emitInst(&em.sec_func, .image_sample_dref_explicit_lod, &.{
+                                em.ty_f32, res, si_val, val_ids[s.coord], val_ids[s.dref], ImageOperands.lod, lod0,
+                            });
+                        }
+                    }
+                    val_ids[vid] = res;
+                },
+                .sample_2d_dref_lz => |s| {
+                    const br = binding_res[s.texture_binding];
+                    const si_val = try em.loadSampledImageForKind(
+                        br.var_id,
+                        binding_res[s.sampler_binding].var_id,
+                        br.kind,
+                        br.ret_type,
+                    );
+                    const off_id = try em.getConstImageOffset(br.kind, s.const_offset);
+                    const lod0 = try em.getConstF32(0.0);
+                    const res = em.allocId();
+                    if (off_id) |oid| {
+                        try em.emitInst(&em.sec_func, .image_sample_dref_explicit_lod, &.{
+                            em.ty_f32, res, si_val, val_ids[s.coord], val_ids[s.dref], ImageOperands.lod | ImageOperands.const_offset, lod0, oid,
+                        });
+                    } else {
                         try em.emitInst(&em.sec_func, .image_sample_dref_explicit_lod, &.{
                             em.ty_f32, res, si_val, val_ids[s.coord], val_ids[s.dref], ImageOperands.lod, lod0,
                         });
                     }
                     val_ids[vid] = res;
                 },
-                .sample_2d_dref_lz => |s| {
-                    const si_val = try em.loadSampledImage2d(
-                        binding_res[s.texture_binding].var_id,
-                        binding_res[s.sampler_binding].var_id,
-                    );
-                    const lod0 = try em.getConstF32(0.0);
-                    const res = em.allocId();
-                    try em.emitInst(&em.sec_func, .image_sample_dref_explicit_lod, &.{
-                        em.ty_f32, res, si_val, val_ids[s.coord], val_ids[s.dref], ImageOperands.lod, lod0,
-                    });
-                    val_ids[vid] = res;
-                },
                 .texel_fetch_2d => |f| {
-                    const img_ty = try em.getImage2dType();
+                    const br = binding_res[f.texture_binding];
+                    const img_ty = try em.getImageTypeForKind(br.kind, br.ret_type);
                     const img_val = em.allocId();
-                    try em.emitInst(&em.sec_func, .load, &.{ img_ty, img_val, binding_res[f.texture_binding].var_id });
+                    try em.emitInst(&em.sec_func, .load, &.{ img_ty, img_val, br.var_id });
 
-                    const res = em.allocId();
-                    try em.emitInst(&em.sec_func, .image_fetch, &.{
-                        em.ty_vec4f, res, img_val, val_ids[f.coord], ImageOperands.lod, val_ids[f.lod],
-                    });
-                    val_ids[vid] = res;
+                    const raw_ty = switch (br.ret_type) {
+                        .uint => em.ty_vec4u,
+                        .sint => em.ty_vec4i,
+                        .float => em.ty_vec4f,
+                    };
+                    const off_id = try em.getConstImageOffset(br.kind, f.const_offset);
+                    const raw_res = em.allocId();
+                    if (br.kind == .uniform_texel_buffer) {
+                        try em.emitInst(&em.sec_func, .image_fetch, &.{
+                            raw_ty, raw_res, img_val, val_ids[f.coord],
+                        });
+                    } else if (off_id) |oid| {
+                        try em.emitInst(&em.sec_func, .image_fetch, &.{
+                            raw_ty, raw_res, img_val, val_ids[f.coord], ImageOperands.lod | ImageOperands.const_offset, val_ids[f.lod], oid,
+                        });
+                    } else {
+                        try em.emitInst(&em.sec_func, .image_fetch, &.{
+                            raw_ty, raw_res, img_val, val_ids[f.coord], ImageOperands.lod, val_ids[f.lod],
+                        });
+                    }
+                    if (br.ret_type != .float) {
+                        const cast_res = em.allocId();
+                        try em.emitInst(&em.sec_func, .bitcast, &.{ em.ty_vec4f, cast_res, raw_res });
+                        val_ids[vid] = cast_res;
+                    } else {
+                        val_ids[vid] = raw_res;
+                    }
                 },
                 .resinfo_2d => |ri| {
-                    const img_ty = try em.getImage2dType();
+                    const br = binding_res[ri.texture_binding];
+                    const img_ty = try em.getImageTypeForKind(br.kind, br.ret_type);
                     const img_val = em.allocId();
-                    try em.emitInst(&em.sec_func, .load, &.{ img_ty, img_val, binding_res[ri.texture_binding].var_id });
+                    try em.emitInst(&em.sec_func, .load, &.{ img_ty, img_val, br.var_id });
 
-                    const size_xy = em.allocId();
-                    try em.emitInst(&em.sec_func, .image_query_size_lod, &.{
-                        em.ty_vec2u, size_xy, img_val, val_ids[ri.mip_level],
-                    });
-                    const levels = em.allocId();
-                    try em.emitInst(&em.sec_func, .image_query_levels, &.{ em.ty_u32, levels, img_val });
+                    var w_u: u32 = 0;
+                    var h_u: u32 = 0;
+                    var d_u: u32 = 0;
+                    var levels: u32 = 0;
+                    if (br.kind == .uniform_texel_buffer or br.kind == .storage_texel_buffer) {
+                        w_u = em.allocId();
+                        try em.emitInst(&em.sec_func, .image_query_size, &.{ em.ty_u32, w_u, img_val });
+                        h_u = try em.getConstU32(0);
+                        d_u = try em.getConstU32(0);
+                        levels = try em.getConstU32(0);
+                    } else if (br.kind == .storage_image_2d or br.kind == .storage_image_2d_array or br.kind == .storage_image_3d) {
+                        const is_3c = (br.kind == .storage_image_2d_array or br.kind == .storage_image_3d);
+                        const size_u = em.allocId();
+                        try em.emitInst(&em.sec_func, .image_query_size, &.{
+                            if (is_3c) em.ty_vec3u else em.ty_vec2u, size_u, img_val,
+                        });
+                        levels = try em.getConstU32(1);
+                        w_u = em.allocId();
+                        try em.emitInst(&em.sec_func, .composite_extract, &.{ em.ty_u32, w_u, size_u, 0 });
+                        h_u = em.allocId();
+                        try em.emitInst(&em.sec_func, .composite_extract, &.{ em.ty_u32, h_u, size_u, 1 });
+                        d_u = if (is_3c) blk_du: {
+                            const du = em.allocId();
+                            try em.emitInst(&em.sec_func, .composite_extract, &.{ em.ty_u32, du, size_u, 2 });
+                            break :blk_du du;
+                        } else try em.getConstU32(0);
+                    } else {
+                        const size_u = switch (br.kind) {
+                            .sampled_image_3d, .sampled_image_2d_array, .sampled_image_cube_array => blk_s3: {
+                                const s3 = em.allocId();
+                                try em.emitInst(&em.sec_func, .image_query_size_lod, &.{
+                                    em.ty_vec3u, s3, img_val, val_ids[ri.mip_level],
+                                });
+                                break :blk_s3 s3;
+                            },
+                            else => blk_s2: {
+                                const s2 = em.allocId();
+                                try em.emitInst(&em.sec_func, .image_query_size_lod, &.{
+                                    em.ty_vec2u, s2, img_val, val_ids[ri.mip_level],
+                                });
+                                break :blk_s2 s2;
+                            },
+                        };
+                        levels = em.allocId();
+                        try em.emitInst(&em.sec_func, .image_query_levels, &.{ em.ty_u32, levels, img_val });
 
-                    const w_u = em.allocId();
-                    try em.emitInst(&em.sec_func, .composite_extract, &.{ em.ty_u32, w_u, size_xy, 0 });
-                    const h_u = em.allocId();
-                    try em.emitInst(&em.sec_func, .composite_extract, &.{ em.ty_u32, h_u, size_xy, 1 });
+                        w_u = em.allocId();
+                        try em.emitInst(&em.sec_func, .composite_extract, &.{ em.ty_u32, w_u, size_u, 0 });
+                        h_u = em.allocId();
+                        try em.emitInst(&em.sec_func, .composite_extract, &.{ em.ty_u32, h_u, size_u, 1 });
+                        d_u = if (br.kind == .sampled_image_3d or br.kind == .sampled_image_2d_array or br.kind == .sampled_image_cube_array) blk_du: {
+                            const du = em.allocId();
+                            try em.emitInst(&em.sec_func, .composite_extract, &.{ em.ty_u32, du, size_u, 2 });
+                            break :blk_du du;
+                        } else try em.getConstU32(0);
+                    }
 
                     const res = em.allocId();
                     switch (ri.return_type) {
@@ -1187,7 +1677,8 @@ pub fn emitSpirvWithOptions(allocator: std.mem.Allocator, ir_mod: *const ir.IrMo
                             try em.emitInst(&em.sec_func, .bitcast, &.{ em.ty_f32, w_f, w_u });
                             const h_f = em.allocId();
                             try em.emitInst(&em.sec_func, .bitcast, &.{ em.ty_f32, h_f, h_u });
-                            const z_f = try em.getConstF32(0.0);
+                            const z_f = em.allocId();
+                            try em.emitInst(&em.sec_func, .bitcast, &.{ em.ty_f32, z_f, d_u });
                             const l_f = em.allocId();
                             try em.emitInst(&em.sec_func, .bitcast, &.{ em.ty_f32, l_f, levels });
                             try em.emitInst(&em.sec_func, .composite_construct, &.{
@@ -1196,7 +1687,6 @@ pub fn emitSpirvWithOptions(allocator: std.mem.Allocator, ir_mod: *const ir.IrMo
                         },
                         .rcp_float => {
                             const one = try em.getConstF32(1.0);
-                            const z_f = try em.getConstF32(0.0);
                             const wf = em.allocId();
                             try em.emitInst(&em.sec_func, .convert_u_to_f, &.{ em.ty_f32, wf, w_u });
                             const hf = em.allocId();
@@ -1207,24 +1697,383 @@ pub fn emitSpirvWithOptions(allocator: std.mem.Allocator, ir_mod: *const ir.IrMo
                             try em.emitInst(&em.sec_func, .f_div, &.{ em.ty_f32, rw, one, wf });
                             const rh = em.allocId();
                             try em.emitInst(&em.sec_func, .f_div, &.{ em.ty_f32, rh, one, hf });
+                            const z_f = if (br.kind == .sampled_image_3d or br.kind == .storage_image_3d) blk_rd: {
+                                const df = em.allocId();
+                                try em.emitInst(&em.sec_func, .convert_u_to_f, &.{ em.ty_f32, df, d_u });
+                                const rd = em.allocId();
+                                try em.emitInst(&em.sec_func, .f_div, &.{ em.ty_f32, rd, one, df });
+                                break :blk_rd rd;
+                            } else if (br.kind == .sampled_image_2d_array or br.kind == .sampled_image_cube_array or br.kind == .storage_image_2d_array) blk_arr: {
+                                const df = em.allocId();
+                                try em.emitInst(&em.sec_func, .convert_u_to_f, &.{ em.ty_f32, df, d_u });
+                                break :blk_arr df;
+                            } else try em.getConstF32(0.0);
                             try em.emitInst(&em.sec_func, .composite_construct, &.{
                                 em.ty_vec4f, res, rw, rh, z_f, lf,
                             });
                         },
                         else => {
-                            const z_f = try em.getConstF32(0.0);
                             const wf = em.allocId();
                             try em.emitInst(&em.sec_func, .convert_u_to_f, &.{ em.ty_f32, wf, w_u });
                             const hf = em.allocId();
                             try em.emitInst(&em.sec_func, .convert_u_to_f, &.{ em.ty_f32, hf, h_u });
+                            const df = em.allocId();
+                            try em.emitInst(&em.sec_func, .convert_u_to_f, &.{ em.ty_f32, df, d_u });
                             const lf = em.allocId();
                             try em.emitInst(&em.sec_func, .convert_u_to_f, &.{ em.ty_f32, lf, levels });
                             try em.emitInst(&em.sec_func, .composite_construct, &.{
-                                em.ty_vec4f, res, wf, hf, z_f, lf,
+                                em.ty_vec4f, res, wf, hf, df, lf,
                             });
                         },
                     }
                     val_ids[vid] = res;
+                },
+                .gather4 => |g| {
+                    const br = binding_res[g.texture_binding];
+                    const si_val = try em.loadSampledImageForKind(br.var_id, binding_res[g.sampler_binding].var_id, br.kind, br.ret_type);
+                    const comp_c = try em.getConstU32(g.component);
+                    const raw_ty = switch (br.ret_type) {
+                        .uint => em.ty_vec4u,
+                        .sint => em.ty_vec4i,
+                        .float => em.ty_vec4f,
+                    };
+                    const is_2d_gather = (br.kind == .sampled_image_2d or br.kind == .sampled_image_2d_array);
+                    const raw_res = em.allocId();
+                    if (is_2d_gather and g.dyn_offset != null) {
+                        try em.emitInst(&em.sec_func, .image_gather, &.{
+                            raw_ty, raw_res, si_val, val_ids[g.coord], comp_c, ImageOperands.offset, val_ids[g.dyn_offset.?],
+                        });
+                    } else if (is_2d_gather) {
+                        if (try em.getConstImageOffset(br.kind, g.const_offset)) |oid| {
+                            try em.emitInst(&em.sec_func, .image_gather, &.{
+                                raw_ty, raw_res, si_val, val_ids[g.coord], comp_c, ImageOperands.const_offset, oid,
+                            });
+                        } else {
+                            try em.emitInst(&em.sec_func, .image_gather, &.{
+                                raw_ty, raw_res, si_val, val_ids[g.coord], comp_c,
+                            });
+                        }
+                    } else {
+                        try em.emitInst(&em.sec_func, .image_gather, &.{
+                            raw_ty, raw_res, si_val, val_ids[g.coord], comp_c,
+                        });
+                    }
+                    if (br.ret_type != .float) {
+                        const cast_res = em.allocId();
+                        try em.emitInst(&em.sec_func, .bitcast, &.{ em.ty_vec4f, cast_res, raw_res });
+                        val_ids[vid] = cast_res;
+                    } else {
+                        val_ids[vid] = raw_res;
+                    }
+                },
+                .gather4_c => |g| {
+                    const br = binding_res[g.texture_binding];
+                    const si_val = try em.loadSampledImageForKind(br.var_id, binding_res[g.sampler_binding].var_id, br.kind, br.ret_type);
+                    const is_2d_gather = (br.kind == .sampled_image_2d or br.kind == .sampled_image_2d_array);
+                    const res = em.allocId();
+                    if (is_2d_gather and g.dyn_offset != null) {
+                        try em.emitInst(&em.sec_func, .image_dref_gather, &.{
+                            em.ty_vec4f, res, si_val, val_ids[g.coord], val_ids[g.dref], ImageOperands.offset, val_ids[g.dyn_offset.?],
+                        });
+                    } else if (is_2d_gather) {
+                        if (try em.getConstImageOffset(br.kind, g.const_offset)) |oid| {
+                            try em.emitInst(&em.sec_func, .image_dref_gather, &.{
+                                em.ty_vec4f, res, si_val, val_ids[g.coord], val_ids[g.dref], ImageOperands.const_offset, oid,
+                            });
+                        } else {
+                            try em.emitInst(&em.sec_func, .image_dref_gather, &.{
+                                em.ty_vec4f, res, si_val, val_ids[g.coord], val_ids[g.dref],
+                            });
+                        }
+                    } else {
+                        try em.emitInst(&em.sec_func, .image_dref_gather, &.{
+                            em.ty_vec4f, res, si_val, val_ids[g.coord], val_ids[g.dref],
+                        });
+                    }
+                    val_ids[vid] = res;
+                },
+                .lod_query => |lq| {
+                    const br = binding_res[lq.texture_binding];
+                    const si_val = try em.loadSampledImageForKind(br.var_id, binding_res[lq.sampler_binding].var_id, br.kind, br.ret_type);
+                    const l2 = em.allocId();
+                    try em.emitInst(&em.sec_func, .image_query_lod, &.{
+                        em.ty_vec2f, l2, si_val, val_ids[lq.coord],
+                    });
+                    const l0 = em.allocId();
+                    try em.emitInst(&em.sec_func, .composite_extract, &.{ em.ty_f32, l0, l2, 0 });
+                    const l1 = em.allocId();
+                    try em.emitInst(&em.sec_func, .composite_extract, &.{ em.ty_f32, l1, l2, 1 });
+                    const zf = try em.getConstF32(0.0);
+                    const res = em.allocId();
+                    try em.emitInst(&em.sec_func, .composite_construct, &.{ em.ty_vec4f, res, l0, l1, zf, zf });
+                    val_ids[vid] = res;
+                },
+                .load_uav_typed => |lu| {
+                    const br = binding_res[lu.binding_index];
+                    const img_ty = try em.getImageTypeForKind(br.kind, br.ret_type);
+                    const img_val = em.allocId();
+                    try em.emitInst(&em.sec_func, .load, &.{ img_ty, img_val, br.var_id });
+                    const raw_ty = switch (br.ret_type) {
+                        .uint => em.ty_vec4u,
+                        .sint => em.ty_vec4i,
+                        .float => em.ty_vec4f,
+                    };
+                    const raw_res = em.allocId();
+                    try em.emitInst(&em.sec_func, .image_read, &.{ raw_ty, raw_res, img_val, val_ids[lu.coord] });
+                    if (br.ret_type != .float) {
+                        const cast_res = em.allocId();
+                        try em.emitInst(&em.sec_func, .bitcast, &.{ em.ty_vec4f, cast_res, raw_res });
+                        val_ids[vid] = cast_res;
+                    } else {
+                        val_ids[vid] = raw_res;
+                    }
+                },
+                .store_uav_typed => |su| {
+                    const br = binding_res[su.binding_index];
+                    const img_ty = try em.getImageTypeForKind(br.kind, br.ret_type);
+                    const img_val = em.allocId();
+                    try em.emitInst(&em.sec_func, .load, &.{ img_ty, img_val, br.var_id });
+                    var store_val = val_ids[su.value];
+                    if (br.ret_type != .float) {
+                        const cast_ty = if (br.ret_type == .uint) em.ty_vec4u else em.ty_vec4i;
+                        const cast_val = em.allocId();
+                        try em.emitInst(&em.sec_func, .bitcast, &.{ cast_ty, cast_val, store_val });
+                        store_val = cast_val;
+                    }
+                    try em.emitInst(&em.sec_func, .image_write, &.{ img_val, val_ids[su.coord], store_val });
+                },
+                .load_tgsm_raw => |lr| {
+                    const tg_var = tgsm_var_ids[lr.tgsm_index];
+                    const c_shift2 = try em.getConstU32(2);
+                    const ptr_wg_u32 = try em.getPtrType(.workgroup, em.ty_u32);
+                    const base_word = em.allocId();
+                    try em.emitInst(&em.sec_func, .shift_right_logical, &.{ em.ty_u32, base_word, val_ids[lr.byte_offset], c_shift2 });
+                    var lanes: [4]u32 = undefined;
+                    for (0..4) |lane_i| {
+                        const lane: u32 = @intCast(lane_i);
+                        const word_idx = if (lane == 0) base_word else blk_idx: {
+                            const c_lane = try em.getConstU32(lane);
+                            const id = em.allocId();
+                            try em.emitInst(&em.sec_func, .i_add, &.{ em.ty_u32, id, base_word, c_lane });
+                            break :blk_idx id;
+                        };
+                        const ptr = em.allocId();
+                        try em.emitInst(&em.sec_func, .access_chain, &.{ ptr_wg_u32, ptr, tg_var, word_idx });
+                        const u_val = em.allocId();
+                        try em.emitInst(&em.sec_func, .load, &.{ em.ty_u32, u_val, ptr });
+                        const f_val = em.allocId();
+                        try em.emitInst(&em.sec_func, .bitcast, &.{ em.ty_f32, f_val, u_val });
+                        lanes[lane_i] = f_val;
+                    }
+                    const res = em.allocId();
+                    try em.emitInst(&em.sec_func, .composite_construct, &.{ em.ty_vec4f, res, lanes[0], lanes[1], lanes[2], lanes[3] });
+                    val_ids[vid] = res;
+                },
+                .store_tgsm_raw => |sr| {
+                    const tg_var = tgsm_var_ids[sr.tgsm_index];
+                    const c_shift2 = try em.getConstU32(2);
+                    const ptr_wg_u32 = try em.getPtrType(.workgroup, em.ty_u32);
+                    const base_word = em.allocId();
+                    try em.emitInst(&em.sec_func, .shift_right_logical, &.{ em.ty_u32, base_word, val_ids[sr.byte_offset], c_shift2 });
+                    var out_offset: u32 = 0;
+                    for (0..4) |lane_i| {
+                        const lane: u32 = @intCast(lane_i);
+                        if ((sr.write_mask & (@as(u4, 1) << @intCast(lane))) == 0) continue;
+                        const word_idx = if (out_offset == 0) base_word else blk_idx: {
+                            const c_off = try em.getConstU32(out_offset);
+                            const id = em.allocId();
+                            try em.emitInst(&em.sec_func, .i_add, &.{ em.ty_u32, id, base_word, c_off });
+                            break :blk_idx id;
+                        };
+                        const f_val = em.allocId();
+                        try em.emitInst(&em.sec_func, .composite_extract, &.{ em.ty_f32, f_val, val_ids[sr.value], lane });
+                        const u_val = em.allocId();
+                        try em.emitInst(&em.sec_func, .bitcast, &.{ em.ty_u32, u_val, f_val });
+                        const ptr = em.allocId();
+                        try em.emitInst(&em.sec_func, .access_chain, &.{ ptr_wg_u32, ptr, tg_var, word_idx });
+                        try em.emitInst(&em.sec_func, .store, &.{ ptr, u_val });
+                        out_offset += 1;
+                    }
+                },
+                .load_tgsm_structured => |ls| {
+                    const tg_var = tgsm_var_ids[ls.tgsm_index];
+                    const stride_words = @max(ir_mod.tgsm_decls.items[ls.tgsm_index].stride_bytes / 4, 1);
+                    const c_shift2 = try em.getConstU32(2);
+                    const c_stride = try em.getConstU32(stride_words);
+                    const ptr_wg_u32 = try em.getPtrType(.workgroup, em.ty_u32);
+                    const base_elem = em.allocId();
+                    try em.emitInst(&em.sec_func, .i_mul, &.{ em.ty_u32, base_elem, val_ids[ls.elem_index], c_stride });
+                    const word_off = em.allocId();
+                    try em.emitInst(&em.sec_func, .shift_right_logical, &.{ em.ty_u32, word_off, val_ids[ls.byte_offset], c_shift2 });
+                    const base_word = em.allocId();
+                    try em.emitInst(&em.sec_func, .i_add, &.{ em.ty_u32, base_word, base_elem, word_off });
+                    var lanes: [4]u32 = undefined;
+                    const zf = try em.getConstF32(0.0);
+                    for (0..4) |lane_i| {
+                        const lane: u32 = @intCast(lane_i);
+                        if (lane >= stride_words) {
+                            lanes[lane_i] = zf;
+                            continue;
+                        }
+                        const word_idx = if (lane == 0) base_word else blk_idx: {
+                            const c_lane = try em.getConstU32(lane);
+                            const id = em.allocId();
+                            try em.emitInst(&em.sec_func, .i_add, &.{ em.ty_u32, id, base_word, c_lane });
+                            break :blk_idx id;
+                        };
+                        const ptr = em.allocId();
+                        try em.emitInst(&em.sec_func, .access_chain, &.{ ptr_wg_u32, ptr, tg_var, word_idx });
+                        const u_val = em.allocId();
+                        try em.emitInst(&em.sec_func, .load, &.{ em.ty_u32, u_val, ptr });
+                        const f_val = em.allocId();
+                        try em.emitInst(&em.sec_func, .bitcast, &.{ em.ty_f32, f_val, u_val });
+                        lanes[lane_i] = f_val;
+                    }
+                    const res = em.allocId();
+                    try em.emitInst(&em.sec_func, .composite_construct, &.{ em.ty_vec4f, res, lanes[0], lanes[1], lanes[2], lanes[3] });
+                    val_ids[vid] = res;
+                },
+                .store_tgsm_structured => |ss| {
+                    const tg_var = tgsm_var_ids[ss.tgsm_index];
+                    const stride_words = @max(ir_mod.tgsm_decls.items[ss.tgsm_index].stride_bytes / 4, 1);
+                    const c_shift2 = try em.getConstU32(2);
+                    const c_stride = try em.getConstU32(stride_words);
+                    const ptr_wg_u32 = try em.getPtrType(.workgroup, em.ty_u32);
+                    const base_elem = em.allocId();
+                    try em.emitInst(&em.sec_func, .i_mul, &.{ em.ty_u32, base_elem, val_ids[ss.elem_index], c_stride });
+                    const word_off = em.allocId();
+                    try em.emitInst(&em.sec_func, .shift_right_logical, &.{ em.ty_u32, word_off, val_ids[ss.byte_offset], c_shift2 });
+                    const base_word = em.allocId();
+                    try em.emitInst(&em.sec_func, .i_add, &.{ em.ty_u32, base_word, base_elem, word_off });
+                    var out_offset: u32 = 0;
+                    for (0..4) |lane_i| {
+                        const lane: u32 = @intCast(lane_i);
+                        if ((ss.write_mask & (@as(u4, 1) << @intCast(lane))) == 0) continue;
+                        const word_idx = if (out_offset == 0) base_word else blk_idx: {
+                            const c_off = try em.getConstU32(out_offset);
+                            const id = em.allocId();
+                            try em.emitInst(&em.sec_func, .i_add, &.{ em.ty_u32, id, base_word, c_off });
+                            break :blk_idx id;
+                        };
+                        const f_val = em.allocId();
+                        try em.emitInst(&em.sec_func, .composite_extract, &.{ em.ty_f32, f_val, val_ids[ss.value], lane });
+                        const u_val = em.allocId();
+                        try em.emitInst(&em.sec_func, .bitcast, &.{ em.ty_u32, u_val, f_val });
+                        const ptr = em.allocId();
+                        try em.emitInst(&em.sec_func, .access_chain, &.{ ptr_wg_u32, ptr, tg_var, word_idx });
+                        try em.emitInst(&em.sec_func, .store, &.{ ptr, u_val });
+                        out_offset += 1;
+                    }
+                },
+                .sync_barrier => |flags| {
+                    const exec_scope = try em.getConstU32(2); // Workgroup
+                    const mem_scope = try em.getConstU32(if ((flags & 8) != 0) 1 else 2); // Device or Workgroup
+                    var sem_bits: u32 = 0x8; // AcquireRelease
+                    if ((flags & 2) != 0) sem_bits |= 0x100; // WorkgroupMemory
+                    if ((flags & 12) != 0) sem_bits |= 0x40 | 0x800; // UniformMemory | ImageMemory
+                    if (sem_bits == 0x8) sem_bits |= 0x100;
+                    const sem_c = try em.getConstU32(sem_bits);
+                    if ((flags & 1) != 0) {
+                        try em.emitInst(&em.sec_func, .control_barrier, &.{ exec_scope, mem_scope, sem_c });
+                    } else {
+                        try em.emitInst(&em.sec_func, .memory_barrier, &.{ mem_scope, sem_c });
+                    }
+                },
+                .uav_counter_op => |uc| {
+                    const br = binding_res[uc.counter_binding];
+                    const c0 = try em.getConstU32(0);
+                    const ptr_ssbo_u32 = try em.getPtrType(.storage_buffer, em.ty_u32);
+                    const ptr = em.allocId();
+                    try em.emitInst(&em.sec_func, .access_chain, &.{ ptr_ssbo_u32, ptr, br.var_id, c0, c0 });
+                    const scope_dev = try em.getConstU32(1);
+                    const sem0 = try em.getConstU32(0);
+                    if (uc.is_consume) {
+                        const neg1 = try em.getConstU32(0xFFFF_FFFF);
+                        const c1 = try em.getConstU32(1);
+                        const old_u = em.allocId();
+                        try em.emitInst(&em.sec_func, .atomic_i_add, &.{ em.ty_u32, old_u, ptr, scope_dev, sem0, neg1 });
+                        const new_u = em.allocId();
+                        try em.emitInst(&em.sec_func, .i_sub, &.{ em.ty_u32, new_u, old_u, c1 });
+                        val_ids[vid] = new_u;
+                    } else {
+                        const c1 = try em.getConstU32(1);
+                        const old_u = em.allocId();
+                        try em.emitInst(&em.sec_func, .atomic_i_add, &.{ em.ty_u32, old_u, ptr, scope_dev, sem0, c1 });
+                        val_ids[vid] = old_u;
+                    }
+                },
+                .atomic_uav => |au| {
+                    const br = binding_res[au.binding_index];
+                    const stride_words = @max(br.stride_bytes / 4, 1);
+                    const c0 = try em.getConstU32(0);
+                    const c_shift2 = try em.getConstU32(2);
+                    const ptr_ssbo_u32 = try em.getPtrType(.storage_buffer, em.ty_u32);
+                    const word_idx = blk_w: {
+                        if (au.is_structured and stride_words == 1) break :blk_w val_ids[au.elem_index];
+                        const off_w = em.allocId();
+                        try em.emitInst(&em.sec_func, .shift_right_logical, &.{ em.ty_u32, off_w, val_ids[au.byte_offset], c_shift2 });
+                        if (!au.is_structured) break :blk_w off_w;
+                        const c_st = try em.getConstU32(stride_words);
+                        const e_w = em.allocId();
+                        try em.emitInst(&em.sec_func, .i_mul, &.{ em.ty_u32, e_w, val_ids[au.elem_index], c_st });
+                        const w = em.allocId();
+                        try em.emitInst(&em.sec_func, .i_add, &.{ em.ty_u32, w, e_w, off_w });
+                        break :blk_w w;
+                    };
+                    const ptr = em.allocId();
+                    try em.emitInst(&em.sec_func, .access_chain, &.{ ptr_ssbo_u32, ptr, br.var_id, c0, word_idx });
+                    const scope_dev = try em.getConstU32(1);
+                    const sem0 = try em.getConstU32(0);
+                    const res = em.allocId();
+                    switch (au.op) {
+                        .bit_and => try em.emitInst(&em.sec_func, .atomic_and, &.{ em.ty_u32, res, ptr, scope_dev, sem0, val_ids[au.src0] }),
+                        .bit_or => try em.emitInst(&em.sec_func, .atomic_or, &.{ em.ty_u32, res, ptr, scope_dev, sem0, val_ids[au.src0] }),
+                        .bit_xor => try em.emitInst(&em.sec_func, .atomic_xor, &.{ em.ty_u32, res, ptr, scope_dev, sem0, val_ids[au.src0] }),
+                        .xchg => try em.emitInst(&em.sec_func, .atomic_exchange, &.{ em.ty_u32, res, ptr, scope_dev, sem0, val_ids[au.src0] }),
+                        .cmp_xchg => try em.emitInst(&em.sec_func, .atomic_compare_exchange, &.{ em.ty_u32, res, ptr, scope_dev, sem0, sem0, val_ids[au.src1], val_ids[au.src0] }),
+                        .imin => try em.emitInst(&em.sec_func, .atomic_s_min, &.{ em.ty_u32, res, ptr, scope_dev, sem0, val_ids[au.src0] }),
+                        .imax => try em.emitInst(&em.sec_func, .atomic_s_max, &.{ em.ty_u32, res, ptr, scope_dev, sem0, val_ids[au.src0] }),
+                        .umin => try em.emitInst(&em.sec_func, .atomic_u_min, &.{ em.ty_u32, res, ptr, scope_dev, sem0, val_ids[au.src0] }),
+                        .umax => try em.emitInst(&em.sec_func, .atomic_u_max, &.{ em.ty_u32, res, ptr, scope_dev, sem0, val_ids[au.src0] }),
+                        .iadd => try em.emitInst(&em.sec_func, .atomic_i_add, &.{ em.ty_u32, res, ptr, scope_dev, sem0, val_ids[au.src0] }),
+                    }
+                    if (au.returns_old) val_ids[vid] = res;
+                },
+                .atomic_tgsm => |at| {
+                    const tg_var = tgsm_var_ids[at.tgsm_index];
+                    const stride_words = @max(ir_mod.tgsm_decls.items[at.tgsm_index].stride_bytes / 4, 1);
+                    const c_shift2 = try em.getConstU32(2);
+                    const ptr_wg_u32 = try em.getPtrType(.workgroup, em.ty_u32);
+                    const word_idx = blk_w: {
+                        if (at.is_structured and stride_words == 1) break :blk_w val_ids[at.elem_index];
+                        const off_w = em.allocId();
+                        try em.emitInst(&em.sec_func, .shift_right_logical, &.{ em.ty_u32, off_w, val_ids[at.byte_offset], c_shift2 });
+                        if (!at.is_structured) break :blk_w off_w;
+                        const c_st = try em.getConstU32(stride_words);
+                        const e_w = em.allocId();
+                        try em.emitInst(&em.sec_func, .i_mul, &.{ em.ty_u32, e_w, val_ids[at.elem_index], c_st });
+                        const w = em.allocId();
+                        try em.emitInst(&em.sec_func, .i_add, &.{ em.ty_u32, w, e_w, off_w });
+                        break :blk_w w;
+                    };
+                    const ptr = em.allocId();
+                    try em.emitInst(&em.sec_func, .access_chain, &.{ ptr_wg_u32, ptr, tg_var, word_idx });
+                    const scope_wg = try em.getConstU32(2);
+                    const sem0 = try em.getConstU32(0);
+                    const res = em.allocId();
+                    switch (at.op) {
+                        .bit_and => try em.emitInst(&em.sec_func, .atomic_and, &.{ em.ty_u32, res, ptr, scope_wg, sem0, val_ids[at.src0] }),
+                        .bit_or => try em.emitInst(&em.sec_func, .atomic_or, &.{ em.ty_u32, res, ptr, scope_wg, sem0, val_ids[at.src0] }),
+                        .bit_xor => try em.emitInst(&em.sec_func, .atomic_xor, &.{ em.ty_u32, res, ptr, scope_wg, sem0, val_ids[at.src0] }),
+                        .xchg => try em.emitInst(&em.sec_func, .atomic_exchange, &.{ em.ty_u32, res, ptr, scope_wg, sem0, val_ids[at.src0] }),
+                        .cmp_xchg => try em.emitInst(&em.sec_func, .atomic_compare_exchange, &.{ em.ty_u32, res, ptr, scope_wg, sem0, sem0, val_ids[at.src1], val_ids[at.src0] }),
+                        .imin => try em.emitInst(&em.sec_func, .atomic_s_min, &.{ em.ty_u32, res, ptr, scope_wg, sem0, val_ids[at.src0] }),
+                        .imax => try em.emitInst(&em.sec_func, .atomic_s_max, &.{ em.ty_u32, res, ptr, scope_wg, sem0, val_ids[at.src0] }),
+                        .umin => try em.emitInst(&em.sec_func, .atomic_u_min, &.{ em.ty_u32, res, ptr, scope_wg, sem0, val_ids[at.src0] }),
+                        .umax => try em.emitInst(&em.sec_func, .atomic_u_max, &.{ em.ty_u32, res, ptr, scope_wg, sem0, val_ids[at.src0] }),
+                        .iadd => try em.emitInst(&em.sec_func, .atomic_i_add, &.{ em.ty_u32, res, ptr, scope_wg, sem0, val_ids[at.src0] }),
+                    }
+                    if (at.returns_old) val_ids[vid] = res;
                 },
                 .load_structured => |ls| {
                     const br = binding_res[ls.binding_index];
@@ -1245,7 +2094,12 @@ pub fn emitSpirvWithOptions(allocator: std.mem.Allocator, ir_mod: *const ir.IrMo
 
                     var lanes: [4]u32 = undefined;
                     var lane: u32 = 0;
+                    const zf = try em.getConstF32(0.0);
                     while (lane < 4) : (lane += 1) {
+                        if (lane >= stride_words) {
+                            lanes[lane] = zf;
+                            continue;
+                        }
                         const word_idx = if (lane == 0) base_word else blk_idx: {
                             const c_lane = try em.getConstU32(lane);
                             const id = em.allocId();
@@ -1484,6 +2338,11 @@ pub fn emitSpirvWithOptions(allocator: std.mem.Allocator, ir_mod: *const ir.IrMo
                     try em.emitInst(&em.sec_func, .bitcast, &.{ em.ty_i32, res, val_ids[v] });
                     val_ids[vid] = res;
                 },
+                .bitcast_i32_to_u32 => |v| {
+                    const res = em.allocId();
+                    try em.emitInst(&em.sec_func, .bitcast, &.{ em.ty_u32, res, val_ids[v] });
+                    val_ids[vid] = res;
+                },
                 .bitcast_vec4f_to_vec4u => |v| {
                     const res = em.allocId();
                     try em.emitInst(&em.sec_func, .bitcast, &.{ em.ty_vec4u, res, val_ids[v] });
@@ -1559,14 +2418,14 @@ pub fn emitSpirvWithOptions(allocator: std.mem.Allocator, ir_mod: *const ir.IrMo
                 .fmin => |b| {
                     const res = em.allocId();
                     try em.emitInst(&em.sec_func, .ext_inst, &.{
-                        em.ty_vec4f, res, em.glsl_ext_id, GlslStd450.f_min, val_ids[b.lhs], val_ids[b.rhs],
+                        em.ty_vec4f, res, em.glsl_ext_id, GlslStd450.n_min, val_ids[b.lhs], val_ids[b.rhs],
                     });
                     val_ids[vid] = res;
                 },
                 .fmax => |b| {
                     const res = em.allocId();
                     try em.emitInst(&em.sec_func, .ext_inst, &.{
-                        em.ty_vec4f, res, em.glsl_ext_id, GlslStd450.f_max, val_ids[b.lhs], val_ids[b.rhs],
+                        em.ty_vec4f, res, em.glsl_ext_id, GlslStd450.n_max, val_ids[b.lhs], val_ids[b.rhs],
                     });
                     val_ids[vid] = res;
                 },
@@ -1587,7 +2446,7 @@ pub fn emitSpirvWithOptions(allocator: std.mem.Allocator, ir_mod: *const ir.IrMo
                     const c1 = try em.getConstVec4f(.{ 1.0, 1.0, 1.0, 1.0 });
                     const res = em.allocId();
                     try em.emitInst(&em.sec_func, .ext_inst, &.{
-                        em.ty_vec4f, res, em.glsl_ext_id, GlslStd450.f_clamp, val_ids[v], c0, c1,
+                        em.ty_vec4f, res, em.glsl_ext_id, GlslStd450.n_clamp, val_ids[v], c0, c1,
                     });
                     val_ids[vid] = res;
                 },
@@ -1863,6 +2722,171 @@ pub fn emitSpirvWithOptions(allocator: std.mem.Allocator, ir_mod: *const ir.IrMo
                     try em.emitInst(&em.sec_func, .i_equal, &.{ em.ty_bool, res, u_val, c0 });
                     val_ids[vid] = res;
                 },
+                .f32tof16 => |v| {
+                    const zero_f = try em.getConstF32(0.0);
+                    const mask16 = try em.getConstU32(0xFFFF);
+                    var lanes: [4]u32 = undefined;
+                    for (0..4) |li| {
+                        const fl = em.allocId();
+                        try em.emitInst(&em.sec_func, .composite_extract, &.{ em.ty_f32, fl, val_ids[v], @intCast(li) });
+                        const v2 = em.allocId();
+                        try em.emitInst(&em.sec_func, .composite_construct, &.{ em.ty_vec2f, v2, fl, zero_f });
+                        const pk = em.allocId();
+                        try em.emitInst(&em.sec_func, .ext_inst, &.{ em.ty_u32, pk, em.glsl_ext_id, GlslStd450.pack_half_2x16, v2 });
+                        const masked = em.allocId();
+                        try em.emitInst(&em.sec_func, .bitwise_and, &.{ em.ty_u32, masked, pk, mask16 });
+                        lanes[li] = masked;
+                    }
+                    const res = em.allocId();
+                    try em.emitInst(&em.sec_func, .composite_construct, &.{ em.ty_vec4u, res, lanes[0], lanes[1], lanes[2], lanes[3] });
+                    val_ids[vid] = res;
+                },
+                .f16tof32 => |v| {
+                    var lanes: [4]u32 = undefined;
+                    for (0..4) |li| {
+                        const ul = em.allocId();
+                        try em.emitInst(&em.sec_func, .composite_extract, &.{ em.ty_u32, ul, val_ids[v], @intCast(li) });
+                        const v2 = em.allocId();
+                        try em.emitInst(&em.sec_func, .ext_inst, &.{ em.ty_vec2f, v2, em.glsl_ext_id, GlslStd450.unpack_half_2x16, ul });
+                        const fl = em.allocId();
+                        try em.emitInst(&em.sec_func, .composite_extract, &.{ em.ty_f32, fl, v2, 0 });
+                        lanes[li] = fl;
+                    }
+                    const res = em.allocId();
+                    try em.emitInst(&em.sec_func, .composite_construct, &.{ em.ty_vec4f, res, lanes[0], lanes[1], lanes[2], lanes[3] });
+                    val_ids[vid] = res;
+                },
+                .uaddc_sum, .uaddc_carry => |b| {
+                    const st_ty = try em.getStructVec4uX2Type();
+                    const pair = em.allocId();
+                    try em.emitInst(&em.sec_func, .i_add_carry, &.{ st_ty, pair, val_ids[b.lhs], val_ids[b.rhs] });
+                    const part = em.allocId();
+                    const idx: u32 = if (inst.op == .uaddc_sum) 0 else 1;
+                    try em.emitInst(&em.sec_func, .composite_extract, &.{ em.ty_vec4u, part, pair, idx });
+                    val_ids[vid] = part;
+                },
+                .usubb_diff, .usubb_borrow => |b| {
+                    const st_ty = try em.getStructVec4uX2Type();
+                    const pair = em.allocId();
+                    try em.emitInst(&em.sec_func, .i_sub_borrow, &.{ st_ty, pair, val_ids[b.lhs], val_ids[b.rhs] });
+                    const part = em.allocId();
+                    const idx: u32 = if (inst.op == .usubb_diff) 0 else 1;
+                    try em.emitInst(&em.sec_func, .composite_extract, &.{ em.ty_vec4u, part, pair, idx });
+                    val_ids[vid] = part;
+                },
+                .countbits => |v| {
+                    const res = em.allocId();
+                    try em.emitInst(&em.sec_func, .bit_count, &.{ em.ty_vec4u, res, val_ids[v] });
+                    val_ids[vid] = res;
+                },
+                .firstbit_hi => |v| {
+                    // DXBC firstbit_hi counts from bit 31 downward (0 = MSB, 31 = LSB, 0xFFFFFFFF = zero).
+                    // GLSL FindUMsb returns LSB-indexed position (31 = MSB, 0 = LSB, 0xFFFFFFFF = zero).
+                    const msb = em.allocId();
+                    try em.emitInst(&em.sec_func, .ext_inst, &.{ em.ty_vec4u, msb, em.glsl_ext_id, GlslStd450.find_u_msb, val_ids[v] });
+                    const neg1 = try em.getConstVec4u(.{ 0xFFFF_FFFF, 0xFFFF_FFFF, 0xFFFF_FFFF, 0xFFFF_FFFF });
+                    const c31 = try em.getConstVec4u(.{ 31, 31, 31, 31 });
+                    const is_neg1 = em.allocId();
+                    try em.emitInst(&em.sec_func, .i_equal, &.{ em.ty_vec4b, is_neg1, msb, neg1 });
+                    const inv = em.allocId();
+                    try em.emitInst(&em.sec_func, .i_sub, &.{ em.ty_vec4u, inv, c31, msb });
+                    const res = em.allocId();
+                    try em.emitInst(&em.sec_func, .select, &.{ em.ty_vec4u, res, is_neg1, neg1, inv });
+                    val_ids[vid] = res;
+                },
+                .firstbit_lo => |v| {
+                    const res = em.allocId();
+                    try em.emitInst(&em.sec_func, .ext_inst, &.{ em.ty_vec4u, res, em.glsl_ext_id, GlslStd450.find_i_lsb, val_ids[v] });
+                    val_ids[vid] = res;
+                },
+                .firstbit_shi => |v| {
+                    // DXBC firstbit_shi counts from bit 31 downward (-1 if 0 or -1).
+                    // GLSL FindSMsb returns LSB-indexed position (-1 if 0 or -1).
+                    const msb = em.allocId();
+                    try em.emitInst(&em.sec_func, .ext_inst, &.{ em.ty_vec4i, msb, em.glsl_ext_id, GlslStd450.find_s_msb, val_ids[v] });
+                    const neg1 = try em.getConstVec4i(.{ -1, -1, -1, -1 });
+                    const c31 = try em.getConstVec4i(.{ 31, 31, 31, 31 });
+                    const is_neg1 = em.allocId();
+                    try em.emitInst(&em.sec_func, .i_equal, &.{ em.ty_vec4b, is_neg1, msb, neg1 });
+                    const inv = em.allocId();
+                    try em.emitInst(&em.sec_func, .i_sub, &.{ em.ty_vec4i, inv, c31, msb });
+                    const res = em.allocId();
+                    try em.emitInst(&em.sec_func, .select, &.{ em.ty_vec4i, res, is_neg1, neg1, inv });
+                    val_ids[vid] = res;
+                },
+                .bfrev => |v| {
+                    const res = em.allocId();
+                    try em.emitInst(&em.sec_func, .bit_reverse, &.{ em.ty_vec4u, res, val_ids[v] });
+                    val_ids[vid] = res;
+                },
+                .ubfe => |b| {
+                    var lanes: [4]u32 = undefined;
+                    const mask31 = try em.getConstU32(31);
+                    for (0..4) |li| {
+                        const s = em.allocId();
+                        try em.emitInst(&em.sec_func, .composite_extract, &.{ em.ty_u32, s, val_ids[b.src], @intCast(li) });
+                        const o0 = em.allocId();
+                        try em.emitInst(&em.sec_func, .composite_extract, &.{ em.ty_u32, o0, val_ids[b.offset], @intCast(li) });
+                        const o = em.allocId();
+                        try em.emitInst(&em.sec_func, .bitwise_and, &.{ em.ty_u32, o, o0, mask31 });
+                        const w0 = em.allocId();
+                        try em.emitInst(&em.sec_func, .composite_extract, &.{ em.ty_u32, w0, val_ids[b.width], @intCast(li) });
+                        const w = em.allocId();
+                        try em.emitInst(&em.sec_func, .bitwise_and, &.{ em.ty_u32, w, w0, mask31 });
+                        const r = em.allocId();
+                        try em.emitInst(&em.sec_func, .bit_field_u_extract, &.{ em.ty_u32, r, s, o, w });
+                        lanes[li] = r;
+                    }
+                    const res = em.allocId();
+                    try em.emitInst(&em.sec_func, .composite_construct, &.{ em.ty_vec4u, res, lanes[0], lanes[1], lanes[2], lanes[3] });
+                    val_ids[vid] = res;
+                },
+                .ibfe => |b| {
+                    var lanes: [4]u32 = undefined;
+                    const mask31 = try em.getConstU32(31);
+                    for (0..4) |li| {
+                        const s = em.allocId();
+                        try em.emitInst(&em.sec_func, .composite_extract, &.{ em.ty_i32, s, val_ids[b.src], @intCast(li) });
+                        const o0 = em.allocId();
+                        try em.emitInst(&em.sec_func, .composite_extract, &.{ em.ty_u32, o0, val_ids[b.offset], @intCast(li) });
+                        const o = em.allocId();
+                        try em.emitInst(&em.sec_func, .bitwise_and, &.{ em.ty_u32, o, o0, mask31 });
+                        const w0 = em.allocId();
+                        try em.emitInst(&em.sec_func, .composite_extract, &.{ em.ty_u32, w0, val_ids[b.width], @intCast(li) });
+                        const w = em.allocId();
+                        try em.emitInst(&em.sec_func, .bitwise_and, &.{ em.ty_u32, w, w0, mask31 });
+                        const r = em.allocId();
+                        try em.emitInst(&em.sec_func, .bit_field_s_extract, &.{ em.ty_i32, r, s, o, w });
+                        lanes[li] = r;
+                    }
+                    const res = em.allocId();
+                    try em.emitInst(&em.sec_func, .composite_construct, &.{ em.ty_vec4i, res, lanes[0], lanes[1], lanes[2], lanes[3] });
+                    val_ids[vid] = res;
+                },
+                .bfi => |b| {
+                    var lanes: [4]u32 = undefined;
+                    const mask31 = try em.getConstU32(31);
+                    for (0..4) |li| {
+                        const base_s = em.allocId();
+                        try em.emitInst(&em.sec_func, .composite_extract, &.{ em.ty_u32, base_s, val_ids[b.base], @intCast(li) });
+                        const ins_s = em.allocId();
+                        try em.emitInst(&em.sec_func, .composite_extract, &.{ em.ty_u32, ins_s, val_ids[b.insert], @intCast(li) });
+                        const o0 = em.allocId();
+                        try em.emitInst(&em.sec_func, .composite_extract, &.{ em.ty_u32, o0, val_ids[b.offset], @intCast(li) });
+                        const o = em.allocId();
+                        try em.emitInst(&em.sec_func, .bitwise_and, &.{ em.ty_u32, o, o0, mask31 });
+                        const w0 = em.allocId();
+                        try em.emitInst(&em.sec_func, .composite_extract, &.{ em.ty_u32, w0, val_ids[b.width], @intCast(li) });
+                        const w = em.allocId();
+                        try em.emitInst(&em.sec_func, .bitwise_and, &.{ em.ty_u32, w, w0, mask31 });
+                        const r = em.allocId();
+                        try em.emitInst(&em.sec_func, .bit_field_insert, &.{ em.ty_u32, r, base_s, ins_s, o, w });
+                        lanes[li] = r;
+                    }
+                    const res = em.allocId();
+                    try em.emitInst(&em.sec_func, .composite_construct, &.{ em.ty_vec4u, res, lanes[0], lanes[1], lanes[2], lanes[3] });
+                    val_ids[vid] = res;
+                },
             }
         }
 
@@ -1871,7 +2895,7 @@ pub fn emitSpirvWithOptions(allocator: std.mem.Allocator, ir_mod: *const ir.IrMo
             switch (blk.merge) {
                 .none => {},
                 .selection => |s| {
-                    if (blk.terminator == .cond_branch) {
+                    if (blk.terminator == .cond_branch or blk.terminator == .switch_branch) {
                         try em.emitInst(&em.sec_func, .selection_merge, &.{ block_labels[s.merge_block], 0 });
                     }
                 },
@@ -1891,6 +2915,17 @@ pub fn emitSpirvWithOptions(allocator: std.mem.Allocator, ir_mod: *const ir.IrMo
                     try em.emitInst(&em.sec_func, .branch_conditional, &.{
                         val_ids[cb.cond], block_labels[cb.true_block], block_labels[cb.false_block],
                     });
+                },
+                .switch_branch => |sb| {
+                    var sw_ops: std.ArrayList(u32) = .empty;
+                    defer sw_ops.deinit(allocator);
+                    try sw_ops.append(allocator, val_ids[sb.selector]);
+                    try sw_ops.append(allocator, block_labels[sb.default_block]);
+                    for (sb.cases) |c| {
+                        try sw_ops.append(allocator, c.literal);
+                        try sw_ops.append(allocator, block_labels[c.target]);
+                    }
+                    try em.emitInst(&em.sec_func, .switch_op, sw_ops.items);
                 },
             }
         }

@@ -130,6 +130,7 @@ pub const IID = struct {
     pub const ID3D11InputLayout = Guid.from(0xE4819DDC, 0x4CF0, 0x4025, 0xBD, 0x26, 0x5D, 0xE8, 0x2A, 0x3E, 0x07, 0xB7);
     pub const ID3D11VertexShader = Guid.from(0x3B301D64, 0xD678, 0x4289, 0x88, 0x97, 0x22, 0xF8, 0x92, 0x8B, 0x72, 0xF3);
     pub const ID3D11PixelShader = Guid.from(0xEA82E40D, 0x51DC, 0x4F33, 0x93, 0xD4, 0xDB, 0x7C, 0x91, 0x25, 0xAE, 0x8C);
+    pub const ID3D11GeometryShader = Guid.from(0x38325B96, 0xEFFB, 0x4022, 0xBA, 0x02, 0x2E, 0x79, 0x5B, 0x70, 0x27, 0x5C);
     pub const ID3D11ComputeShader = Guid.from(0x4F5B196E, 0xC2BD, 0x495E, 0xBD, 0x01, 0x1F, 0xDE, 0xD3, 0x8E, 0x49, 0x69);
     pub const ID3D11BlendState = Guid.from(0x75B68FAA, 0x347D, 0x4159, 0x8F, 0x45, 0xA0, 0x64, 0x0F, 0x01, 0xCD, 0x9A);
     pub const ID3D11DepthStencilState = Guid.from(0x03823EFB, 0x8D8F, 0x4E1C, 0x9A, 0xA2, 0xF6, 0x4B, 0xB2, 0xCB, 0xFD, 0xF1);
@@ -254,6 +255,67 @@ pub fn assertVtableCount(comptime Vtbl: type, comptime expected_slots: usize) vo
             ));
         }
     }
+}
+
+/// Fast sub-page allocator backed by Win32 ProcessHeap (`HeapAlloc`/`HeapFree`) on Windows
+/// targets so small COM objects and D3D11 descriptors avoid `VirtualAlloc`/`VirtualFree`
+/// page-table churn and cross-core TLB shootdowns. Falls back to `page_allocator` on non-Windows
+/// targets or for allocations larger than 64 KiB / over-aligned beyond 16 bytes.
+pub fn heapAllocator() std.mem.Allocator {
+    if (builtin.os.tag != .windows) return std.heap.page_allocator;
+    const WinHeap = struct {
+        extern "kernel32" fn GetProcessHeap() callconv(.winapi) ?*anyopaque;
+        extern "kernel32" fn HeapAlloc(heap: ?*anyopaque, flags: u32, bytes: usize) callconv(.winapi) ?*anyopaque;
+        extern "kernel32" fn HeapFree(heap: ?*anyopaque, flags: u32, ptr: ?*anyopaque) callconv(.winapi) i32;
+
+        const max_heap_bytes: usize = 64 * 1024;
+        const max_heap_align: usize = if (@sizeOf(usize) == 8) 16 else 8;
+
+        fn useWinHeap(len: usize, alignment: std.mem.Alignment) bool {
+            return len <= max_heap_bytes and alignment.toByteUnits() <= max_heap_align;
+        }
+
+        fn alloc(_: *anyopaque, len: usize, alignment: std.mem.Alignment, ret_addr: usize) ?[*]u8 {
+            if (!useWinHeap(len, alignment)) {
+                return std.heap.page_allocator.rawAlloc(len, alignment, ret_addr);
+            }
+            const h = GetProcessHeap() orelse return std.heap.page_allocator.rawAlloc(len, alignment, ret_addr);
+            const p = HeapAlloc(h, 0, @max(len, 1)) orelse return null;
+            return @ptrCast(p);
+        }
+
+        fn resize(_: *anyopaque, memory: []u8, alignment: std.mem.Alignment, new_len: usize, ret_addr: usize) bool {
+            if (!useWinHeap(memory.len, alignment)) {
+                if (useWinHeap(new_len, alignment)) return false;
+                return std.heap.page_allocator.rawResize(memory, alignment, new_len, ret_addr);
+            }
+            return false;
+        }
+
+        fn remap(_: *anyopaque, memory: []u8, alignment: std.mem.Alignment, new_len: usize, ret_addr: usize) ?[*]u8 {
+            if (!useWinHeap(memory.len, alignment) and !useWinHeap(new_len, alignment)) {
+                return std.heap.page_allocator.rawRemap(memory, alignment, new_len, ret_addr);
+            }
+            return null;
+        }
+
+        fn free(_: *anyopaque, memory: []u8, alignment: std.mem.Alignment, ret_addr: usize) void {
+            if (!useWinHeap(memory.len, alignment)) {
+                std.heap.page_allocator.rawFree(memory, alignment, ret_addr);
+                return;
+            }
+            const h = GetProcessHeap() orelse return;
+            _ = HeapFree(h, 0, memory.ptr);
+        }
+
+        const vtable = std.mem.Allocator.VTable{
+            .alloc = alloc,
+            .resize = resize,
+            .remap = remap,
+            .free = free,
+        };
+    };
+    return .{ .ptr = undefined, .vtable = &WinHeap.vtable };
 }
 
 test "COM Guid layout, IID uniqueness, and ComRefCount lifecycle" {

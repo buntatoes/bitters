@@ -1,0 +1,679 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright (c) 2026 buntatoes
+#
+# Native H core kernels for Bitters SIMD/data-processing subsystems:
+# - Deterministic 64-bit 4-lane state-key hashing (pipeline/sampler caches)
+# - Streaming BLAKE3 cryptographic hashing (arbitrary length, Merkle tree) + hex formatting
+# - Pixel format conversion (BGRA8/BGRX8/BGR24/RGB565/ARGB1555) and 2x2 box mipmap downsampling
+# - Vertex attribute unpacking (D3DCOLOR, UBYTE4N, FLOAT16x4) and index widening/fan expansion
+
+# ============================================================================
+# 64-bit State-Key Hasher & BLAKE3 Cryptographic Digest
+# ============================================================================
+
+const blake3_flag_chunk_start: U32 = 1
+const blake3_flag_chunk_end: U32 = 2
+const blake3_flag_parent: U32 = 4
+const blake3_flag_root: U32 = 8
+
+@[nogc]
+def rotl64(x: U64, n: U64) -> U64
+  (x << n) | (x >> (64 - n))
+end
+
+@[nogc]
+def rotr32(x: U32, n: U32) -> U32
+  (x >> n) | (x << (32.to_u32 - n))
+end
+
+@[nogc]
+def read_u32_le(p: Ptr[U8], off: Usize) -> U32
+  p[off].to_u32 | (p[off + 1].to_u32 << 8) | (p[off + 2].to_u32 << 16) | (p[off + 3].to_u32 << 24)
+end
+
+@[nogc]
+def read_u64_le(p: Ptr[U8], off: Usize) -> U64
+  lo = read_u32_le(p, off).to_u64
+  hi = read_u32_le(p, off + 4).to_u64
+  lo | (hi << 32)
+end
+
+@[nogc]
+def avalanche64(x_in: U64) -> U64
+  x = x_in
+  x = x ^ (x >> 33)
+  x = x * 0xFF51AFD7ED558CCD
+  x = x ^ (x >> 33)
+  x = x * 0xC4CEB9FE1A85EC53
+  x ^ (x >> 33)
+end
+
+@[nogc]
+def hash_state_bytes(data: Ptr[U8]?, len: Usize, seed: U64) -> U64
+  a0: U64 = seed ^ 0x243F6A8885A308D3
+  a1: U64 = seed ^ 0x13198A2E03707344
+  a2: U64 = seed ^ 0xA4093822299F31D0
+  a3: U64 = seed ^ 0x082EFA98EC4E6C89
+
+  i: Usize = 0
+  if data != nil
+    while i + 32 <= len
+      c0 = read_u64_le(data, i + 0)
+      c1 = read_u64_le(data, i + 8)
+      c2 = read_u64_le(data, i + 16)
+      c3 = read_u64_le(data, i + 24)
+      a0 = a0 ^ (c0 * 0x9E3779B185EBCA87)
+      a1 = a1 ^ (c1 * 0xC2B2AE3D27D4EB4F)
+      a2 = a2 ^ (c2 * 0x165667B19E3779F9)
+      a3 = a3 ^ (c3 * 0x85EBCA77C2B2AE63)
+      a0 = (a0 ^ (a0 >> 27)) * 0xBF58476D1CE4E5B9
+      a1 = (a1 ^ (a1 >> 27)) * 0x94D049BB133111EB
+      a2 = (a2 ^ (a2 >> 27)) * 0xD6E8FEB86659FD93
+      a3 = (a3 ^ (a3 >> 27)) * 0xA5A3564E27F8862D
+      i += 32
+    end
+  end
+
+  h = avalanche64(a0 ^ rotl64(a1, 13) ^ rotl64(a2, 29) ^ rotl64(a3, 47))
+  h = h ^ (len.to_u64 * 0x9E3779B97F4A7C15)
+
+  if data != nil
+    while i + 8 <= len
+      v = read_u64_le(data, i)
+      h = avalanche64(h ^ (v * 0x9E3779B185EBCA87))
+      i += 8
+    end
+
+    tail: U64 = 0
+    shift: U64 = 0
+    while i < len
+      tail = tail | (data[i].to_u64 << shift)
+      shift += 8
+      i += 1
+    end
+    if shift > 0
+      h = avalanche64(h ^ (tail * 0xC2B2AE3D27D4EB4F))
+    end
+  end
+
+  avalanche64(h)
+end
+
+@[nogc]
+def blake3_compress(
+  cv: Ptr[U32],
+  block_words: Ptr[U32],
+  counter: U64,
+  block_len: U32,
+  flags: U32,
+  out: Ptr[U32]
+) -> Void
+  st = StaticArray[U32, 16].zero()
+  m = StaticArray[U32, 16].zero()
+  i: Usize = 0
+  while i < 8
+    st[i] = cv[i]
+    i += 1
+  end
+  st[8] = 0x6A09E667.to_u32
+  st[9] = 0xBB67AE85.to_u32
+  st[10] = 0x3C6EF372.to_u32
+  st[11] = 0xA54FF53A.to_u32
+  st[12] = counter.to_u32
+  st[13] = (counter >> 32).to_u32
+  st[14] = block_len
+  st[15] = flags
+
+  i = 0
+  while i < 16
+    m[i] = block_words[i]
+    i += 1
+  end
+
+  r: I32 = 0
+  while r < 7
+    st[0] = st[0] + st[4] + m[0]
+    st[12] = rotr32(st[12] ^ st[0], 16)
+    st[8] = st[8] + st[12]
+    st[4] = rotr32(st[4] ^ st[8], 12)
+    st[0] = st[0] + st[4] + m[1]
+    st[12] = rotr32(st[12] ^ st[0], 8)
+    st[8] = st[8] + st[12]
+    st[4] = rotr32(st[4] ^ st[8], 7)
+
+    st[1] = st[1] + st[5] + m[2]
+    st[13] = rotr32(st[13] ^ st[1], 16)
+    st[9] = st[9] + st[13]
+    st[5] = rotr32(st[5] ^ st[9], 12)
+    st[1] = st[1] + st[5] + m[3]
+    st[13] = rotr32(st[13] ^ st[1], 8)
+    st[9] = st[9] + st[13]
+    st[5] = rotr32(st[5] ^ st[9], 7)
+
+    st[2] = st[2] + st[6] + m[4]
+    st[14] = rotr32(st[14] ^ st[2], 16)
+    st[10] = st[10] + st[14]
+    st[6] = rotr32(st[6] ^ st[10], 12)
+    st[2] = st[2] + st[6] + m[5]
+    st[14] = rotr32(st[14] ^ st[2], 8)
+    st[10] = st[10] + st[14]
+    st[6] = rotr32(st[6] ^ st[10], 7)
+
+    st[3] = st[3] + st[7] + m[6]
+    st[15] = rotr32(st[15] ^ st[3], 16)
+    st[11] = st[11] + st[15]
+    st[7] = rotr32(st[7] ^ st[11], 12)
+    st[3] = st[3] + st[7] + m[7]
+    st[15] = rotr32(st[15] ^ st[3], 8)
+    st[11] = st[11] + st[15]
+    st[7] = rotr32(st[7] ^ st[11], 7)
+
+    st[0] = st[0] + st[5] + m[8]
+    st[15] = rotr32(st[15] ^ st[0], 16)
+    st[10] = st[10] + st[15]
+    st[5] = rotr32(st[5] ^ st[10], 12)
+    st[0] = st[0] + st[5] + m[9]
+    st[15] = rotr32(st[15] ^ st[0], 8)
+    st[10] = st[10] + st[15]
+    st[5] = rotr32(st[5] ^ st[10], 7)
+
+    st[1] = st[1] + st[6] + m[10]
+    st[12] = rotr32(st[12] ^ st[1], 16)
+    st[11] = st[11] + st[12]
+    st[6] = rotr32(st[6] ^ st[11], 12)
+    st[1] = st[1] + st[6] + m[11]
+    st[12] = rotr32(st[12] ^ st[1], 8)
+    st[11] = st[11] + st[12]
+    st[6] = rotr32(st[6] ^ st[11], 7)
+
+    st[2] = st[2] + st[7] + m[12]
+    st[13] = rotr32(st[13] ^ st[2], 16)
+    st[8] = st[8] + st[13]
+    st[7] = rotr32(st[7] ^ st[8], 12)
+    st[2] = st[2] + st[7] + m[13]
+    st[13] = rotr32(st[13] ^ st[2], 8)
+    st[8] = st[8] + st[13]
+    st[7] = rotr32(st[7] ^ st[8], 7)
+
+    st[3] = st[3] + st[4] + m[14]
+    st[14] = rotr32(st[14] ^ st[3], 16)
+    st[9] = st[9] + st[14]
+    st[4] = rotr32(st[4] ^ st[9], 12)
+    st[3] = st[3] + st[4] + m[15]
+    st[14] = rotr32(st[14] ^ st[3], 8)
+    st[9] = st[9] + st[14]
+    st[4] = rotr32(st[4] ^ st[9], 7)
+
+    if r < 6
+      t0 = m[2];  t1 = m[6];  t2 = m[3];  t3 = m[10]
+      t4 = m[7];  t5 = m[0];  t6 = m[4];  t7 = m[13]
+      t8 = m[1];  t9 = m[11]; t10 = m[12]; t11 = m[5]
+      t12 = m[9]; t13 = m[14]; t14 = m[15]; t15 = m[8]
+      m[0] = t0;  m[1] = t1;  m[2] = t2;  m[3] = t3
+      m[4] = t4;  m[5] = t5;  m[6] = t6;  m[7] = t7
+      m[8] = t8;  m[9] = t9;  m[10] = t10; m[11] = t11
+      m[12] = t12; m[13] = t13; m[14] = t14; m[15] = t15
+    end
+    r += 1
+  end
+
+  i = 0
+  while i < 8
+    out[i] = st[i] ^ st[i + 8]
+    out[i + 8] = st[i + 8] ^ cv[i]
+    i += 1
+  end
+end
+
+@[nogc]
+def blake3_hash_chunk(
+  data: Ptr[U8]?,
+  base_off: Usize,
+  chunk_len: Usize,
+  chunk_counter: U64,
+  is_root: Bool,
+  out_cv: Ptr[U32]
+) -> Void
+  cv = StaticArray[U32, 8].zero()
+  cv[0] = 0x6A09E667.to_u32
+  cv[1] = 0xBB67AE85.to_u32
+  cv[2] = 0x3C6EF372.to_u32
+  cv[3] = 0xA54FF53A.to_u32
+  cv[4] = 0x510E527F.to_u32
+  cv[5] = 0x9B05688C.to_u32
+  cv[6] = 0x1F83D9AB.to_u32
+  cv[7] = 0x5BE0CD19.to_u32
+
+  words = StaticArray[U32, 16].zero()
+  out = StaticArray[U32, 16].zero()
+  block_buf = StaticArray[U8, 64].zero()
+
+  if chunk_len == 0
+    fl = blake3_flag_chunk_start | blake3_flag_chunk_end
+    if is_root
+      fl = fl | blake3_flag_root
+    end
+    blake3_compress(cv.as_slice.ptr, words.as_slice.ptr, chunk_counter, 0.to_u32, fl, out.as_slice.ptr)
+    k: Usize = 0
+    while k < 8
+      out_cv[k] = out[k]
+      k += 1
+    end
+    return
+  end
+
+  off: Usize = 0
+  while off < chunk_len
+    rem = chunk_len - off
+    blen = rem
+    if blen > 64
+      blen = 64
+    end
+    is_first = (off == 0)
+    is_last = (off + blen == chunk_len)
+
+    if blen == 64 and data != nil
+      wi: Usize = 0
+      while wi < 16
+        words[wi] = read_u32_le(data, base_off + off + wi * 4)
+        wi += 1
+      end
+    else
+      bi: Usize = 0
+      while bi < 64
+        block_buf[bi] = 0
+        bi += 1
+      end
+      if data != nil
+        bi = 0
+        while bi < blen
+          block_buf[bi] = data[base_off + off + bi]
+          bi += 1
+        end
+      end
+      wi: Usize = 0
+      while wi < 16
+        words[wi] = read_u32_le(block_buf.as_slice.ptr, wi * 4)
+        wi += 1
+      end
+    end
+
+    fl: U32 = 0
+    if is_first
+      fl = fl | blake3_flag_chunk_start
+    end
+    if is_last
+      fl = fl | blake3_flag_chunk_end
+      if is_root
+        fl = fl | blake3_flag_root
+      end
+    end
+    blake3_compress(cv.as_slice.ptr, words.as_slice.ptr, chunk_counter, blen.to_u32, fl, out.as_slice.ptr)
+    k: Usize = 0
+    while k < 8
+      cv[k] = out[k]
+      k += 1
+    end
+    off += blen
+  end
+
+  k: Usize = 0
+  while k < 8
+    out_cv[k] = cv[k]
+    k += 1
+  end
+end
+
+@[nogc]
+def blake3_hash_bytes(data: Ptr[U8]?, len: Usize, out_digest: Ptr[U8]) -> Void
+  iv = StaticArray[U32, 8].zero()
+  iv[0] = 0x6A09E667.to_u32
+  iv[1] = 0xBB67AE85.to_u32
+  iv[2] = 0x3C6EF372.to_u32
+  iv[3] = 0xA54FF53A.to_u32
+  iv[4] = 0x510E527F.to_u32
+  iv[5] = 0x9B05688C.to_u32
+  iv[6] = 0x1F83D9AB.to_u32
+  iv[7] = 0x5BE0CD19.to_u32
+
+  root_cv = StaticArray[U32, 8].zero()
+
+  if len <= 1024
+    blake3_hash_chunk(data, 0, len, 0, true, root_cv.as_slice.ptr)
+  else
+    cv_stack = StaticArray[U32, 432].zero()
+    stack_len: Usize = 0
+    chunk_counter: U64 = 0
+    new_cv = StaticArray[U32, 8].zero()
+    words = StaticArray[U32, 16].zero()
+    out = StaticArray[U32, 16].zero()
+
+    off: Usize = 0
+    while off < len
+      rem = len - off
+      clen = rem
+      if clen > 1024
+        clen = 1024
+      end
+      is_final_chunk = (off + clen == len)
+      blake3_hash_chunk(data, off, clen, chunk_counter, false, new_cv.as_slice.ptr)
+      chunk_counter += 1
+
+      if !is_final_chunk
+        total_chunks = chunk_counter
+        while (total_chunks & 1) == 0 and stack_len > 0
+          stack_len -= 1
+          base = stack_len * 8
+          k: Usize = 0
+          while k < 8
+            words[k] = cv_stack[base + k]
+            words[8 + k] = new_cv[k]
+            k += 1
+          end
+          blake3_compress(iv.as_slice.ptr, words.as_slice.ptr, 0, 64.to_u32, blake3_flag_parent, out.as_slice.ptr)
+          k = 0
+          while k < 8
+            new_cv[k] = out[k]
+            k += 1
+          end
+          total_chunks = total_chunks >> 1
+        end
+        base = stack_len * 8
+        k: Usize = 0
+        while k < 8
+          cv_stack[base + k] = new_cv[k]
+          k += 1
+        end
+        stack_len += 1
+      else
+        while stack_len > 0
+          stack_len -= 1
+          base = stack_len * 8
+          k: Usize = 0
+          while k < 8
+            words[k] = cv_stack[base + k]
+            words[8 + k] = new_cv[k]
+            k += 1
+          end
+          fl = blake3_flag_parent
+          if stack_len == 0
+            fl = fl | blake3_flag_root
+          end
+          blake3_compress(iv.as_slice.ptr, words.as_slice.ptr, 0, 64.to_u32, fl, out.as_slice.ptr)
+          k = 0
+          while k < 8
+            new_cv[k] = out[k]
+            k += 1
+          end
+        end
+        k: Usize = 0
+        while k < 8
+          root_cv[k] = new_cv[k]
+          k += 1
+        end
+      end
+      off += clen
+    end
+  end
+
+  i: Usize = 0
+  while i < 8
+    w = root_cv[i]
+    out_digest[i * 4 + 0] = (w & 255.to_u32).to_u8
+    out_digest[i * 4 + 1] = ((w >> 8) & 255.to_u32).to_u8
+    out_digest[i * 4 + 2] = ((w >> 16) & 255.to_u32).to_u8
+    out_digest[i * 4 + 3] = ((w >> 24) & 255.to_u32).to_u8
+    i += 1
+  end
+end
+
+@[nogc]
+def hex_nibble(n: U8) -> U8
+  if n < 10
+    return 48 + n
+  end
+  87 + n
+end
+
+@[nogc]
+def digest_to_hex(digest: Ptr[U8], out_hex: Ptr[U8]) -> Void
+  i: Usize = 0
+  while i < 32
+    b = digest[i]
+    out_hex[i * 2 + 0] = hex_nibble((b >> 4) & 15)
+    out_hex[i * 2 + 1] = hex_nibble(b & 15)
+    i += 1
+  end
+end
+
+# ============================================================================
+# Pixel Swizzle, Format Expansion, and 2x2 Box Mipmap Downsampling Kernels
+# ============================================================================
+
+@[nogc]
+def swizzle_bgra_rgba_bytes(dst: Ptr[U8], src: Ptr[U8], byte_len: Usize) -> Void
+  pixel_bytes = byte_len & (~3.to_usize)
+  i: Usize = 0
+  while i < pixel_bytes
+    b = src[i + 0]
+    g = src[i + 1]
+    r = src[i + 2]
+    a = src[i + 3]
+    dst[i + 0] = r
+    dst[i + 1] = g
+    dst[i + 2] = b
+    dst[i + 3] = a
+    i += 4
+  end
+end
+
+@[nogc]
+def swizzle_bgrx_to_rgba_opaque_bytes(dst: Ptr[U8], src: Ptr[U8], byte_len: Usize) -> Void
+  pixel_bytes = byte_len & (~3.to_usize)
+  i: Usize = 0
+  while i < pixel_bytes
+    b = src[i + 0]
+    g = src[i + 1]
+    r = src[i + 2]
+    dst[i + 0] = r
+    dst[i + 1] = g
+    dst[i + 2] = b
+    dst[i + 3] = 255
+    i += 4
+  end
+end
+
+@[nogc]
+def expand_bgr24_to_rgba32_bytes(dst: Ptr[U8], src: Ptr[U8], src_byte_len: Usize) -> Void
+  count = src_byte_len / 3
+  p: Usize = 0
+  while p < count
+    si = p * 3
+    di = p * 4
+    dst[di + 0] = src[si + 2]
+    dst[di + 1] = src[si + 1]
+    dst[di + 2] = src[si + 0]
+    dst[di + 3] = 255
+    p += 1
+  end
+end
+
+@[nogc]
+def expand_rgb565_to_rgba32_u16(dst: Ptr[U8], src: Ptr[U16], pixel_count: Usize) -> Void
+  i: Usize = 0
+  while i < pixel_count
+    v = src[i]
+    r5 = ((v >> 11) & 31).to_u8
+    g6 = ((v >> 5) & 63).to_u8
+    b5 = (v & 31).to_u8
+    di = i * 4
+    dst[di + 0] = (r5 << 3) | (r5 >> 2)
+    dst[di + 1] = (g6 << 2) | (g6 >> 4)
+    dst[di + 2] = (b5 << 3) | (b5 >> 2)
+    dst[di + 3] = 255
+    i += 1
+  end
+end
+
+@[nogc]
+def expand_argb1555_to_rgba32_u16(dst: Ptr[U8], src: Ptr[U16], pixel_count: Usize) -> Void
+  i: Usize = 0
+  while i < pixel_count
+    v = src[i]
+    a8: U8 = 0
+    if (v & 0x8000) != 0
+      a8 = 255
+    end
+    r5 = ((v >> 10) & 31).to_u8
+    g5 = ((v >> 5) & 31).to_u8
+    b5 = (v & 31).to_u8
+    di = i * 4
+    dst[di + 0] = (r5 << 3) | (r5 >> 2)
+    dst[di + 1] = (g5 << 3) | (g5 >> 2)
+    dst[di + 2] = (b5 << 3) | (b5 >> 2)
+    dst[di + 3] = a8
+    i += 1
+  end
+end
+
+@[nogc]
+def downsample_box_2x2_rgba8_bytes(dst: Ptr[U8], src: Ptr[U8], src_width: Usize, src_height: Usize) -> Void
+  dst_w = src_width / 2
+  if dst_w == 0
+    dst_w = 1
+  end
+  dst_h = src_height / 2
+  if dst_h == 0
+    dst_h = 1
+  end
+  row_bytes = src_width * 4
+
+  y: Usize = 0
+  while y < dst_h
+    sy0 = y * 2
+    sy1 = sy0 + 1
+    if sy1 >= src_height
+      sy1 = src_height - 1
+    end
+    r0_off = sy0 * row_bytes
+    r1_off = sy1 * row_bytes
+    d_row = y * dst_w * 4
+    x: Usize = 0
+    while x < dst_w
+      sx0 = x * 2
+      sx1 = sx0 + 1
+      if sx1 >= src_width
+        sx1 = src_width - 1
+      end
+      p00 = r0_off + sx0 * 4
+      p01 = r0_off + sx1 * 4
+      p10 = r1_off + sx0 * 4
+      p11 = r1_off + sx1 * 4
+      di = d_row + x * 4
+      c: Usize = 0
+      while c < 4
+        sum = src[p00 + c].to_u32 + src[p01 + c].to_u32 + src[p10 + c].to_u32 + src[p11 + c].to_u32 + 2
+        dst[di + c] = (sum >> 2).to_u8
+        c += 1
+      end
+      x += 1
+    end
+    y += 1
+  end
+end
+
+# ============================================================================
+# Vertex Attribute Unpacking & Index Buffer Kernels
+# ============================================================================
+
+@[nogc]
+def unpack_d3d_color_to_rgba_f32(dst_f32: Ptr[F32], src: Ptr[U32], count: Usize) -> Void
+  inv: F32 = 1.0.to_f32 / 255.0.to_f32
+  i: Usize = 0
+  while i < count
+    packed = src[i]
+    b = (packed & 255.to_u32).to_f32
+    g = ((packed >> 8) & 255.to_u32).to_f32
+    r = ((packed >> 16) & 255.to_u32).to_f32
+    a = ((packed >> 24) & 255.to_u32).to_f32
+    di = i * 4
+    dst_f32[di + 0] = r * inv
+    dst_f32[di + 1] = g * inv
+    dst_f32[di + 2] = b * inv
+    dst_f32[di + 3] = a * inv
+    i += 1
+  end
+end
+
+@[nogc]
+def unpack_ubyte4n_to_f32(dst_f32: Ptr[F32], src_bytes: Ptr[U8], count: Usize) -> Void
+  inv: F32 = 1.0.to_f32 / 255.0.to_f32
+  total = count * 4
+  i: Usize = 0
+  while i < total
+    dst_f32[i] = src_bytes[i].to_f32 * inv
+    i += 1
+  end
+end
+
+@[nogc]
+def f16_bits_to_f32_bits(h: U16) -> U32
+  sign = (h.to_u32 & 0x8000.to_u32) << 16
+  exp = (h.to_u32 >> 10) & 31.to_u32
+  mant = h.to_u32 & 0x03FF.to_u32
+
+  if exp == 0
+    if mant == 0
+      return sign
+    end
+    e: U32 = 113
+    m = mant
+    while (m & 0x0400.to_u32) == 0
+      m = m << 1
+      e -= 1
+    end
+    m = m & 0x03FF.to_u32
+    return sign | (e << 23) | (m << 13)
+  elsif exp == 31
+    return sign | 0x7F800000.to_u32 | (mant << 13)
+  end
+  sign | ((exp + 112.to_u32) << 23) | (mant << 13)
+end
+
+@[nogc]
+def unpack_float16x4_bits_to_f32_bits(dst_bits: Ptr[U32], src_bits: Ptr[U16], count: Usize) -> Void
+  total = count * 4
+  i: Usize = 0
+  while i < total
+    dst_bits[i] = f16_bits_to_f32_bits(src_bits[i])
+    i += 1
+  end
+end
+
+@[nogc]
+def widen_indices_u16_to_u32(dst: Ptr[U32], src: Ptr[U16], count: Usize) -> Void
+  i: Usize = 0
+  while i < count
+    dst[i] = src[i].to_u32
+    i += 1
+  end
+end
+
+@[nogc]
+def expand_triangle_fan_u16_to_list_u32(dst: Ptr[U32], src: Ptr[U16], count: Usize) -> Usize
+  if count < 3
+    return 0
+  end
+  tri_count = count - 2
+  anchor = src[0].to_u32
+  out: Usize = 0
+  t: Usize = 0
+  while t < tri_count
+    dst[out + 0] = anchor
+    dst[out + 1] = src[t + 1].to_u32
+    dst[out + 2] = src[t + 2].to_u32
+    out += 3
+    t += 1
+  end
+  out
+end
