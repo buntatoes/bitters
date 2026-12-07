@@ -1,0 +1,106 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright (c) 2026 buntatoes
+#
+# Native H Synchronization2 hazard-detection and barrier-elision state machine
+# for VkImageMemoryBarrier2 / VkBufferMemoryBarrier2 tracking.
+
+const stage2_none: U64 = 0
+const stage2_top_of_pipe: U64 = 1
+const access2_none: U64 = 0
+
+@[repr(C)]
+struct ImageTransitionEval
+  emit_barrier: Bool
+  new_layout: U32
+  new_stage: U64
+  new_access: U64
+  new_is_write: Bool
+  barrier_src_stage: U64
+  barrier_src_access: U64
+  barrier_old_layout: U32
+end
+
+@[repr(C)]
+struct BufferAccessEval
+  emit_barrier: Bool
+  new_stage: U64
+  new_access: U64
+  new_is_write: Bool
+  barrier_src_stage: U64
+  barrier_src_access: U64
+end
+
+@[nogc]
+def eval_image_transition(
+  prev_layout: U32,
+  prev_stage: U64,
+  prev_access: U64,
+  prev_is_write: Bool,
+  next_layout: U32,
+  next_stage: U64,
+  next_access: U64,
+  next_is_write: Bool
+) -> ImageTransitionEval
+  layout_changed = prev_layout != next_layout
+  needs_sync = layout_changed or prev_is_write or (next_is_write and prev_access != access2_none)
+
+  if !needs_sync
+    return ImageTransitionEval.new(
+      false,
+      next_layout,
+      prev_stage | next_stage,
+      prev_access | next_access,
+      next_is_write,
+      0,
+      0,
+      prev_layout
+    )
+  end
+
+  src_stage = prev_stage
+  if src_stage == stage2_none
+    src_stage = stage2_top_of_pipe
+  end
+  ImageTransitionEval.new(
+    true,
+    next_layout,
+    next_stage,
+    next_access,
+    next_is_write,
+    src_stage,
+    prev_access,
+    prev_layout
+  )
+end
+
+@[nogc]
+def eval_buffer_access(
+  prev_stage: U64,
+  prev_access: U64,
+  prev_is_write: Bool,
+  next_stage: U64,
+  next_access: U64,
+  next_is_write: Bool
+) -> BufferAccessEval
+  needs_sync = prev_is_write or (next_is_write and prev_access != access2_none)
+
+  if !needs_sync
+    return BufferAccessEval.new(
+      false,
+      prev_stage | next_stage,
+      prev_access | next_access,
+      next_is_write,
+      0,
+      0
+    )
+  end
+
+  BufferAccessEval.new(
+    true,
+    next_stage,
+    next_access,
+    next_is_write,
+    prev_stage,
+    prev_access
+  )
+end

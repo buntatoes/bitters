@@ -6,6 +6,7 @@
 
 const std = @import("std");
 const vk = @import("types.zig");
+const barriers_h = @import("barriers_core_h");
 
 pub const ImageAccess = struct {
     layout: vk.ImageLayout = .undefined,
@@ -58,7 +59,7 @@ pub const BarrierTracker = struct {
     }
 
     /// Transitions an image to the desired layout/stage/access, queueing a VkImageMemoryBarrier2
-    /// only when a layout change or write hazard requires synchronization.
+    /// only when a layout change or write hazard requires synchronization (evaluated in native H).
     pub fn transitionImage(
         self: *BarrierTracker,
         image: vk.Image,
@@ -68,28 +69,30 @@ pub const BarrierTracker = struct {
         const gop = try self.image_states.getOrPut(self.gpa, image);
         const prev: ImageAccess = if (gop.found_existing) gop.value_ptr.* else .{};
 
-        const layout_changed = prev.layout != next.layout;
-        const needs_sync = layout_changed or prev.is_write or (next.is_write and prev.access != vk.AccessFlags2.NONE);
-
-        if (!needs_sync) {
-            // Preserve union of concurrent read stages/accesses so a later WAR write barrier waits on all readers.
-            gop.value_ptr.* = .{
-                .layout = next.layout,
-                .stage = prev.stage | next.stage,
-                .access = prev.access | next.access,
-                .is_write = next.is_write,
-            };
-            return false;
-        }
-
-        gop.value_ptr.* = next;
+        const ev = barriers_h.F_eval_image_transition(
+            @intFromEnum(prev.layout),
+            prev.stage,
+            prev.access,
+            prev.is_write,
+            @intFromEnum(next.layout),
+            next.stage,
+            next.access,
+            next.is_write,
+        );
+        gop.value_ptr.* = .{
+            .layout = @enumFromInt(ev.new_layout),
+            .stage = ev.new_stage,
+            .access = ev.new_access,
+            .is_write = ev.new_is_write,
+        };
+        if (!ev.emit_barrier) return false;
 
         try self.pending_images.append(self.gpa, .{
-            .srcStageMask = if (prev.stage == vk.PipelineStageFlags2.NONE) vk.PipelineStageFlags2.TOP_OF_PIPE else prev.stage,
-            .srcAccessMask = prev.access,
+            .srcStageMask = ev.barrier_src_stage,
+            .srcAccessMask = ev.barrier_src_access,
             .dstStageMask = next.stage,
             .dstAccessMask = next.access,
-            .oldLayout = prev.layout,
+            .oldLayout = @enumFromInt(ev.barrier_old_layout),
             .newLayout = next.layout,
             .image = image,
             .subresourceRange = .{ .aspectMask = aspect_mask },
@@ -97,7 +100,7 @@ pub const BarrierTracker = struct {
         return true;
     }
 
-    /// Records a buffer usage and queues a VkBufferMemoryBarrier2 on RAW / WAR / WAW hazards.
+    /// Records a buffer usage and queues a VkBufferMemoryBarrier2 on RAW / WAR / WAW hazards (evaluated in native H).
     pub fn accessBuffer(
         self: *BarrierTracker,
         buffer: vk.Buffer,
@@ -106,21 +109,24 @@ pub const BarrierTracker = struct {
         const gop = try self.buffer_states.getOrPut(self.gpa, buffer);
         const prev: BufferAccess = if (gop.found_existing) gop.value_ptr.* else .{};
 
-        const needs_sync = prev.is_write or (next.is_write and prev.access != vk.AccessFlags2.NONE);
-        if (!needs_sync) {
-            gop.value_ptr.* = .{
-                .stage = prev.stage | next.stage,
-                .access = prev.access | next.access,
-                .is_write = next.is_write,
-            };
-            return false;
-        }
-
-        gop.value_ptr.* = next;
+        const ev = barriers_h.F_eval_buffer_access(
+            prev.stage,
+            prev.access,
+            prev.is_write,
+            next.stage,
+            next.access,
+            next.is_write,
+        );
+        gop.value_ptr.* = .{
+            .stage = ev.new_stage,
+            .access = ev.new_access,
+            .is_write = ev.new_is_write,
+        };
+        if (!ev.emit_barrier) return false;
 
         try self.pending_buffers.append(self.gpa, .{
-            .srcStageMask = prev.stage,
-            .srcAccessMask = prev.access,
+            .srcStageMask = ev.barrier_src_stage,
+            .srcAccessMask = ev.barrier_src_access,
             .dstStageMask = next.stage,
             .dstAccessMask = next.access,
             .buffer = buffer,

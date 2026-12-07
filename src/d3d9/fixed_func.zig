@@ -12,6 +12,7 @@ const simd_hash = @import("../simd/hash.zig");
 const d3d11_types = @import("../d3d11/types.zig");
 const res = @import("../d3d11/resources.zig");
 const d3d9 = @import("types.zig");
+const d3d9_h = @import("d3d9_core_h");
 
 pub const FvfKey = packed struct(u32) {
     is_rhw: bool = false,
@@ -21,14 +22,7 @@ pub const FvfKey = packed struct(u32) {
     _pad: u28 = 0,
 
     pub fn fromFvf(fvf: u32, texture_bound: bool) FvfKey {
-        const pos = fvf & d3d9.D3DFVF.POSITION_MASK;
-        const tex_count = (fvf & d3d9.D3DFVF.TEXCOUNT_MASK) >> d3d9.D3DFVF.TEXCOUNT_SHIFT;
-        return .{
-            .is_rhw = (pos == d3d9.D3DFVF.XYZRHW),
-            .has_diffuse = (fvf & d3d9.D3DFVF.DIFFUSE) != 0,
-            .has_tex1 = tex_count >= 1,
-            .has_texture_bound = texture_bound and tex_count >= 1,
-        };
+        return @bitCast(d3d9_h.F_d3d9_fvf_decode_key(fvf, texture_bound));
     }
 
     pub fn raw(self: FvfKey) u32 {
@@ -312,45 +306,18 @@ pub fn createShaderFromSpirv(kind: res.ShaderKind, spv_words: []u32) ?*res.Shade
     return sh;
 }
 
-/// Builds a Bitters `res.StateObject` input layout from a D3D9/D3D8 FVF bitmask.
+/// Builds a Bitters `res.StateObject` input layout from a D3D9/D3D8 FVF bitmask via native H (`d3d9_core.hln`).
 pub fn buildInputLayoutFromFvf(fvf: u32) ?*res.StateObject {
+    var raw_elems: [8]d3d9_h.T_D3d9FvfElement = undefined;
+    const count = d3d9_h.F_d3d9_fvf_build_elements(fvf, &raw_elems);
     var elems: [8]res.ResolvedInputElement = @splat(.{});
-    var count: u32 = 0;
-    var offset: u32 = 0;
-
-    const pos = fvf & d3d9.D3DFVF.POSITION_MASK;
-    if (pos == d3d9.D3DFVF.XYZRHW or pos == d3d9.D3DFVF.XYZW) {
-        elems[count] = .{ .location = 0, .input_slot = 0, .format = .R32G32B32A32_FLOAT, .byte_offset = offset };
-        count += 1;
-        offset += 16;
-    } else if (pos == d3d9.D3DFVF.XYZ or pos == 0) {
-        elems[count] = .{ .location = 0, .input_slot = 0, .format = .R32G32B32_FLOAT, .byte_offset = offset };
-        count += 1;
-        offset += 12;
-    } else if (pos == d3d9.D3DFVF.XYZB1) {
-        elems[count] = .{ .location = 0, .input_slot = 0, .format = .R32G32B32_FLOAT, .byte_offset = offset };
-        count += 1;
-        offset += 16;
-    }
-
-    if ((fvf & d3d9.D3DFVF.NORMAL) != 0) {
-        offset += 12;
-    }
-    if ((fvf & d3d9.D3DFVF.PSIZE) != 0) {
-        offset += 4;
-    }
-    if ((fvf & d3d9.D3DFVF.DIFFUSE) != 0) {
-        elems[count] = .{ .location = 1, .input_slot = 0, .format = .B8G8R8A8_UNORM, .byte_offset = offset };
-        count += 1;
-        offset += 4;
-    }
-    if ((fvf & d3d9.D3DFVF.SPECULAR) != 0) {
-        offset += 4;
-    }
-    const tex_count = (fvf & d3d9.D3DFVF.TEXCOUNT_MASK) >> d3d9.D3DFVF.TEXCOUNT_SHIFT;
-    if (tex_count >= 1) {
-        elems[count] = .{ .location = 2, .input_slot = 0, .format = .R32G32_FLOAT, .byte_offset = offset };
-        count += 1;
+    for (0..count) |i| {
+        elems[i] = .{
+            .location = raw_elems[i].location,
+            .input_slot = 0,
+            .format = @enumFromInt(raw_elems[i].dxgi_format),
+            .byte_offset = raw_elems[i].byte_offset,
+        };
     }
 
     const hash = simd_hash.hashStateBytes(std.mem.sliceAsBytes(elems[0..count]), fvf ^ 0xF0F0_1234);

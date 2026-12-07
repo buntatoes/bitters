@@ -42,6 +42,26 @@ fn archRequested(filter: []const u8, key: []const u8) bool {
     return false;
 }
 
+const HModuleSpec = struct {
+    import_name: []const u8,
+    src_path: []const u8,
+};
+
+const h_modules = [_]HModuleSpec{
+    .{ .import_name = "vendor_core_h", .src_path = "src/vk/vendor_core.hln" },
+    .{ .import_name = "dxbc_container_h", .src_path = "src/shader/dxbc_container.hln" },
+    .{ .import_name = "simd_core_h", .src_path = "src/simd/simd_core.hln" },
+    .{ .import_name = "format_core_h", .src_path = "src/dxgi/format_core.hln" },
+    .{ .import_name = "barriers_core_h", .src_path = "src/vk/barriers_core.hln" },
+    .{ .import_name = "allocator_core_h", .src_path = "src/vk/allocator_core.hln" },
+    .{ .import_name = "state_core_h", .src_path = "src/d3d11/state_core.hln" },
+    .{ .import_name = "dxso_core_h", .src_path = "src/shader/dxso_core.hln" },
+    .{ .import_name = "root_sig_core_h", .src_path = "src/d3d12/root_sig_core.hln" },
+    .{ .import_name = "swapchain_core_h", .src_path = "src/dxgi/swapchain_core.hln" },
+    .{ .import_name = "d3d9_core_h", .src_path = "src/d3d9/d3d9_core.hln" },
+    .{ .import_name = "dxbc_token_h", .src_path = "src/shader/dxbc_token.hln" },
+};
+
 pub fn build(b: *std.Build) void {
     // Default x86_64 host and release builds to portable x86_64_v2 (SSE4.2 + POPCNT + CMPXCHG16B)
     // so release binaries never emit unguarded AVX2/AVX-512 instructions on Intel 7000+ Celeron/Pentium,
@@ -56,19 +76,16 @@ pub fn build(b: *std.Build) void {
     const pe_archs = b.option([]const u8, "pe-archs", "Comma-separated Windows PE architectures: x86_64,i386,aarch64 (default: all)") orelse "all";
 
     // Emit zero-std Zig modules on the fly from H (.hln) sources via `hlc --no-gc --freestanding --emit-zig`.
-    const vendor_core_zig = emitHZigFile(b, "vendor_core_h", "src/vk/vendor_core.hln");
-    const dxbc_container_zig = emitHZigFile(b, "dxbc_container_h", "src/shader/dxbc_container.hln");
-
-    const host_vendor_h = b.createModule(.{
-        .root_source_file = vendor_core_zig,
-        .target = target,
-        .optimize = optimize,
-    });
-    const host_dxbc_h = b.createModule(.{
-        .root_source_file = dxbc_container_zig,
-        .target = target,
-        .optimize = optimize,
-    });
+    var emitted_h_paths: [h_modules.len]std.Build.LazyPath = undefined;
+    var host_h_mods: [h_modules.len]*std.Build.Module = undefined;
+    for (h_modules, 0..) |spec, idx| {
+        emitted_h_paths[idx] = emitHZigFile(b, spec.import_name, spec.src_path);
+        host_h_mods[idx] = b.createModule(.{
+            .root_source_file = emitted_h_paths[idx],
+            .target = target,
+            .optimize = optimize,
+        });
+    }
 
     // Host core static library & unit tests.
     const bitters_mod = b.createModule(.{
@@ -76,8 +93,9 @@ pub fn build(b: *std.Build) void {
         .target = target,
         .optimize = optimize,
     });
-    bitters_mod.addImport("vendor_core_h", host_vendor_h);
-    bitters_mod.addImport("dxbc_container_h", host_dxbc_h);
+    for (h_modules, 0..) |spec, idx| {
+        bitters_mod.addImport(spec.import_name, host_h_mods[idx]);
+    }
 
     const lib = b.addLibrary(.{
         .name = "bitters",
@@ -105,8 +123,9 @@ pub fn build(b: *std.Build) void {
         .optimize = optimize,
         .link_libc = true,
     });
-    gpu_test_mod.addImport("vendor_core_h", host_vendor_h);
-    gpu_test_mod.addImport("dxbc_container_h", host_dxbc_h);
+    for (h_modules, 0..) |spec, idx| {
+        gpu_test_mod.addImport(spec.import_name, host_h_mods[idx]);
+    }
     const gpu_tests = b.addTest(.{
         .root_module = gpu_test_mod,
         .filters = &.{"headless Vulkan"},
@@ -148,27 +167,21 @@ pub fn build(b: *std.Build) void {
             };
             const win_target = b.resolveTargetQuery(win_query);
 
-            const win_vendor_h = b.createModule(.{
-                .root_source_file = vendor_core_zig,
-                .target = win_target,
-                .optimize = optimize,
-                .link_libc = false,
-            });
-            const win_dxbc_h = b.createModule(.{
-                .root_source_file = dxbc_container_zig,
-                .target = win_target,
-                .optimize = optimize,
-                .link_libc = false,
-            });
-
             const core_mod = b.createModule(.{
                 .root_source_file = b.path("src/root.zig"),
                 .target = win_target,
                 .optimize = optimize,
                 .link_libc = false,
             });
-            core_mod.addImport("vendor_core_h", win_vendor_h);
-            core_mod.addImport("dxbc_container_h", win_dxbc_h);
+            for (h_modules, 0..) |spec, idx| {
+                const win_h_mod = b.createModule(.{
+                    .root_source_file = emitted_h_paths[idx],
+                    .target = win_target,
+                    .optimize = optimize,
+                    .link_libc = false,
+                });
+                core_mod.addImport(spec.import_name, win_h_mod);
+            }
 
             for (pe_dlls) |ds| {
                 const dll_mod = b.createModule(.{

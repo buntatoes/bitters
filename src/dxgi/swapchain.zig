@@ -15,6 +15,7 @@ const simd_pixel = @import("../simd/pixel.zig");
 const dxgi = @import("types.zig");
 const adapter_mod = @import("adapter.zig");
 const game_fixes = @import("../game_fixes.zig");
+const sc_h = @import("swapchain_core_h");
 
 const win_cc = abi.win_cc;
 const HResult = abi.HResult;
@@ -23,45 +24,23 @@ const HResult = abi.HResult;
 pub const MAX_FPS_CEILING: u32 = 500;
 pub const DEFAULT_MAX_FPS: u32 = 500;
 
-/// Parses `BITTERS_MAX_FPS` (falling back to `PISCO_FPS_LIMIT`) for the sleep-based frame pacer.
-/// - Unset / empty: `DEFAULT_MAX_FPS` (500 FPS safety ceiling for unlocked SyncInterval==0 swapchains).
-/// - `"0"` or `"unlimited"` (case-insensitive): `0` (completely uncapped, pacer disabled).
-/// - `"1"`..`"500"`: exact FPS target (values > 500 clamp to `MAX_FPS_CEILING` = 500).
+/// Parses `BITTERS_MAX_FPS` (falling back to `PISCO_FPS_LIMIT`) via native H (`swapchain_core.hln`).
 pub fn parseFpsLimit(bitters_max_fps: ?[]const u8, pisco_fps_limit: ?[]const u8) u32 {
-    const raw_opt = blk: {
-        if (bitters_max_fps) |b| {
-            const bt = std.mem.trim(u8, b, " \t\r\n");
-            if (bt.len > 0) break :blk bt;
-        }
-        if (pisco_fps_limit) |p| {
-            const pt = std.mem.trim(u8, p, " \t\r\n");
-            if (pt.len > 0) break :blk pt;
-        }
-        break :blk null;
-    };
-    const trimmed = raw_opt orelse return DEFAULT_MAX_FPS;
-    if (std.mem.eql(u8, trimmed, "0") or std.ascii.eqlIgnoreCase(trimmed, "unlimited")) return 0;
-    const parsed = std.fmt.parseInt(u32, trimmed, 10) catch return DEFAULT_MAX_FPS;
-    if (parsed == 0) return 0;
-    return @min(parsed, MAX_FPS_CEILING);
+    const bp: [*c]u8 = if (bitters_max_fps) |b| (if (b.len == 0) null else @constCast(b.ptr)) else null;
+    const bl: usize = if (bitters_max_fps) |b| b.len else 0;
+    const pp: [*c]u8 = if (pisco_fps_limit) |p| (if (p.len == 0) null else @constCast(p.ptr)) else null;
+    const pl: usize = if (pisco_fps_limit) |p| p.len else 0;
+    return sc_h.F_swapchain_parse_fps_limit(bp, bl, pp, pl);
 }
 
 /// Returns the target frame interval in nanoseconds for `fps_limit` (0 when disabled).
 pub fn frameIntervalNs(fps_limit: u32) u64 {
-    if (fps_limit == 0) return 0;
-    const eff: u64 = @min(fps_limit, MAX_FPS_CEILING);
-    return 1_000_000_000 / eff;
+    return sc_h.F_swapchain_frame_interval_ns(fps_limit);
 }
 
-/// Computes how many nanoseconds the pacer should sleep via OS sleep (`Sleep` / `nanosleep`)
-/// before presenting the next frame. Returns 0 when disabled or when the interval has elapsed.
-// Tell the GPU to chill the fuck out before it melts a hole straight through the motherboard at 9000 FPS in a menu.
+/// Computes how many nanoseconds the pacer should sleep via OS sleep before presenting.
 pub fn computeSleepDurationNs(last_present_ns: u64, now_ns: u64, fps_limit: u32) u64 {
-    if (fps_limit == 0 or last_present_ns == 0 or now_ns < last_present_ns) return 0;
-    const interval = frameIntervalNs(fps_limit);
-    const elapsed = now_ns - last_present_ns;
-    if (elapsed >= interval) return 0;
-    return interval - elapsed;
+    return sc_h.F_swapchain_compute_sleep_ns(last_present_ns, now_ns, fps_limit);
 }
 
 fn readSwapchainEnvVar(name: [*:0]const u8, buf: []u8) ?[]const u8 {
@@ -168,18 +147,13 @@ pub const ResolvedSwapchainConfig = struct {
     extent_h: u32,
 };
 
-/// Selects a strictly spec-compliant VkCompositeAlphaFlagBitsKHR value supported by the surface.
+/// Selects a strictly spec-compliant VkCompositeAlphaFlagBitsKHR value via native H (`swapchain_core.hln`).
 pub fn chooseCompositeAlpha(supported_mask: u32) u32 {
-    if ((supported_mask & vk.CompositeAlphaFlagsKHR.OPAQUE) != 0) return vk.CompositeAlphaFlagsKHR.OPAQUE;
-    if ((supported_mask & vk.CompositeAlphaFlagsKHR.PRE_MULTIPLIED) != 0) return vk.CompositeAlphaFlagsKHR.PRE_MULTIPLIED;
-    if ((supported_mask & vk.CompositeAlphaFlagsKHR.POST_MULTIPLIED) != 0) return vk.CompositeAlphaFlagsKHR.POST_MULTIPLIED;
-    if ((supported_mask & vk.CompositeAlphaFlagsKHR.INHERIT) != 0) return vk.CompositeAlphaFlagsKHR.INHERIT;
-    if (supported_mask != 0) return @as(u32, 1) << @intCast(@ctz(supported_mask));
-    return vk.CompositeAlphaFlagsKHR.OPAQUE;
+    return sc_h.F_swapchain_choose_composite_alpha(supported_mask);
 }
 
-/// Resolves swapchain image count, format, color space (including HDR10 ST2084 / scRGB),
-/// usage flags intersected with `caps.supportedUsageFlags`, compositeAlpha, extent, and present mode.
+/// Resolves swapchain image count, format, color space, usage flags, compositeAlpha, extent, and present mode
+/// via native H (`swapchain_core.hln`).
 pub fn resolveSwapchainConfig(
     caps: vk.SurfaceCapabilitiesKHR,
     formats: []const vk.SurfaceFormatKHR,
@@ -194,119 +168,45 @@ pub fn resolveSwapchainConfig(
     sync_interval: u32,
     allow_tearing: bool,
 ) ResolvedSwapchainConfig {
-    const present_mode = vk_loader.choosePresentMode(present_modes, sync_interval, allow_tearing);
-
-    const desired_cs = dxgi.dxgiColorSpaceToVk(requested_dxgi_cs) orelse .srgb_nonlinear_khr;
-    var chosen_fmt: vk.Format = if (requested_fmt == .undefined) .b8g8r8a8_unorm else requested_fmt;
-    var chosen_cs: vk.ColorSpaceKHR = .srgb_nonlinear_khr;
-
-    if (formats.len > 0) {
-        var matched = false;
-        // 1. Exact format + requested color space (e.g., HDR10 ST2084 or scRGB)
-        for (formats) |sf| {
-            if (sf.format == chosen_fmt and sf.colorSpace == desired_cs) {
-                chosen_cs = sf.colorSpace;
-                matched = true;
-                break;
-            }
-        }
-        // 2. Any format matching requested HDR/extended color space if explicitly requested
-        if (!matched and desired_cs != .srgb_nonlinear_khr) {
-            for (formats) |sf| {
-                if (sf.colorSpace == desired_cs) {
-                    chosen_fmt = sf.format;
-                    chosen_cs = sf.colorSpace;
-                    matched = true;
-                    break;
-                }
-            }
-        }
-        // 3. Exact format with any advertised color space
-        if (!matched) {
-            for (formats) |sf| {
-                if (sf.format == chosen_fmt) {
-                    chosen_cs = sf.colorSpace;
-                    matched = true;
-                    break;
-                }
-            }
-        }
-        // 4. Fallback to matching sRGB/UNORM B8G8R8A8 or R8G8B8A8, then any standard UNORM/SRGB, or first advertised format
-        if (!matched) {
-            const want_srgb = (chosen_fmt == .r8g8b8a8_srgb or chosen_fmt == .b8g8r8a8_srgb);
-            chosen_fmt = formats[0].format;
-            chosen_cs = formats[0].colorSpace;
-            var found_exact_gamma = false;
-            for (formats) |sf| {
-                const is_srgb = (sf.format == .b8g8r8a8_srgb or sf.format == .r8g8b8a8_srgb);
-                const is_unorm = (sf.format == .b8g8r8a8_unorm or sf.format == .r8g8b8a8_unorm);
-                if ((want_srgb and is_srgb) or (!want_srgb and is_unorm)) {
-                    chosen_fmt = sf.format;
-                    chosen_cs = sf.colorSpace;
-                    found_exact_gamma = true;
-                    break;
-                }
-            }
-            if (!found_exact_gamma) {
-                for (formats) |sf| {
-                    if (sf.format == .b8g8r8a8_unorm or sf.format == .r8g8b8a8_unorm) {
-                        chosen_fmt = sf.format;
-                        chosen_cs = sf.colorSpace;
-                        break;
-                    }
-                }
-            }
-        }
-    }
-
-    var extent_w = requested_w;
-    var extent_h = requested_h;
-    if (scale_to_surface_extent and caps.currentExtent.width != 0xFFFF_FFFF and caps.currentExtent.width > 0 and caps.currentExtent.height > 0) {
-        extent_w = caps.currentExtent.width;
-        extent_h = caps.currentExtent.height;
-    } else {
-        if (caps.minImageExtent.width > 0 and caps.maxImageExtent.width >= caps.minImageExtent.width) {
-            extent_w = std.math.clamp(extent_w, caps.minImageExtent.width, caps.maxImageExtent.width);
-        }
-        if (caps.minImageExtent.height > 0 and caps.maxImageExtent.height >= caps.minImageExtent.height) {
-            extent_h = std.math.clamp(extent_h, caps.minImageExtent.height, caps.maxImageExtent.height);
-        }
-    }
-
-    var desired_imgs: u32 = if (present_mode == .mailbox_khr or present_mode == .immediate_khr or present_mode == .fifo_latest_ready_ext)
-        @max(requested_count, 3)
-    else
-        @max(requested_count, 2);
-
-    // Honor VendorProfile.max_swapchain_images only within [caps.minImageCount, caps.maxImageCount].
-    if (vendor_max_images > 0) {
-        const floor = @max(caps.minImageCount, 1);
-        const eff_cap = if (caps.maxImageCount > 0)
-            std.math.clamp(vendor_max_images, floor, caps.maxImageCount)
-        else
-            @max(vendor_max_images, floor);
-        desired_imgs = @min(desired_imgs, eff_cap);
-    }
-    if (caps.minImageCount > 0) desired_imgs = @max(desired_imgs, caps.minImageCount);
-    if (caps.maxImageCount > 0) desired_imgs = @min(desired_imgs, caps.maxImageCount);
-
-    // Blindly asking for TRANSFER_SRC on a Wayland swapchain that didn't advertise it is how you summon a 12-foot goose in a Vulkan validation robe to kick your shit in—mask it with caps.supportedUsageFlags.
-    const desired_usage = vk.ImageUsageFlags.COLOR_ATTACHMENT | vk.ImageUsageFlags.TRANSFER_DST | vk.ImageUsageFlags.TRANSFER_SRC;
-    const masked_usage = if (caps.supportedUsageFlags != 0)
-        (desired_usage & caps.supportedUsageFlags)
-    else
-        vk.ImageUsageFlags.COLOR_ATTACHMENT;
-    const final_usage = if (masked_usage != 0) masked_usage else vk.ImageUsageFlags.COLOR_ATTACHMENT;
-
+    const h_caps = sc_h.T_SwapchainSurfaceCaps{
+        .min_image_count = caps.minImageCount,
+        .max_image_count = caps.maxImageCount,
+        .current_w = caps.currentExtent.width,
+        .current_h = caps.currentExtent.height,
+        .min_w = caps.minImageExtent.width,
+        .min_h = caps.minImageExtent.height,
+        .max_w = caps.maxImageExtent.width,
+        .max_h = caps.maxImageExtent.height,
+        .supported_composite_alpha = caps.supportedCompositeAlpha,
+        .supported_usage_flags = caps.supportedUsageFlags,
+    };
+    const fmt_ptr: [*c]u32 = if (formats.len == 0) null else @ptrCast(@constCast(formats.ptr));
+    const mode_ptr: [*c]u32 = if (present_modes.len == 0) null else @ptrCast(@constCast(present_modes.ptr));
+    const r = sc_h.F_swapchain_resolve_config(
+        h_caps,
+        fmt_ptr,
+        formats.len,
+        mode_ptr,
+        present_modes.len,
+        requested_count,
+        @intFromEnum(requested_fmt),
+        requested_dxgi_cs,
+        vendor_max_images,
+        requested_w,
+        requested_h,
+        scale_to_surface_extent,
+        sync_interval,
+        allow_tearing,
+    );
     return .{
-        .min_image_count = desired_imgs,
-        .image_format = chosen_fmt,
-        .image_color_space = chosen_cs,
-        .image_usage = final_usage,
-        .composite_alpha = chooseCompositeAlpha(caps.supportedCompositeAlpha),
-        .present_mode = present_mode,
-        .extent_w = extent_w,
-        .extent_h = extent_h,
+        .min_image_count = r.min_image_count,
+        .image_format = @enumFromInt(r.image_format),
+        .image_color_space = @enumFromInt(r.image_color_space),
+        .image_usage = r.image_usage,
+        .composite_alpha = r.composite_alpha,
+        .present_mode = @enumFromInt(r.present_mode),
+        .extent_w = r.extent_w,
+        .extent_h = r.extent_h,
     };
 }
 

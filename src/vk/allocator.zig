@@ -11,6 +11,7 @@ const std = @import("std");
 const vk = @import("types.zig");
 const vk_loader = @import("loader.zig");
 const vk_vendor = @import("vendor.zig");
+const alloc_h = @import("allocator_core_h");
 
 pub const Domain = enum(u8) {
     device_local = 0,
@@ -43,40 +44,9 @@ const FreeRange = struct {
     size: u64,
 };
 
-// Finding a Vulkan memory type that satisfies every bitmask without eating the 256 MiB BAR is like herding coked-up raccoons through a mail slot.
-fn findMatchingType(
-    mem_props: *const vk.PhysicalDeviceMemoryProperties,
-    type_bits: u32,
-    required: u32,
-    forbidden: u32,
-    min_heap_bytes: u64,
-) ?MemorySelection {
-    const count = @min(@as(usize, mem_props.memoryTypeCount), vk.MAX_MEMORY_TYPES);
-    const heap_count = @min(@as(usize, mem_props.memoryHeapCount), vk.MAX_MEMORY_HEAPS);
-    for (0..count) |i| {
-        const bit = @as(u32, 1) << @intCast(i);
-        if ((type_bits & bit) == 0) continue;
-        const mt = mem_props.memoryTypes[i];
-        if ((mt.propertyFlags & required) != required) continue;
-        if ((mt.propertyFlags & forbidden) != 0) continue;
-        const hidx: usize = @intCast(mt.heapIndex);
-        if (hidx >= heap_count) continue;
-        if (mem_props.memoryHeaps[hidx].size < min_heap_bytes) continue;
-        return .{
-            .memory_type_index = @intCast(i),
-            .property_flags = mt.propertyFlags,
-            .heap_index = mt.heapIndex,
-            .is_rebar_heap = ((mt.propertyFlags & vk.MemoryPropertyFlags.DEVICE_LOCAL) != 0 and
-                (mt.propertyFlags & vk.MemoryPropertyFlags.HOST_VISIBLE) != 0 and
-                mem_props.memoryHeaps[hidx].size >= vk_vendor.REBAR_MIN_HEAP_BYTES),
-            .spilled_to_system_ram = false,
-        };
-    }
-    return null;
-}
-
 /// Selects the spec-compliant Vulkan memory type index for a resource domain given
-/// physical device memory properties, VendorProfile ReBAR policy, and current ReBAR usage.
+/// physical device memory properties, VendorProfile ReBAR policy, and current ReBAR usage
+/// via native H (`allocator_core.hln`).
 pub fn selectMemoryType(
     mem_props: *const vk.PhysicalDeviceMemoryProperties,
     profile: *const vk_vendor.VendorProfile,
@@ -85,84 +55,49 @@ pub fn selectMemoryType(
     rebar_used_bytes: u64,
     vram_pressure: bool,
 ) ?MemorySelection {
-    const DEV = vk.MemoryPropertyFlags.DEVICE_LOCAL;
-    const HOST = vk.MemoryPropertyFlags.HOST_VISIBLE;
-    const COH = vk.MemoryPropertyFlags.HOST_COHERENT;
-    const CACHED = vk.MemoryPropertyFlags.HOST_CACHED;
-
-    switch (domain) {
-        .device_local => {
-            if (!profile.unified_memory_igpu) {
-                // Prefer pure DEVICE_LOCAL VRAM on discrete GPUs to preserve the host-visible BAR aperture.
-                if (findMatchingType(mem_props, memory_type_bits, DEV, HOST, 0)) |sel| return sel;
-            }
-            if (findMatchingType(mem_props, memory_type_bits, DEV, 0, 0)) |sel| return sel;
-            return findMatchingType(mem_props, memory_type_bits, 0, 0, 0);
-        },
-        .host_visible_rebar => {
-            switch (profile.rebar_mode) {
-                .full_rebar => {
-                    const within_budget = !vram_pressure and
-                        profile.rebar_budget_bytes > 0 and
-                        rebar_used_bytes < profile.rebar_budget_bytes;
-                    if (within_budget) {
-                        if (findMatchingType(mem_props, memory_type_bits, DEV | HOST | COH, 0, vk_vendor.REBAR_MIN_HEAP_BYTES)) |sel| {
-                            var out = sel;
-                            out.is_rebar_heap = true;
-                            out.spilled_to_system_ram = false;
-                            return out;
-                        }
-                    }
-                    // Budget reached or VRAM budget pressure active: spill cleanly to system RAM.
-                    if (findMatchingType(mem_props, memory_type_bits, HOST | COH, DEV, 0)) |sel| {
-                        var out = sel;
-                        out.is_rebar_heap = false;
-                        out.spilled_to_system_ram = true;
-                        return out;
-                    }
-                    if (findMatchingType(mem_props, memory_type_bits, HOST | COH, 0, 0)) |sel| {
-                        var out = sel;
-                        out.spilled_to_system_ram = true;
-                        return out;
-                    }
-                    return findMatchingType(mem_props, memory_type_bits, HOST, 0, 0);
-                },
-                .classic_256m_bar => {
-                    // If ReBAR is off we only get a measly 256 MiB PCIe BAR peephole—shove dynamic staging in there and the GPU will shit the bed, file for divorce, and flee to Paraguay before the title screen finishes loading.
-                    if (findMatchingType(mem_props, memory_type_bits, HOST | COH, DEV, 0)) |sel| {
-                        var out = sel;
-                        out.is_rebar_heap = false;
-                        out.spilled_to_system_ram = false;
-                        return out;
-                    }
-                    if (findMatchingType(mem_props, memory_type_bits, HOST, DEV, 0)) |sel| {
-                        var out = sel;
-                        out.is_rebar_heap = false;
-                        out.spilled_to_system_ram = false;
-                        return out;
-                    }
-                    return findMatchingType(mem_props, memory_type_bits, HOST | COH, 0, 0) orelse
-                        findMatchingType(mem_props, memory_type_bits, HOST, 0, 0);
-                },
-                .unified_memory => {
-                    if (findMatchingType(mem_props, memory_type_bits, DEV | HOST | COH, 0, 0)) |sel| return sel;
-                    if (findMatchingType(mem_props, memory_type_bits, HOST | COH, 0, 0)) |sel| return sel;
-                    return findMatchingType(mem_props, memory_type_bits, HOST, 0, 0);
-                },
-            }
-        },
-        .host_cached_readback => {
-            if (profile.rebar_mode == .classic_256m_bar) {
-                if (findMatchingType(mem_props, memory_type_bits, HOST | CACHED | COH, DEV, 0)) |sel| return sel;
-                if (findMatchingType(mem_props, memory_type_bits, HOST | CACHED, DEV, 0)) |sel| return sel;
-                if (findMatchingType(mem_props, memory_type_bits, HOST | COH, DEV, 0)) |sel| return sel;
-            }
-            if (findMatchingType(mem_props, memory_type_bits, HOST | CACHED | COH, 0, 0)) |sel| return sel;
-            if (findMatchingType(mem_props, memory_type_bits, HOST | CACHED, 0, 0)) |sel| return sel;
-            if (findMatchingType(mem_props, memory_type_bits, HOST | COH, 0, 0)) |sel| return sel;
-            return findMatchingType(mem_props, memory_type_bits, HOST, 0, 0);
-        },
+    var types_buf: [vk.MAX_MEMORY_TYPES]alloc_h.T_MemTypeDesc = undefined;
+    const t_cnt = @min(@as(usize, mem_props.memoryTypeCount), vk.MAX_MEMORY_TYPES);
+    for (0..t_cnt) |i| {
+        types_buf[i] = .{
+            .property_flags = mem_props.memoryTypes[i].propertyFlags,
+            .heap_index = mem_props.memoryTypes[i].heapIndex,
+        };
     }
+    var heaps_buf: [vk.MAX_MEMORY_HEAPS]alloc_h.T_MemHeapDesc = undefined;
+    const h_cnt = @min(@as(usize, mem_props.memoryHeapCount), vk.MAX_MEMORY_HEAPS);
+    for (0..h_cnt) |i| {
+        heaps_buf[i] = .{
+            .size = mem_props.memoryHeaps[i].size,
+            .flags = mem_props.memoryHeaps[i].flags,
+            .pad = 0,
+        };
+    }
+    const rmode: u8 = switch (profile.rebar_mode) {
+        .classic_256m_bar => 0,
+        .full_rebar => 1,
+        .unified_memory => 2,
+    };
+    const res = alloc_h.F_select_memory_type_core(
+        &types_buf,
+        @intCast(t_cnt),
+        &heaps_buf,
+        @intCast(h_cnt),
+        @intFromEnum(domain),
+        rmode,
+        profile.unified_memory_igpu,
+        profile.rebar_budget_bytes,
+        memory_type_bits,
+        rebar_used_bytes,
+        vram_pressure,
+    );
+    if (!res.found) return null;
+    return .{
+        .memory_type_index = res.memory_type_index,
+        .property_flags = res.property_flags,
+        .heap_index = res.heap_index,
+        .is_rebar_heap = res.is_rebar_heap,
+        .spilled_to_system_ram = res.spilled_to_system_ram,
+    };
 }
 
 /// Single contiguous VkDeviceMemory pool chunk with sorted coalescing free-list.
@@ -201,36 +136,28 @@ pub const MemoryChunk = struct {
         const align_val = @max(@as(u64, 1), alignment);
 
         for (self.free_ranges.items, 0..) |range, idx| {
-            const aligned_start = std.mem.alignForward(u64, range.offset, align_val);
-            const padding = aligned_start - range.offset;
-            if (padding + size > range.size) continue;
+            const plan = alloc_h.F_plan_free_range_alloc(range.offset, range.size, size, align_val);
+            if (!plan.fits) continue;
 
-            const alloc_end = aligned_start + size;
-            const range_end = range.offset + range.size;
-
-            if (padding == 0 and alloc_end == range_end) {
+            if (plan.action == 0) {
                 _ = self.free_ranges.orderedRemove(idx);
-            } else if (padding == 0) {
+            } else if (plan.action == 1 or plan.action == 2) {
                 self.free_ranges.items[idx] = .{
-                    .offset = alloc_end,
-                    .size = range_end - alloc_end,
-                };
-            } else if (alloc_end == range_end) {
-                self.free_ranges.items[idx] = .{
-                    .offset = range.offset,
-                    .size = padding,
+                    .offset = plan.first_offset,
+                    .size = plan.first_size,
                 };
             } else {
                 self.free_ranges.items[idx] = .{
-                    .offset = range.offset,
-                    .size = padding,
+                    .offset = plan.first_offset,
+                    .size = plan.first_size,
                 };
                 try self.free_ranges.insert(gpa, idx + 1, .{
-                    .offset = alloc_end,
-                    .size = range_end - alloc_end,
+                    .offset = plan.second_offset,
+                    .size = plan.second_size,
                 });
             }
 
+            const aligned_start = plan.aligned_start;
             self.used += size;
             return Allocation{
                 .chunk_id = self.id,

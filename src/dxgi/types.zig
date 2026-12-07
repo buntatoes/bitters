@@ -5,6 +5,8 @@
 
 const std = @import("std");
 const vk = @import("../vk/types.zig");
+const fmt_h = @import("format_core_h");
+const sc_h = @import("swapchain_core_h");
 
 pub const LUID = extern struct {
     LowPart: u32 = 0,
@@ -184,14 +186,11 @@ pub const DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709: u32 = 0;
 pub const DXGI_COLOR_SPACE_RGB_FULL_G10_NONE_P709: u32 = 1;
 pub const DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020: u32 = 12;
 
-/// Maps DXGI_COLOR_SPACE_TYPE to the corresponding Vulkan VkColorSpaceKHR.
+/// Maps DXGI_COLOR_SPACE_TYPE to the corresponding Vulkan VkColorSpaceKHR via native H (`swapchain_core.hln`).
 pub fn dxgiColorSpaceToVk(cs: u32) ?vk.ColorSpaceKHR {
-    return switch (cs) {
-        DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709 => .srgb_nonlinear_khr,
-        DXGI_COLOR_SPACE_RGB_FULL_G10_NONE_P709 => .extended_srgb_linear_ext,
-        DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020 => .hdr10_st2084_ext,
-        else => null,
-    };
+    const raw = sc_h.F_dxgi_color_space_to_vk(cs);
+    if (raw == 0xFFFF_FFFF) return null;
+    return @enumFromInt(raw);
 }
 
 pub const DXGI_MATRIX_3X2_F = extern struct {
@@ -292,137 +291,14 @@ pub const DXGI_PRESENT_PARAMETERS = extern struct {
     pScrollOffset: ?*anyopaque = null,
 };
 
-/// Maps DXGI_FORMAT to the corresponding Vulkan VkFormat.
+/// Maps DXGI_FORMAT to the corresponding Vulkan VkFormat via native H (`format_core.hln`).
 pub fn toVkFormat(fmt: DXGI_FORMAT) vk.Format {
-    return switch (fmt) {
-        .R32G32B32A32_FLOAT, .R32G32B32A32_TYPELESS => .r32g32b32a32_sfloat,
-        .R32G32B32A32_UINT => .r32g32b32a32_uint,
-        .R32G32B32A32_SINT => .r32g32b32a32_sint,
-        .R32G32B32_FLOAT, .R32G32B32_TYPELESS => .r32g32b32_sfloat,
-        .R32G32B32_UINT => .r32g32b32_uint,
-        .R32G32B32_SINT => .r32g32b32_sint,
-        .R16G16B16A16_FLOAT, .R16G16B16A16_TYPELESS => .r16g16b16a16_sfloat,
-        .R16G16B16A16_UNORM => .r16g16b16a16_unorm,
-        .R16G16B16A16_UINT => .r16g16b16a16_uint,
-        .R16G16B16A16_SNORM => .r16g16b16a16_snorm,
-        .R16G16B16A16_SINT => .r16g16b16a16_sint,
-        .R32G32_FLOAT, .R32G32_TYPELESS => .r32g32_sfloat,
-        .R32G32_UINT => .r32g32_uint,
-        .R32G32_SINT => .r32g32_sint,
-        .R10G10B10A2_UNORM, .R10G10B10A2_TYPELESS => .a2b10g10r10_unorm_pack32,
-        .R10G10B10A2_UINT => .a2b10g10r10_uint_pack32,
-        .R11G11B10_FLOAT => .b10g11r11_ufloat_pack32,
-        .R8G8B8A8_UNORM, .R8G8B8A8_TYPELESS => .r8g8b8a8_unorm,
-        .R8G8B8A8_UNORM_SRGB => .r8g8b8a8_srgb,
-        .R8G8B8A8_UINT => .r8g8b8a8_uint,
-        .R8G8B8A8_SNORM => .r8g8b8a8_snorm,
-        .R8G8B8A8_SINT => .r8g8b8a8_sint,
-        .B8G8R8A8_UNORM, .B8G8R8X8_UNORM, .B8G8R8A8_TYPELESS => .b8g8r8a8_unorm,
-        .B8G8R8A8_UNORM_SRGB => .b8g8r8a8_srgb,
-        .R16G16_FLOAT, .R16G16_TYPELESS => .r16g16_sfloat,
-        .R16G16_UNORM => .r16g16_unorm,
-        .R16G16_UINT => .r16g16_uint,
-        .R16G16_SNORM => .r16g16_snorm,
-        .R16G16_SINT => .r16g16_sint,
-        .D32_FLOAT => .d32_sfloat,
-        .D32_FLOAT_S8X24_UINT, .R32G8X24_TYPELESS, .R32_FLOAT_X8X24_TYPELESS, .X32_TYPELESS_G8X24_UINT => .d32_sfloat_s8_uint,
-        .R32_FLOAT, .R32_TYPELESS => .r32_sfloat,
-        .R32_UINT => .r32_uint,
-        .R32_SINT => .r32_sint,
-        .D24_UNORM_S8_UINT, .R24G8_TYPELESS, .R24_UNORM_X8_TYPELESS, .X24_TYPELESS_G8_UINT => .d24_unorm_s8_uint,
-        .R8G8_UNORM, .R8G8_TYPELESS => .r8g8_unorm,
-        .R8G8_UINT => .r8g8_uint,
-        .R8G8_SNORM => .r8g8_snorm,
-        .R8G8_SINT => .r8g8_sint,
-        .R16_FLOAT, .R16_TYPELESS => .r16_sfloat,
-        .D16_UNORM => .d16_unorm,
-        .R16_UNORM => .r16_unorm,
-        .R16_UINT => .r16_uint,
-        .R16_SNORM => .r16_snorm,
-        .R16_SINT => .r16_sint,
-        .R8_UNORM, .R8_TYPELESS, .A8_UNORM => .r8_unorm,
-        .R8_UINT => .r8_uint,
-        .R8_SNORM => .r8_snorm,
-        .R8_SINT => .r8_sint,
-        .R9G9B9E5_SHAREDEXP => .e5b9g9r9_ufloat_pack32,
-        .BC1_UNORM, .BC1_TYPELESS => .bc1_rgba_unorm_block,
-        .BC1_UNORM_SRGB => .bc1_rgba_srgb_block,
-        .BC2_UNORM, .BC2_TYPELESS => .bc2_unorm_block,
-        .BC2_UNORM_SRGB => .bc2_srgb_block,
-        .BC3_UNORM, .BC3_TYPELESS => .bc3_unorm_block,
-        .BC3_UNORM_SRGB => .bc3_srgb_block,
-        .BC4_UNORM, .BC4_TYPELESS => .bc4_unorm_block,
-        .BC4_SNORM => .bc4_snorm_block,
-        .BC5_UNORM, .BC5_TYPELESS => .bc5_unorm_block,
-        .BC5_SNORM => .bc5_snorm_block,
-        .B5G6R5_UNORM => .r5g6b5_unorm_pack16,
-        .B5G5R5A1_UNORM => .a1r5g5b5_unorm_pack16,
-        .BC6H_UF16, .BC6H_TYPELESS => .bc6h_ufloat_block,
-        .BC6H_SF16 => .bc6h_sfloat_block,
-        .BC7_UNORM, .BC7_TYPELESS => .bc7_unorm_block,
-        .BC7_UNORM_SRGB => .bc7_srgb_block,
-        else => .undefined,
-    };
+    return @enumFromInt(fmt_h.F_dxgi_to_vk_format(@intFromEnum(fmt)));
 }
 
 /// Returns true when the DXGI format supports typed Unordered Access Views (D3D11_FORMAT_SUPPORT_TYPED_UNORDERED_ACCESS_VIEW).
 pub fn supportsTypedUav(fmt: DXGI_FORMAT) bool {
-    return switch (fmt) {
-        .R32G32B32A32_FLOAT,
-        .R32G32B32A32_UINT,
-        .R32G32B32A32_SINT,
-        .R32G32B32A32_TYPELESS,
-        .R16G16B16A16_FLOAT,
-        .R16G16B16A16_UNORM,
-        .R16G16B16A16_UINT,
-        .R16G16B16A16_SNORM,
-        .R16G16B16A16_SINT,
-        .R16G16B16A16_TYPELESS,
-        .R32G32_FLOAT,
-        .R32G32_UINT,
-        .R32G32_SINT,
-        .R32G32_TYPELESS,
-        .R10G10B10A2_UNORM,
-        .R10G10B10A2_UINT,
-        .R10G10B10A2_TYPELESS,
-        .R11G11B10_FLOAT,
-        .R8G8B8A8_UNORM,
-        .R8G8B8A8_UINT,
-        .R8G8B8A8_SNORM,
-        .R8G8B8A8_SINT,
-        .R8G8B8A8_TYPELESS,
-        .B8G8R8A8_UNORM,
-        .B8G8R8A8_TYPELESS,
-        .R16G16_FLOAT,
-        .R16G16_UNORM,
-        .R16G16_UINT,
-        .R16G16_SNORM,
-        .R16G16_SINT,
-        .R16G16_TYPELESS,
-        .R32_FLOAT,
-        .R32_UINT,
-        .R32_SINT,
-        .R32_TYPELESS,
-        .R8G8_UNORM,
-        .R8G8_UINT,
-        .R8G8_SNORM,
-        .R8G8_SINT,
-        .R8G8_TYPELESS,
-        .R16_FLOAT,
-        .R16_UNORM,
-        .R16_UINT,
-        .R16_SNORM,
-        .R16_SINT,
-        .R16_TYPELESS,
-        .R8_UNORM,
-        .R8_UINT,
-        .R8_SNORM,
-        .R8_SINT,
-        .R8_TYPELESS,
-        .A8_UNORM,
-        => true,
-        else => false,
-    };
+    return fmt_h.F_dxgi_supports_typed_uav(@intFromEnum(fmt));
 }
 
 /// Copies an ASCII/UTF-8 string into a UTF-16LE fixed Windows descriptor buffer.

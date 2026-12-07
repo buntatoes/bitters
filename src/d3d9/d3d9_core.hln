@@ -1,0 +1,397 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright (c) 2026 buntatoes
+#
+# Direct3D 9 / 8 format tables, FVF vertex layout decoder, D3DDECLTYPE mapping,
+# ARGB color unpacking, and 4x4 row-major matrix math in freestanding H.
+
+const d3dfmt_r8g8b8: U32 = 20
+const d3dfmt_a8r8g8b8: U32 = 21
+const d3dfmt_x8r8g8b8: U32 = 22
+const d3dfmt_r5g6b5: U32 = 23
+const d3dfmt_x1r5g5b5: U32 = 24
+const d3dfmt_a1r5g5b5: U32 = 25
+const d3dfmt_a4r4g4b4: U32 = 26
+const d3dfmt_r3g3b2: U32 = 27
+const d3dfmt_a8: U32 = 28
+const d3dfmt_x4r4g4b4: U32 = 30
+const d3dfmt_a2b10g10r10: U32 = 31
+const d3dfmt_a8b8g8r8: U32 = 32
+const d3dfmt_x8b8g8r8: U32 = 33
+const d3dfmt_g16r16: U32 = 34
+const d3dfmt_a2r10g10b10: U32 = 35
+const d3dfmt_a16b16g16r16: U32 = 36
+const d3dfmt_l8: U32 = 50
+const d3dfmt_a8l8: U32 = 51
+const d3dfmt_v8u8: U32 = 60
+const d3dfmt_q8w8v8u8: U32 = 63
+const d3dfmt_v16u16: U32 = 64
+const d3dfmt_d16_lockable: U32 = 70
+const d3dfmt_d32: U32 = 71
+const d3dfmt_d15s1: U32 = 73
+const d3dfmt_d24s8: U32 = 75
+const d3dfmt_d24x8: U32 = 77
+const d3dfmt_d24x4s4: U32 = 79
+const d3dfmt_d16: U32 = 80
+const d3dfmt_l16: U32 = 81
+const d3dfmt_d32f_lockable: U32 = 82
+const d3dfmt_d24fs8: U32 = 83
+const d3dfmt_index16: U32 = 101
+const d3dfmt_index32: U32 = 102
+const d3dfmt_r16f: U32 = 111
+const d3dfmt_g16r16f: U32 = 112
+const d3dfmt_a16b16g16r16f: U32 = 113
+const d3dfmt_r32f: U32 = 114
+const d3dfmt_g32r32f: U32 = 115
+const d3dfmt_a32b32g32a32f: U32 = 116
+const d3dfmt_dxt1: U32 = 0x31545844
+const d3dfmt_dxt2: U32 = 0x32545844
+const d3dfmt_dxt3: U32 = 0x33545844
+const d3dfmt_dxt4: U32 = 0x34545844
+const d3dfmt_dxt5: U32 = 0x35545844
+const d3dfmt_ati1: U32 = 0x31495441
+const d3dfmt_ati2: U32 = 0x32495441
+const d3dfmt_intz: U32 = 0x5A544E49
+
+const d3dfvf_position_mask: U32 = 0x400E
+const d3dfvf_xyz: U32 = 0x0002
+const d3dfvf_xyzrhw: U32 = 0x0004
+const d3dfvf_xyzb1: U32 = 0x0006
+const d3dfvf_normal: U32 = 0x0010
+const d3dfvf_psize: U32 = 0x0020
+const d3dfvf_diffuse: U32 = 0x0040
+const d3dfvf_specular: U32 = 0x0080
+const d3dfvf_texcount_mask: U32 = 0x0F00
+const d3dfvf_xyzw: U32 = 0x4002
+
+const dxgi_unknown: U32 = 0
+const dxgi_r32g32b32a32_float: U32 = 2
+const dxgi_r32g32b32_float: U32 = 6
+const dxgi_r16g16b16a16_float: U32 = 10
+const dxgi_r16g16b16a16_unorm: U32 = 11
+const dxgi_r16g16b16a16_snorm: U32 = 13
+const dxgi_r16g16b16a16_sint: U32 = 14
+const dxgi_r32g32_float: U32 = 16
+const dxgi_r10g10b10a2_unorm: U32 = 24
+const dxgi_r8g8b8a8_unorm: U32 = 28
+const dxgi_r8g8b8a8_uint: U32 = 30
+const dxgi_r8g8b8a8_snorm: U32 = 31
+const dxgi_r16g16_float: U32 = 34
+const dxgi_r16g16_unorm: U32 = 35
+const dxgi_r16g16_snorm: U32 = 37
+const dxgi_r16g16_sint: U32 = 38
+const dxgi_d32_float: U32 = 40
+const dxgi_r32_float: U32 = 41
+const dxgi_r32_uint: U32 = 42
+const dxgi_d24_unorm_s8_uint: U32 = 45
+const dxgi_r8g8_unorm: U32 = 49
+const dxgi_r8g8_snorm: U32 = 51
+const dxgi_r16_float: U32 = 54
+const dxgi_d16_unorm: U32 = 55
+const dxgi_r16_unorm: U32 = 56
+const dxgi_r16_uint: U32 = 57
+const dxgi_r8_unorm: U32 = 61
+const dxgi_bc1_unorm: U32 = 71
+const dxgi_bc2_unorm: U32 = 74
+const dxgi_bc3_unorm: U32 = 77
+const dxgi_bc4_unorm: U32 = 80
+const dxgi_bc5_unorm: U32 = 83
+const dxgi_b5g6r5_unorm: U32 = 85
+const dxgi_b5g5r5a1_unorm: U32 = 86
+const dxgi_b8g8r8a8_unorm: U32 = 87
+const dxgi_b8g8r8x8_unorm: U32 = 88
+
+@[repr(C)]
+struct D3d9FvfElement
+  location: U32
+  dxgi_format: U32
+  byte_offset: U32
+end
+
+def d3d9_format_to_dxgi(fmt: U32) -> U32
+  if fmt == d3dfmt_a8r8g8b8
+    return dxgi_b8g8r8a8_unorm
+  end
+  if fmt == d3dfmt_x8r8g8b8 or fmt == d3dfmt_r8g8b8
+    return dxgi_b8g8r8x8_unorm
+  end
+  if fmt == d3dfmt_a8b8g8r8 or fmt == d3dfmt_x8b8g8r8
+    return dxgi_r8g8b8a8_unorm
+  end
+  if fmt == d3dfmt_r5g6b5
+    return dxgi_b5g6r5_unorm
+  end
+  if fmt == d3dfmt_a1r5g5b5 or fmt == d3dfmt_x1r5g5b5
+    return dxgi_b5g5r5a1_unorm
+  end
+  if fmt == d3dfmt_a8 or fmt == d3dfmt_l8
+    return dxgi_r8_unorm
+  end
+  if fmt == d3dfmt_a8l8
+    return dxgi_r8g8_unorm
+  end
+  if fmt == d3dfmt_v8u8
+    return dxgi_r8g8_snorm
+  end
+  if fmt == d3dfmt_q8w8v8u8
+    return dxgi_r8g8b8a8_snorm
+  end
+  if fmt == d3dfmt_a2b10g10r10 or fmt == d3dfmt_a2r10g10b10
+    return dxgi_r10g10b10a2_unorm
+  end
+  if fmt == d3dfmt_g16r16
+    return dxgi_r16g16_unorm
+  end
+  if fmt == d3dfmt_v16u16
+    return dxgi_r16g16_snorm
+  end
+  if fmt == d3dfmt_a16b16g16r16
+    return dxgi_r16g16b16a16_unorm
+  end
+  if fmt == d3dfmt_l16
+    return dxgi_r16_unorm
+  end
+  if fmt == d3dfmt_r16f
+    return dxgi_r16_float
+  end
+  if fmt == d3dfmt_g16r16f
+    return dxgi_r16g16_float
+  end
+  if fmt == d3dfmt_a16b16g16r16f
+    return dxgi_r16g16b16a16_float
+  end
+  if fmt == d3dfmt_r32f
+    return dxgi_r32_float
+  end
+  if fmt == d3dfmt_g32r32f
+    return dxgi_r32g32_float
+  end
+  if fmt == d3dfmt_a32b32g32a32f
+    return dxgi_r32g32b32a32_float
+  end
+  if fmt == d3dfmt_d16 or fmt == d3dfmt_d16_lockable
+    return dxgi_d16_unorm
+  end
+  if fmt == d3dfmt_d24s8 or fmt == d3dfmt_d24x8 or fmt == d3dfmt_d24x4s4 or fmt == d3dfmt_d24fs8 or fmt == d3dfmt_intz
+    return dxgi_d24_unorm_s8_uint
+  end
+  if fmt == d3dfmt_d32 or fmt == d3dfmt_d32f_lockable
+    return dxgi_d32_float
+  end
+  if fmt == d3dfmt_index16
+    return dxgi_r16_uint
+  end
+  if fmt == d3dfmt_index32
+    return dxgi_r32_uint
+  end
+  if fmt == d3dfmt_dxt1
+    return dxgi_bc1_unorm
+  end
+  if fmt == d3dfmt_dxt2 or fmt == d3dfmt_dxt3
+    return dxgi_bc2_unorm
+  end
+  if fmt == d3dfmt_dxt4 or fmt == d3dfmt_dxt5
+    return dxgi_bc3_unorm
+  end
+  if fmt == d3dfmt_ati1
+    return dxgi_bc4_unorm
+  end
+  if fmt == d3dfmt_ati2
+    return dxgi_bc5_unorm
+  end
+  return dxgi_unknown
+end
+
+def d3d9_format_bpp(fmt: U32) -> U32
+  if fmt == d3dfmt_a32b32g32a32f
+    return 16
+  end
+  if fmt == d3dfmt_a16b16g16r16f or fmt == d3dfmt_a16b16g16r16 or fmt == d3dfmt_g32r32f
+    return 8
+  end
+  if fmt == d3dfmt_r5g6b5 or fmt == d3dfmt_a1r5g5b5 or fmt == d3dfmt_x1r5g5b5 or fmt == d3dfmt_a4r4g4b4 or fmt == d3dfmt_x4r4g4b4 or fmt == d3dfmt_a8l8 or fmt == d3dfmt_v8u8 or fmt == d3dfmt_r16f or fmt == d3dfmt_l16 or fmt == d3dfmt_d16 or fmt == d3dfmt_d16_lockable or fmt == d3dfmt_index16
+    return 2
+  end
+  if fmt == d3dfmt_a8 or fmt == d3dfmt_l8 or fmt == d3dfmt_r3g3b2
+    return 1
+  end
+  return 4
+end
+
+def d3d9_format_is_depth(fmt: U32) -> Bool
+  return fmt == d3dfmt_d16 or fmt == d3dfmt_d16_lockable or fmt == d3dfmt_d15s1 or fmt == d3dfmt_d24s8 or fmt == d3dfmt_d24x8 or fmt == d3dfmt_d24x4s4 or fmt == d3dfmt_d24fs8 or fmt == d3dfmt_d32 or fmt == d3dfmt_d32f_lockable or fmt == d3dfmt_intz
+end
+
+def d3d9_fvf_vertex_size(fvf: U32) -> U32
+  sz: U32 = 0
+  pos: U32 = fvf & d3dfvf_position_mask
+  if pos == d3dfvf_xyz
+    sz = sz + 12
+  elsif pos == d3dfvf_xyzrhw or pos == d3dfvf_xyzw or pos == d3dfvf_xyzb1
+    sz = sz + 16
+  end
+  if (fvf & d3dfvf_normal) != 0
+    sz = sz + 12
+  end
+  if (fvf & d3dfvf_psize) != 0
+    sz = sz + 4
+  end
+  if (fvf & d3dfvf_diffuse) != 0
+    sz = sz + 4
+  end
+  if (fvf & d3dfvf_specular) != 0
+    sz = sz + 4
+  end
+  tex_count_raw: U32 = (fvf & d3dfvf_texcount_mask) >> 8
+  tex_count: U32 = tex_count_raw
+  if tex_count > 8
+    tex_count = 8
+  end
+  i: U32 = 0
+  while i < tex_count
+    shift: U32 = 16 + i * 2
+    fmt_bits: U32 = (fvf >> shift) & 3
+    if fmt_bits == 0
+      sz = sz + 8
+    elsif fmt_bits == 1
+      sz = sz + 12
+    elsif fmt_bits == 2
+      sz = sz + 16
+    else
+      sz = sz + 4
+    end
+    i = i + 1
+  end
+  return sz
+end
+
+def d3d9_decl_type_to_dxgi(dt: U8) -> U32
+  if dt == 0.to_u8
+    return dxgi_r32_float
+  elsif dt == 1.to_u8
+    return dxgi_r32g32_float
+  elsif dt == 2.to_u8
+    return dxgi_r32g32b32_float
+  elsif dt == 3.to_u8
+    return dxgi_r32g32b32a32_float
+  elsif dt == 4.to_u8
+    return dxgi_b8g8r8a8_unorm
+  elsif dt == 5.to_u8
+    return dxgi_r8g8b8a8_uint
+  elsif dt == 6.to_u8
+    return dxgi_r16g16_sint
+  elsif dt == 7.to_u8
+    return dxgi_r16g16b16a16_sint
+  elsif dt == 8.to_u8
+    return dxgi_r8g8b8a8_unorm
+  elsif dt == 9.to_u8
+    return dxgi_r16g16_snorm
+  elsif dt == 10.to_u8
+    return dxgi_r16g16b16a16_snorm
+  elsif dt == 11.to_u8
+    return dxgi_r16g16_unorm
+  elsif dt == 12.to_u8
+    return dxgi_r16g16b16a16_unorm
+  elsif dt == 15.to_u8
+    return dxgi_r16g16_float
+  elsif dt == 16.to_u8
+    return dxgi_r16g16b16a16_float
+  end
+  return dxgi_r32g32b32a32_float
+end
+
+def d3d9_argb_to_float4(color: U32, out_rgba: Ptr[F32]) -> Void
+  a: F32 = ((color >> 24) & 0xFF).to_f32 / 255.0.to_f32
+  r: F32 = ((color >> 16) & 0xFF).to_f32 / 255.0.to_f32
+  g: F32 = ((color >> 8) & 0xFF).to_f32 / 255.0.to_f32
+  b: F32 = (color & 0xFF).to_f32 / 255.0.to_f32
+  out_rgba[0] = r
+  out_rgba[1] = g
+  out_rgba[2] = b
+  out_rgba[3] = a
+end
+
+def d3d9_matrix_mul(a: Ptr[F32], b: Ptr[F32], out_m: Ptr[F32]) -> Void
+  r: Usize = 0
+  while r < 4.to_usize
+    c: Usize = 0
+    while c < 4.to_usize
+      r4: Usize = r * 4
+      out_m[r4 + c] = a[r4 + 0] * b[0 + c] + a[r4 + 1] * b[4 + c] + a[r4 + 2] * b[8 + c] + a[r4 + 3] * b[12 + c]
+      c = c + 1
+    end
+    r = r + 1
+  end
+end
+
+def d3d9_matrix_transpose(a: Ptr[F32], out_m: Ptr[F32]) -> Void
+  r: Usize = 0
+  while r < 4.to_usize
+    c: Usize = 0
+    while c < 4.to_usize
+      out_m[r * 4 + c] = a[c * 4 + r]
+      c = c + 1
+    end
+    r = r + 1
+  end
+end
+
+# Packs fixed-function FvfKey bits: bit0=is_rhw, bit1=has_diffuse, bit2=has_tex1, bit3=has_texture_bound.
+def d3d9_fvf_decode_key(fvf: U32, texture_bound: Bool) -> U32
+  pos: U32 = fvf & d3dfvf_position_mask
+  tex_count: U32 = (fvf & d3dfvf_texcount_mask) >> 8
+  bits: U32 = 0
+  if pos == d3dfvf_xyzrhw
+    bits = bits | 1
+  end
+  if (fvf & d3dfvf_diffuse) != 0
+    bits = bits | 2
+  end
+  if tex_count >= 1
+    bits = bits | 4
+    if texture_bound
+      bits = bits | 8
+    end
+  end
+  return bits
+end
+
+# Builds fixed-function resolved input elements from an FVF bitmask into out_elems (capacity >= 8).
+def d3d9_fvf_build_elements(fvf: U32, out_elems: Ptr[D3d9FvfElement]) -> U32
+  count: U32 = 0
+  offset: U32 = 0
+  pos: U32 = fvf & d3dfvf_position_mask
+  if pos == d3dfvf_xyzrhw or pos == d3dfvf_xyzw
+    out_elems[count.to_usize] = D3d9FvfElement.new(0, dxgi_r32g32b32a32_float, offset)
+    count = count + 1
+    offset = offset + 16
+  elsif pos == d3dfvf_xyz or pos == 0
+    out_elems[count.to_usize] = D3d9FvfElement.new(0, dxgi_r32g32b32_float, offset)
+    count = count + 1
+    offset = offset + 12
+  elsif pos == d3dfvf_xyzb1
+    out_elems[count.to_usize] = D3d9FvfElement.new(0, dxgi_r32g32b32_float, offset)
+    count = count + 1
+    offset = offset + 16
+  end
+
+  if (fvf & d3dfvf_normal) != 0
+    offset = offset + 12
+  end
+  if (fvf & d3dfvf_psize) != 0
+    offset = offset + 4
+  end
+  if (fvf & d3dfvf_diffuse) != 0
+    out_elems[count.to_usize] = D3d9FvfElement.new(1, dxgi_b8g8r8a8_unorm, offset)
+    count = count + 1
+    offset = offset + 4
+  end
+  if (fvf & d3dfvf_specular) != 0
+    offset = offset + 4
+  end
+  tex_count: U32 = (fvf & d3dfvf_texcount_mask) >> 8
+  if tex_count >= 1
+    out_elems[count.to_usize] = D3d9FvfElement.new(2, dxgi_r32g32_float, offset)
+    count = count + 1
+  end
+  return count
+end

@@ -1,0 +1,158 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright (c) 2026 buntatoes
+#
+# Native H D3D12 Root Signature (RTS0 v1.0 / v1.1) binary header codec,
+# DXBC container wrapper, shader visibility -> Vulkan stage flags, and
+# descriptor binding slot mapper.
+
+const rts0_fourcc_le: U32 = 0x30535452 # "RTS0"
+const dxbc_magic_le: U32 = 0x43425844  # "DXBC"
+
+# Vulkan shader stage flag bits matching src/vk/types.zig
+const vk_stage_vertex: U32 = 0x00000001
+const vk_stage_fragment: U32 = 0x00000010
+const vk_stage_compute: U32 = 0x00000020
+const vk_stage_all_graphics: U32 = 0x0000001F
+
+# Bitters IR BindingBase offsets matching src/shader/ir.zig
+const bind_base_cbuffer: U32 = 0
+const bind_base_srv: U32 = 16
+const bind_base_sampler: U32 = 144
+const bind_base_uav: U32 = 160
+const bind_fragment_offset: U32 = 256
+
+# D3D12_SHADER_VISIBILITY values
+const vis_all: U32 = 0
+const vis_vertex: U32 = 1
+const vis_pixel: U32 = 5
+
+# D3D12_DESCRIPTOR_RANGE_TYPE values
+const range_srv: U32 = 0
+const range_uav: U32 = 1
+const range_cbv: U32 = 2
+const range_sampler: U32 = 3
+
+# VkDescriptorType numeric values matching src/vk/types.zig
+const vk_desc_sampler: U32 = 0
+const vk_desc_sampled_image: U32 = 2
+const vk_desc_uniform_buffer: U32 = 6
+const vk_desc_storage_buffer: U32 = 7
+
+@[repr(C)]
+struct Rts0Header
+  valid: Bool
+  pad0: U8
+  pad1: U16
+  version: U32
+  num_params: U32
+  params_offset: U32
+  num_samplers: U32
+  samplers_offset: U32
+  flags: U32
+end
+
+@[nogc]
+def rts0_read_u32_le(ptr: Ptr[U8], off: Usize) -> U32
+  ptr[off].to_u32 | (ptr[off + 1].to_u32 << 8) | (ptr[off + 2].to_u32 << 16) | (ptr[off + 3].to_u32 << 24)
+end
+
+@[nogc]
+def rts0_write_u32_le(ptr: Ptr[U8], off: Usize, v: U32) -> Void
+  ptr[off + 0] = (v & 255.to_u32).to_u8
+  ptr[off + 1] = ((v >> 8) & 255.to_u32).to_u8
+  ptr[off + 2] = ((v >> 16) & 255.to_u32).to_u8
+  ptr[off + 3] = ((v >> 24) & 255.to_u32).to_u8
+end
+
+@[nogc]
+def rts0_write_dxbc_wrapper(out_ptr: Ptr[U8], rts0_ptr: Ptr[U8]?, rts0_len: Usize) -> U32
+  chunk_off: U32 = 36
+  total_size: U32 = chunk_off + 8 + rts0_len.to_u32
+  i: Usize = 0
+  while i < 44
+    out_ptr[i] = 0
+    i += 1
+  end
+  rts0_write_u32_le(out_ptr, 0, dxbc_magic_le)
+  rts0_write_u32_le(out_ptr, 20, 1)
+  rts0_write_u32_le(out_ptr, 24, total_size)
+  rts0_write_u32_le(out_ptr, 28, 1)
+  rts0_write_u32_le(out_ptr, 32, chunk_off)
+  rts0_write_u32_le(out_ptr, 36, rts0_fourcc_le)
+  rts0_write_u32_le(out_ptr, 40, rts0_len.to_u32)
+  if rts0_ptr != nil
+    k: Usize = 0
+    while k < rts0_len
+      out_ptr[44 + k] = rts0_ptr[k]
+      k += 1
+    end
+  end
+  total_size
+end
+
+@[nogc]
+def rts0_parse_header(payload: Ptr[U8]?, len: Usize) -> Rts0Header
+  if payload == nil or len < 24
+    return Rts0Header.new(false, 0, 0, 0, 0, 0, 0, 0, 0)
+  end
+  ver = rts0_read_u32_le(payload, 0)
+  if ver != 1 and ver != 2
+    return Rts0Header.new(false, 0, 0, ver, 0, 0, 0, 0, 0)
+  end
+  num_params = rts0_read_u32_le(payload, 4)
+  params_off = rts0_read_u32_le(payload, 8)
+  num_samplers = rts0_read_u32_le(payload, 12)
+  samplers_off = rts0_read_u32_le(payload, 16)
+  flags = rts0_read_u32_le(payload, 20)
+
+  if num_params > 0 and (params_off.to_u64 + num_params.to_u64 * 12) > len.to_u64
+    return Rts0Header.new(false, 0, 0, ver, num_params, params_off, num_samplers, samplers_off, flags)
+  end
+  if num_samplers > 0 and (samplers_off.to_u64 + num_samplers.to_u64 * 52) > len.to_u64
+    return Rts0Header.new(false, 0, 0, ver, num_params, params_off, num_samplers, samplers_off, flags)
+  end
+  Rts0Header.new(true, 0, 0, ver, num_params, params_off, num_samplers, samplers_off, flags)
+end
+
+@[nogc]
+def rts0_visibility_to_vk_stages(vis: U32) -> U32
+  if vis == vis_vertex
+    return vk_stage_vertex
+  elsif vis == vis_pixel
+    return vk_stage_fragment
+  end
+  vk_stage_all_graphics | vk_stage_compute
+end
+
+@[nogc]
+def rts0_binding_base_for(vis: U32, range_type: U32, reg: U32) -> U32
+  stage_off: U32 = 0
+  if vis == vis_pixel
+    stage_off = bind_fragment_offset
+  end
+  base: U32 = 0
+  if range_type == range_cbv
+    base = bind_base_cbuffer
+  elsif range_type == range_srv
+    base = bind_base_srv
+  elsif range_type == range_sampler
+    base = bind_base_sampler
+  elsif range_type == range_uav
+    base = bind_base_uav
+  end
+  stage_off + base + reg
+end
+
+@[nogc]
+def rts0_range_type_to_vk_desc(range_type: U32) -> U32
+  if range_type == range_cbv
+    return vk_desc_uniform_buffer
+  elsif range_type == range_srv
+    return vk_desc_sampled_image
+  elsif range_type == range_sampler
+    return vk_desc_sampler
+  elsif range_type == range_uav
+    return vk_desc_storage_buffer
+  end
+  vk_desc_uniform_buffer
+end

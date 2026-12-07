@@ -1,0 +1,357 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright (c) 2026 buntatoes
+#
+# Native H DXGI <-> Vulkan format mapping, typed UAV capability table,
+# BC1-BC7 block geometry, surface pitch/row layout math, sRGB/stencil
+# classification, and depth-stencil fallback format resolution.
+
+@[repr(C)]
+struct SurfaceLayout
+  row_pitch: Usize
+  row_count: Usize
+  block_dim: U32
+end
+
+# Canonical VkFormat numeric constants matching src/vk/types.zig
+const vk_fmt_undefined: U32 = 0
+const vk_fmt_r5g6b5_unorm_pack16: U32 = 4
+const vk_fmt_a1r5g5b5_unorm_pack16: U32 = 8
+const vk_fmt_r8_unorm: U32 = 9
+const vk_fmt_r8_snorm: U32 = 10
+const vk_fmt_r8_uint: U32 = 13
+const vk_fmt_r8_sint: U32 = 14
+const vk_fmt_r8g8_unorm: U32 = 16
+const vk_fmt_r8g8_snorm: U32 = 17
+const vk_fmt_r8g8_uint: U32 = 20
+const vk_fmt_r8g8_sint: U32 = 21
+const vk_fmt_r8g8b8a8_unorm: U32 = 37
+const vk_fmt_r8g8b8a8_snorm: U32 = 38
+const vk_fmt_r8g8b8a8_uint: U32 = 41
+const vk_fmt_r8g8b8a8_sint: U32 = 42
+const vk_fmt_r8g8b8a8_srgb: U32 = 43
+const vk_fmt_b8g8r8a8_unorm: U32 = 44
+const vk_fmt_b8g8r8a8_srgb: U32 = 50
+const vk_fmt_a2b10g10r10_unorm_pack32: U32 = 64
+const vk_fmt_a2b10g10r10_uint_pack32: U32 = 68
+const vk_fmt_r16_unorm: U32 = 70
+const vk_fmt_r16_snorm: U32 = 71
+const vk_fmt_r16_uint: U32 = 74
+const vk_fmt_r16_sint: U32 = 75
+const vk_fmt_r16_sfloat: U32 = 76
+const vk_fmt_r16g16_unorm: U32 = 77
+const vk_fmt_r16g16_snorm: U32 = 78
+const vk_fmt_r16g16_uint: U32 = 81
+const vk_fmt_r16g16_sint: U32 = 82
+const vk_fmt_r16g16_sfloat: U32 = 83
+const vk_fmt_r16g16b16a16_unorm: U32 = 91
+const vk_fmt_r16g16b16a16_snorm: U32 = 92
+const vk_fmt_r16g16b16a16_uint: U32 = 95
+const vk_fmt_r16g16b16a16_sint: U32 = 96
+const vk_fmt_r16g16b16a16_sfloat: U32 = 97
+const vk_fmt_r32_uint: U32 = 98
+const vk_fmt_r32_sint: U32 = 99
+const vk_fmt_r32_sfloat: U32 = 100
+const vk_fmt_r32g32_uint: U32 = 101
+const vk_fmt_r32g32_sint: U32 = 102
+const vk_fmt_r32g32_sfloat: U32 = 103
+const vk_fmt_r32g32b32_uint: U32 = 104
+const vk_fmt_r32g32b32_sint: U32 = 105
+const vk_fmt_r32g32b32_sfloat: U32 = 106
+const vk_fmt_r32g32b32a32_uint: U32 = 107
+const vk_fmt_r32g32b32a32_sint: U32 = 108
+const vk_fmt_r32g32b32a32_sfloat: U32 = 109
+const vk_fmt_b10g11r11_ufloat_pack32: U32 = 122
+const vk_fmt_e5b9g9r9_ufloat_pack32: U32 = 123
+const vk_fmt_d16_unorm: U32 = 124
+const vk_fmt_d32_sfloat: U32 = 126
+const vk_fmt_d24_unorm_s8_uint: U32 = 129
+const vk_fmt_d32_sfloat_s8_uint: U32 = 130
+const vk_fmt_bc1_rgba_unorm_block: U32 = 133
+const vk_fmt_bc1_rgba_srgb_block: U32 = 134
+const vk_fmt_bc2_unorm_block: U32 = 135
+const vk_fmt_bc2_srgb_block: U32 = 136
+const vk_fmt_bc3_unorm_block: U32 = 137
+const vk_fmt_bc3_srgb_block: U32 = 138
+const vk_fmt_bc4_unorm_block: U32 = 139
+const vk_fmt_bc4_snorm_block: U32 = 140
+const vk_fmt_bc5_unorm_block: U32 = 141
+const vk_fmt_bc5_snorm_block: U32 = 142
+const vk_fmt_bc6h_ufloat_block: U32 = 143
+const vk_fmt_bc6h_sfloat_block: U32 = 144
+const vk_fmt_bc7_unorm_block: U32 = 145
+const vk_fmt_bc7_srgb_block: U32 = 146
+
+@[nogc]
+def dxgi_to_vk_format(fmt: U32) -> U32
+  if fmt == 1 or fmt == 2
+    return vk_fmt_r32g32b32a32_sfloat
+  elsif fmt == 3
+    return vk_fmt_r32g32b32a32_uint
+  elsif fmt == 4
+    return vk_fmt_r32g32b32a32_sint
+  elsif fmt == 5 or fmt == 6
+    return vk_fmt_r32g32b32_sfloat
+  elsif fmt == 7
+    return vk_fmt_r32g32b32_uint
+  elsif fmt == 8
+    return vk_fmt_r32g32b32_sint
+  elsif fmt == 9 or fmt == 10
+    return vk_fmt_r16g16b16a16_sfloat
+  elsif fmt == 11
+    return vk_fmt_r16g16b16a16_unorm
+  elsif fmt == 12
+    return vk_fmt_r16g16b16a16_uint
+  elsif fmt == 13
+    return vk_fmt_r16g16b16a16_snorm
+  elsif fmt == 14
+    return vk_fmt_r16g16b16a16_sint
+  elsif fmt == 15 or fmt == 16
+    return vk_fmt_r32g32_sfloat
+  elsif fmt == 17
+    return vk_fmt_r32g32_uint
+  elsif fmt == 18
+    return vk_fmt_r32g32_sint
+  elsif fmt == 19 or fmt == 20 or fmt == 21 or fmt == 22
+    return vk_fmt_d32_sfloat_s8_uint
+  elsif fmt == 23 or fmt == 24
+    return vk_fmt_a2b10g10r10_unorm_pack32
+  elsif fmt == 25
+    return vk_fmt_a2b10g10r10_uint_pack32
+  elsif fmt == 26
+    return vk_fmt_b10g11r11_ufloat_pack32
+  elsif fmt == 27 or fmt == 28
+    return vk_fmt_r8g8b8a8_unorm
+  elsif fmt == 29
+    return vk_fmt_r8g8b8a8_srgb
+  elsif fmt == 30
+    return vk_fmt_r8g8b8a8_uint
+  elsif fmt == 31
+    return vk_fmt_r8g8b8a8_snorm
+  elsif fmt == 32
+    return vk_fmt_r8g8b8a8_sint
+  elsif fmt == 33 or fmt == 34
+    return vk_fmt_r16g16_sfloat
+  elsif fmt == 35
+    return vk_fmt_r16g16_unorm
+  elsif fmt == 36
+    return vk_fmt_r16g16_uint
+  elsif fmt == 37
+    return vk_fmt_r16g16_snorm
+  elsif fmt == 38
+    return vk_fmt_r16g16_sint
+  elsif fmt == 39 or fmt == 41
+    return vk_fmt_r32_sfloat
+  elsif fmt == 40
+    return vk_fmt_d32_sfloat
+  elsif fmt == 42
+    return vk_fmt_r32_uint
+  elsif fmt == 43
+    return vk_fmt_r32_sint
+  elsif fmt == 44 or fmt == 45 or fmt == 46 or fmt == 47
+    return vk_fmt_d24_unorm_s8_uint
+  elsif fmt == 48 or fmt == 49
+    return vk_fmt_r8g8_unorm
+  elsif fmt == 50
+    return vk_fmt_r8g8_uint
+  elsif fmt == 51
+    return vk_fmt_r8g8_snorm
+  elsif fmt == 52
+    return vk_fmt_r8g8_sint
+  elsif fmt == 53 or fmt == 54
+    return vk_fmt_r16_sfloat
+  elsif fmt == 55
+    return vk_fmt_d16_unorm
+  elsif fmt == 56
+    return vk_fmt_r16_unorm
+  elsif fmt == 57
+    return vk_fmt_r16_uint
+  elsif fmt == 58
+    return vk_fmt_r16_snorm
+  elsif fmt == 59
+    return vk_fmt_r16_sint
+  elsif fmt == 60 or fmt == 61 or fmt == 65
+    return vk_fmt_r8_unorm
+  elsif fmt == 62
+    return vk_fmt_r8_uint
+  elsif fmt == 63
+    return vk_fmt_r8_snorm
+  elsif fmt == 64
+    return vk_fmt_r8_sint
+  elsif fmt == 67
+    return vk_fmt_e5b9g9r9_ufloat_pack32
+  elsif fmt == 70 or fmt == 71
+    return vk_fmt_bc1_rgba_unorm_block
+  elsif fmt == 72
+    return vk_fmt_bc1_rgba_srgb_block
+  elsif fmt == 73 or fmt == 74
+    return vk_fmt_bc2_unorm_block
+  elsif fmt == 75
+    return vk_fmt_bc2_srgb_block
+  elsif fmt == 76 or fmt == 77
+    return vk_fmt_bc3_unorm_block
+  elsif fmt == 78
+    return vk_fmt_bc3_srgb_block
+  elsif fmt == 79 or fmt == 80
+    return vk_fmt_bc4_unorm_block
+  elsif fmt == 81
+    return vk_fmt_bc4_snorm_block
+  elsif fmt == 82 or fmt == 83
+    return vk_fmt_bc5_unorm_block
+  elsif fmt == 84
+    return vk_fmt_bc5_snorm_block
+  elsif fmt == 85
+    return vk_fmt_r5g6b5_unorm_pack16
+  elsif fmt == 86
+    return vk_fmt_a1r5g5b5_unorm_pack16
+  elsif fmt == 87 or fmt == 88 or fmt == 90
+    return vk_fmt_b8g8r8a8_unorm
+  elsif fmt == 91
+    return vk_fmt_b8g8r8a8_srgb
+  elsif fmt == 94 or fmt == 95
+    return vk_fmt_bc6h_ufloat_block
+  elsif fmt == 96
+    return vk_fmt_bc6h_sfloat_block
+  elsif fmt == 97 or fmt == 98
+    return vk_fmt_bc7_unorm_block
+  elsif fmt == 99
+    return vk_fmt_bc7_srgb_block
+  end
+  vk_fmt_undefined
+end
+
+@[nogc]
+def dxgi_supports_typed_uav(fmt: U32) -> Bool
+  if fmt >= 1 and fmt <= 4
+    return true
+  elsif fmt >= 9 and fmt <= 18
+    return true
+  elsif fmt >= 23 and fmt <= 28
+    return true
+  elsif fmt >= 30 and fmt <= 39
+    return true
+  elsif fmt >= 41 and fmt <= 43
+    return true
+  elsif fmt >= 48 and fmt <= 54
+    return true
+  elsif fmt >= 56 and fmt <= 65
+    return true
+  elsif fmt == 87 or fmt == 90
+    return true
+  end
+  false
+end
+
+@[nogc]
+def dxgi_format_block_bytes(fmt: U32) -> U32
+  if (fmt >= 70 and fmt <= 72) or (fmt >= 79 and fmt <= 81)
+    return 8
+  elsif (fmt >= 73 and fmt <= 78) or (fmt >= 82 and fmt <= 84) or (fmt >= 94 and fmt <= 99)
+    return 16
+  end
+  0
+end
+
+@[nogc]
+def dxgi_format_bytes_per_pixel(fmt: U32) -> U32
+  if fmt >= 1 and fmt <= 4
+    return 16
+  elsif fmt >= 5 and fmt <= 8
+    return 12
+  elsif fmt >= 9 and fmt <= 22
+    return 8
+  elsif (fmt >= 48 and fmt <= 59) or fmt == 85 or fmt == 86
+    return 2
+  elsif fmt >= 60 and fmt <= 65
+    return 1
+  end
+  4
+end
+
+@[nogc]
+def dxgi_format_row_pitch_and_rows(fmt: U32, width: U32, height: U32) -> SurfaceLayout
+  w = width
+  if w < 1
+    w = 1
+  end
+  h = height
+  if h < 1
+    h = 1
+  end
+  blk = dxgi_format_block_bytes(fmt)
+  if blk > 0
+    bw = ((w + 3) / 4).to_usize
+    if bw < 1
+      bw = 1
+    end
+    bh = ((h + 3) / 4).to_usize
+    if bh < 1
+      bh = 1
+    end
+    return SurfaceLayout.new(bw * blk.to_usize, bh, 4)
+  end
+  bpp = dxgi_format_bytes_per_pixel(fmt).to_usize
+  SurfaceLayout.new(w.to_usize * bpp, h.to_usize, 1)
+end
+
+@[nogc]
+def dxgi_is_stencil_format(fmt: U32) -> Bool
+  (fmt >= 19 and fmt <= 22) or (fmt >= 44 and fmt <= 47)
+end
+
+@[nogc]
+def vk_is_srgb_format(vk_fmt: U32) -> Bool
+  (vk_fmt == vk_fmt_r8g8b8a8_srgb or vk_fmt == vk_fmt_b8g8r8a8_srgb or vk_fmt == vk_fmt_bc1_rgba_srgb_block or vk_fmt == vk_fmt_bc2_srgb_block or vk_fmt == vk_fmt_bc3_srgb_block or vk_fmt == vk_fmt_bc7_srgb_block)
+end
+
+@[nogc]
+def vk_canonical_copy_format(vk_fmt: U32) -> U32
+  if vk_fmt == vk_fmt_r8g8b8a8_srgb
+    return vk_fmt_r8g8b8a8_unorm
+  elsif vk_fmt == vk_fmt_b8g8r8a8_srgb
+    return vk_fmt_b8g8r8a8_unorm
+  elsif vk_fmt == vk_fmt_bc1_rgba_srgb_block
+    return vk_fmt_bc1_rgba_unorm_block
+  elsif vk_fmt == vk_fmt_bc2_srgb_block
+    return vk_fmt_bc2_unorm_block
+  elsif vk_fmt == vk_fmt_bc3_srgb_block
+    return vk_fmt_bc3_unorm_block
+  elsif vk_fmt == vk_fmt_bc4_snorm_block
+    return vk_fmt_bc4_unorm_block
+  elsif vk_fmt == vk_fmt_bc5_snorm_block
+    return vk_fmt_bc5_unorm_block
+  elsif vk_fmt == vk_fmt_bc6h_sfloat_block
+    return vk_fmt_bc6h_ufloat_block
+  elsif vk_fmt == vk_fmt_bc7_srgb_block
+    return vk_fmt_bc7_unorm_block
+  end
+  vk_fmt
+end
+
+@[nogc]
+def vk_formats_copy_compatible(a: U32, b: U32) -> Bool
+  if a == vk_fmt_undefined or b == vk_fmt_undefined
+    return false
+  end
+  vk_canonical_copy_format(a) == vk_canonical_copy_format(b)
+end
+
+@[nogc]
+def vk_resolve_depth_format(requested: U32, d24_features: U32, d32s8_features: U32, want_stencil: Bool) -> U32
+  ds_bit: U32 = 0x00000200
+  if want_stencil
+    if requested == vk_fmt_d24_unorm_s8_uint and (d24_features & ds_bit) != 0
+      return vk_fmt_d24_unorm_s8_uint
+    end
+    if (d32s8_features & ds_bit) != 0
+      return vk_fmt_d32_sfloat_s8_uint
+    end
+    if (d24_features & ds_bit) != 0
+      return vk_fmt_d24_unorm_s8_uint
+    end
+    return vk_fmt_d32_sfloat_s8_uint
+  end
+  if requested == vk_fmt_d16_unorm or requested == vk_fmt_r16_unorm or requested == vk_fmt_r16_sfloat
+    return vk_fmt_d16_unorm
+  end
+  vk_fmt_d32_sfloat
+end

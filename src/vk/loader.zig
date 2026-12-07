@@ -8,6 +8,7 @@ const std = @import("std");
 const builtin = @import("builtin");
 const vk = @import("types.zig");
 const abi = @import("../com/abi.zig");
+const sc_h = @import("swapchain_core_h");
 
 // Vulkan uses Win64 calling convention across the PE boundary — screw up vk_cc once and XMM6..XMM15 will quietly beat your stack frame like a rented piñata full of bees.
 pub const vk_cc = abi.win_cc;
@@ -549,34 +550,10 @@ pub const Loader = struct {
     }
 };
 
-/// Selects the optimal present mode for a given DXGI SyncInterval.
-/// SyncInterval == 0 prefers IMMEDIATE (when tearing allowed), then MAILBOX,
-/// then FIFO_LATEST_READY_EXT, then IMMEDIATE, then FIFO.
-/// SyncInterval >= 1 selects FIFO_LATEST_READY_EXT (if advertised for low-latency VRR/vsync)
-/// or FIFO (standard vsync).
+/// Selects the optimal present mode for a given DXGI SyncInterval via native H (`swapchain_core.hln`).
 pub fn choosePresentMode(available: []const vk.PresentModeKHR, sync_interval: u32, allow_tearing: bool) vk.PresentModeKHR {
-    if (sync_interval >= 1) {
-        for (available) |m| {
-            if (m == .fifo_latest_ready_ext) return .fifo_latest_ready_ext;
-        }
-        return .fifo_khr;
-    }
-
-    if (allow_tearing) {
-        for (available) |m| {
-            if (m == .immediate_khr) return .immediate_khr;
-        }
-    }
-    for (available) |m| {
-        if (m == .mailbox_khr) return .mailbox_khr;
-    }
-    for (available) |m| {
-        if (m == .fifo_latest_ready_ext) return .fifo_latest_ready_ext;
-    }
-    for (available) |m| {
-        if (m == .immediate_khr) return .immediate_khr;
-    }
-    return .fifo_khr;
+    const ptr: [*c]u32 = if (available.len == 0) null else @ptrCast(@constCast(available.ptr));
+    return @enumFromInt(sc_h.F_swapchain_choose_present_mode(ptr, available.len, sync_interval, allow_tearing));
 }
 
 test "Vulkan 1.3 baseline + 1.4 fast-path FeatureProfile and present mode negotiation" {

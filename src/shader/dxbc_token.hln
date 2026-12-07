@@ -1,0 +1,535 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright (c) 2026 buntatoes
+#
+# DXBC Shader Model 4.0/5.0 signature element parser, RDEF header parser,
+# and operand/relative-index token stream decoder in freestanding H.
+
+const dxbc_tok_ok: U32 = 0
+const dxbc_tok_eof: U32 = 1
+const dxbc_tok_unsupported: U32 = 2
+const dxbc_tok_invalid_sig: U32 = 3
+const dxbc_tok_invalid_str: U32 = 4
+
+const op_type_immediate32: U32 = 4
+const op_type_immediate64: U32 = 5
+
+const sel_mask: U32 = 0
+const sel_swizzle: U32 = 1
+const sel_select1: U32 = 2
+
+const comp_one: U32 = 1
+const comp_four: U32 = 2
+
+const idx_imm32: U32 = 0
+const idx_imm64: U32 = 1
+const idx_rel: U32 = 2
+const idx_imm32_rel: U32 = 3
+const idx_imm64_rel: U32 = 4
+
+@[repr(C)]
+struct DxbcSigElemRaw
+  status: U32
+  name_offset: U32
+  name_len: U32
+  semantic_index: U32
+  system_value_type: U32
+  component_type: U32
+  register_idx: U32
+  mask: U8
+  read_write_mask: U8
+  stream: U32
+  min_precision: U32
+end
+
+@[repr(C)]
+struct DxbcRdefRaw
+  status: U32
+  cbuffer_count: U32
+  cbuffer_offset: U32
+  resource_binding_count: U32
+  resource_binding_offset: U32
+  target_version: U32
+  flags: U32
+  creator_offset: U32
+  creator_len: U32
+end
+
+@[repr(C)]
+struct DxbcRelIdxRaw
+  present: Bool
+  operand_type: U32
+  reg: U32
+  sub_index: U32
+  component: U8
+end
+
+@[repr(C)]
+struct DxbcOperandRaw
+  status: U32
+  next_cursor: Usize
+  diag_operand_type: U32
+  diag_index_repr: U32
+  diag_num_components: U32
+  operand_type: U32
+  num_components: U32
+  selection_mode: U32
+  write_mask: U8
+  swizzle0: U8
+  swizzle1: U8
+  swizzle2: U8
+  swizzle3: U8
+  index_dim: U8
+  idx0: U32
+  idx1: U32
+  idx2: U32
+  rel0: DxbcRelIdxRaw
+  rel1: DxbcRelIdxRaw
+  rel2: DxbcRelIdxRaw
+  imm0: U32
+  imm1: U32
+  imm2: U32
+  imm3: U32
+  neg: Bool
+  abs_mod: Bool
+end
+
+def read_u32_le(data: Ptr[U8], off: Usize) -> U32
+  b0: U32 = data[off + 0].to_u32
+  b1: U32 = data[off + 1].to_u32
+  b2: U32 = data[off + 2].to_u32
+  b3: U32 = data[off + 3].to_u32
+  return b0 | (b1 << 8) | (b2 << 16) | (b3 << 24)
+end
+
+def read_dword(data: Ptr[U8], dword_idx: Usize) -> U32
+  return read_u32_le(data, dword_idx * 4)
+end
+
+def find_cstr_len(data: Ptr[U8], data_len: Usize, offset: U32) -> Usize
+  off: Usize = offset.to_usize
+  if off >= data_len
+    return 0xFFFFFFFF.to_usize
+  end
+  i: Usize = off
+  while i < data_len
+    if data[i] == 0.to_u8
+      return i - off
+    end
+    i = i + 1
+  end
+  return 0xFFFFFFFF.to_usize
+end
+
+# Validates a signature chunk header and returns element count, or 0xFFFFFFFF on error.
+# kind: 0 = ISGN/OSGN (24B), 1 = OSG5 (28B), 2 = ISG1/OSG1 (32B).
+def dxbc_sig_validate_header(data: Ptr[U8], data_len: Usize, kind: U32) -> U32
+  if data_len < 8.to_usize
+    return 0xFFFFFFFF
+  end
+  elem_size: U64 = 24
+  if kind == 2
+    elem_size = 32
+  elsif kind == 1
+    elem_size = 28
+  end
+  elem_count: U32 = read_u32_le(data, 0)
+  table_bytes: U64 = elem_count.to_u64 * elem_size
+  if table_bytes > data_len.to_u64 or (8 + table_bytes) > data_len.to_u64
+    return 0xFFFFFFFF
+  end
+  return elem_count
+end
+
+def dxbc_sig_parse_element(data: Ptr[U8], data_len: Usize, kind: U32, index: U32) -> DxbcSigElemRaw
+  elem_size: Usize = 24
+  if kind == 2
+    elem_size = 32
+  elsif kind == 1
+    elem_size = 28
+  end
+  base: Usize = 8 + index.to_usize * elem_size
+  if base + elem_size > data_len
+    return DxbcSigElemRaw.new(dxbc_tok_invalid_sig, 0, 0, 0, 0, 0, 0, 0.to_u8, 0.to_u8, 0, 0)
+  end
+  stream: U32 = 0
+  name_off: U32 = 0
+  sem_idx: U32 = 0
+  sv_raw: U32 = 0
+  comp_raw: U32 = 0
+  reg: U32 = 0
+  masks: U32 = 0
+  min_prec: U32 = 0
+  if kind == 1 or kind == 2
+    stream = read_u32_le(data, base + 0)
+    name_off = read_u32_le(data, base + 4)
+    sem_idx = read_u32_le(data, base + 8)
+    sv_raw = read_u32_le(data, base + 12)
+    comp_raw = read_u32_le(data, base + 16)
+    reg = read_u32_le(data, base + 20)
+    masks = read_u32_le(data, base + 24)
+    if kind == 2
+      min_prec = read_u32_le(data, base + 28)
+    end
+  else
+    name_off = read_u32_le(data, base + 0)
+    sem_idx = read_u32_le(data, base + 4)
+    sv_raw = read_u32_le(data, base + 8)
+    comp_raw = read_u32_le(data, base + 12)
+    reg = read_u32_le(data, base + 16)
+    masks = read_u32_le(data, base + 20)
+  end
+  nlen: Usize = find_cstr_len(data, data_len, name_off)
+  if nlen == 0xFFFFFFFF.to_usize
+    return DxbcSigElemRaw.new(dxbc_tok_invalid_str, 0, 0, 0, 0, 0, 0, 0.to_u8, 0.to_u8, 0, 0)
+  end
+  return DxbcSigElemRaw.new(
+    dxbc_tok_ok,
+    name_off,
+    nlen.to_u32,
+    sem_idx,
+    sv_raw,
+    comp_raw,
+    reg,
+    (masks & 0x0F).to_u8,
+    ((masks >> 8) & 0x0F).to_u8,
+    stream,
+    min_prec,
+  )
+end
+
+def dxbc_parse_rdef_header(data: Ptr[U8], data_len: Usize) -> DxbcRdefRaw
+  if data_len < 28.to_usize
+    return DxbcRdefRaw.new(dxbc_tok_invalid_sig, 0, 0, 0, 0, 0, 0, 0, 0)
+  end
+  creator_off: U32 = read_u32_le(data, 24)
+  clen: Usize = find_cstr_len(data, data_len, creator_off)
+  if clen == 0xFFFFFFFF.to_usize
+    return DxbcRdefRaw.new(dxbc_tok_invalid_str, 0, 0, 0, 0, 0, 0, 0, 0)
+  end
+  return DxbcRdefRaw.new(
+    dxbc_tok_ok,
+    read_u32_le(data, 0),
+    read_u32_le(data, 4),
+    read_u32_le(data, 8),
+    read_u32_le(data, 12),
+    read_u32_le(data, 16),
+    read_u32_le(data, 20),
+    creator_off,
+    clen.to_u32,
+  )
+end
+
+def empty_rel() -> DxbcRelIdxRaw
+  return DxbcRelIdxRaw.new(false, 0, 0, 0, 0.to_u8)
+end
+
+def token_index_repr(tok: U32, dim: U32) -> U32
+  if dim == 0
+    return (tok >> 22) & 7
+  elsif dim == 1
+    return (tok >> 25) & 7
+  elsif dim == 2
+    return (tok >> 28) & 7
+  end
+  return idx_imm32
+end
+
+def token_swizzle_lane(sel_mode: U32, comp_sel: U32, lane: U32) -> U8
+  if sel_mode == sel_swizzle
+    return ((comp_sel >> (lane * 2)) & 3).to_u8
+  elsif sel_mode == sel_select1
+    return (comp_sel & 3).to_u8
+  end
+  return lane.to_u8
+end
+
+@[repr(C)]
+struct RelDecodeResult
+  status: U32
+  next_cursor: Usize
+  diag_op_type: U32
+  diag_idx_repr: U32
+  diag_num_comp: U32
+  rel: DxbcRelIdxRaw
+end
+
+def decode_rel_index_internal(data: Ptr[U8], cursor_in: Usize, end_dword: Usize) -> RelDecodeResult
+  cursor: Usize = cursor_in
+  if cursor >= end_dword
+    return RelDecodeResult.new(dxbc_tok_eof, cursor, 0, 0, 0, empty_rel())
+  end
+  sub_tok: U32 = read_dword(data, cursor)
+  cursor = cursor + 1
+
+  ext: Bool = (sub_tok >> 31) != 0
+  while ext
+    if cursor >= end_dword
+      return RelDecodeResult.new(dxbc_tok_eof, cursor, 0, 0, 0, empty_rel())
+    end
+    ext_tok: U32 = read_dword(data, cursor)
+    cursor = cursor + 1
+    ext = (ext_tok >> 31) != 0
+  end
+
+  num_comp: U32 = sub_tok & 3
+  sel_mode: U32 = (sub_tok >> 2) & 3
+  comp_sel: U32 = (sub_tok >> 4) & 0xFF
+  op_type: U32 = (sub_tok >> 12) & 0xFF
+  idx_dim: U32 = (sub_tok >> 20) & 3
+  comp0: U8 = token_swizzle_lane(sel_mode, comp_sel, 0)
+
+  reg: U32 = 0
+  sub_idx: U32 = 0
+  dim: U32 = 0
+  while dim < idx_dim
+    repr: U32 = token_index_repr(sub_tok, dim)
+    val: U32 = 0
+    if repr == idx_imm32
+      if cursor >= end_dword
+        return RelDecodeResult.new(dxbc_tok_eof, cursor, 0, 0, 0, empty_rel())
+      end
+      val = read_dword(data, cursor)
+      cursor = cursor + 1
+    elsif repr == idx_imm64
+      if cursor + 1 >= end_dword
+        return RelDecodeResult.new(dxbc_tok_eof, cursor, 0, 0, 0, empty_rel())
+      end
+      val = read_dword(data, cursor)
+      cursor = cursor + 2
+    else
+      return RelDecodeResult.new(dxbc_tok_unsupported, cursor, op_type, repr, num_comp, empty_rel())
+    end
+    if dim == 0
+      reg = val
+    elsif dim == 1
+      sub_idx = val
+    end
+    dim = dim + 1
+  end
+
+  return RelDecodeResult.new(
+    dxbc_tok_ok,
+    cursor,
+    0,
+    0,
+    0,
+    DxbcRelIdxRaw.new(true, op_type, reg, sub_idx, comp0),
+  )
+end
+
+def err_operand(status: U32, cursor: Usize, diag_op: U32, diag_repr: U32, diag_comp: U32) -> DxbcOperandRaw
+  return DxbcOperandRaw.new(
+    status,
+    cursor,
+    diag_op,
+    diag_repr,
+    diag_comp,
+    0,
+    0,
+    0,
+    0xF.to_u8,
+    0.to_u8,
+    1.to_u8,
+    2.to_u8,
+    3.to_u8,
+    0.to_u8,
+    0,
+    0,
+    0,
+    empty_rel(),
+    empty_rel(),
+    empty_rel(),
+    0,
+    0,
+    0,
+    0,
+    false,
+    false,
+  )
+end
+
+# Decodes one SM 4.0/5.0 operand (including extended modifiers, immediate32/64, and relative indices).
+def dxbc_decode_operand(data: Ptr[U8], data_len: Usize, cursor_in: Usize, end_dword: Usize) -> DxbcOperandRaw
+  cursor: Usize = cursor_in
+  max_dwords: Usize = data_len / 4
+  limit: Usize = max_dwords
+  if end_dword < max_dwords
+    limit = end_dword
+  end
+  if cursor >= limit
+    return err_operand(dxbc_tok_eof, cursor, 0, 0, 0)
+  end
+
+  tok: U32 = read_dword(data, cursor)
+  cursor = cursor + 1
+
+  num_comp: U32 = tok & 3
+  sel_mode: U32 = (tok >> 2) & 3
+  comp_sel: U32 = (tok >> 4) & 0xFF
+  op_type: U32 = (tok >> 12) & 0xFF
+  idx_dim: U32 = (tok >> 20) & 3
+
+  wmask: U8 = 0x0F.to_u8
+  if sel_mode == sel_mask
+    wmask = (comp_sel & 0x0F).to_u8
+  end
+  sw0: U8 = token_swizzle_lane(sel_mode, comp_sel, 0)
+  sw1: U8 = token_swizzle_lane(sel_mode, comp_sel, 1)
+  sw2: U8 = token_swizzle_lane(sel_mode, comp_sel, 2)
+  sw3: U8 = token_swizzle_lane(sel_mode, comp_sel, 3)
+
+  neg_flag: Bool = false
+  abs_flag: Bool = false
+  ext: Bool = (tok >> 31) != 0
+  while ext
+    if cursor >= limit
+      return err_operand(dxbc_tok_eof, cursor, 0, 0, 0)
+    end
+    ext_tok: U32 = read_dword(data, cursor)
+    cursor = cursor + 1
+    ext_type: U32 = ext_tok & 0x3F
+    if ext_type == 1
+      neg_flag = ((ext_tok >> 6) & 1) != 0
+      abs_flag = ((ext_tok >> 7) & 1) != 0
+    end
+    ext = (ext_tok >> 31) != 0
+  end
+
+  imm0: U32 = 0
+  imm1: U32 = 0
+  imm2: U32 = 0
+  imm3: U32 = 0
+
+  if op_type == op_type_immediate32
+    if num_comp == comp_one
+      if cursor >= limit
+        return err_operand(dxbc_tok_eof, cursor, 0, 0, 0)
+      end
+      v: U32 = read_dword(data, cursor)
+      cursor = cursor + 1
+      imm0 = v
+      imm1 = v
+      imm2 = v
+      imm3 = v
+    elsif num_comp == comp_four
+      if cursor + 4 > limit
+        return err_operand(dxbc_tok_eof, cursor, 0, 0, 0)
+      end
+      imm0 = read_dword(data, cursor + 0)
+      imm1 = read_dword(data, cursor + 1)
+      imm2 = read_dword(data, cursor + 2)
+      imm3 = read_dword(data, cursor + 3)
+      cursor = cursor + 4
+    else
+      return err_operand(dxbc_tok_unsupported, cursor, op_type, 0, num_comp)
+    end
+    return DxbcOperandRaw.new(
+      dxbc_tok_ok, cursor, 0, 0, 0,
+      op_type, num_comp, sel_mode, wmask,
+      sw0, sw1, sw2, sw3, idx_dim.to_u8,
+      0, 0, 0, empty_rel(), empty_rel(), empty_rel(),
+      imm0, imm1, imm2, imm3, neg_flag, abs_flag,
+    )
+  end
+
+  if op_type == op_type_immediate64
+    skip: Usize = 0
+    if num_comp == comp_one
+      skip = 2
+    elsif num_comp == comp_four
+      skip = 8
+    else
+      return err_operand(dxbc_tok_unsupported, cursor, op_type, 0, num_comp)
+    end
+    if cursor + skip > limit
+      return err_operand(dxbc_tok_eof, cursor, 0, 0, 0)
+    end
+    cursor = cursor + skip
+    return DxbcOperandRaw.new(
+      dxbc_tok_ok, cursor, 0, 0, 0,
+      op_type, num_comp, sel_mode, wmask,
+      sw0, sw1, sw2, sw3, idx_dim.to_u8,
+      0, 0, 0, empty_rel(), empty_rel(), empty_rel(),
+      0, 0, 0, 0, neg_flag, abs_flag,
+    )
+  end
+
+  idx0: U32 = 0
+  idx1: U32 = 0
+  idx2: U32 = 0
+  rel0: DxbcRelIdxRaw = empty_rel()
+  rel1: DxbcRelIdxRaw = empty_rel()
+  rel2: DxbcRelIdxRaw = empty_rel()
+
+  dim: U32 = 0
+  while dim < idx_dim
+    repr: U32 = token_index_repr(tok, dim)
+    cur_idx: U32 = 0
+    cur_rel: DxbcRelIdxRaw = empty_rel()
+    if repr == idx_imm32
+      if cursor >= limit
+        return err_operand(dxbc_tok_eof, cursor, 0, 0, 0)
+      end
+      cur_idx = read_dword(data, cursor)
+      cursor = cursor + 1
+    elsif repr == idx_imm64
+      if cursor + 1 >= limit
+        return err_operand(dxbc_tok_eof, cursor, 0, 0, 0)
+      end
+      cur_idx = read_dword(data, cursor)
+      cursor = cursor + 2
+    elsif repr == idx_rel
+      rr: RelDecodeResult = decode_rel_index_internal(data, cursor, limit)
+      if rr.status != dxbc_tok_ok
+        return err_operand(rr.status, rr.next_cursor, rr.diag_op_type, rr.diag_idx_repr, rr.diag_num_comp)
+      end
+      cursor = rr.next_cursor
+      cur_rel = rr.rel
+    elsif repr == idx_imm32_rel
+      if cursor >= limit
+        return err_operand(dxbc_tok_eof, cursor, 0, 0, 0)
+      end
+      cur_idx = read_dword(data, cursor)
+      cursor = cursor + 1
+      rr: RelDecodeResult = decode_rel_index_internal(data, cursor, limit)
+      if rr.status != dxbc_tok_ok
+        return err_operand(rr.status, rr.next_cursor, rr.diag_op_type, rr.diag_idx_repr, rr.diag_num_comp)
+      end
+      cursor = rr.next_cursor
+      cur_rel = rr.rel
+    elsif repr == idx_imm64_rel
+      if cursor + 1 >= limit
+        return err_operand(dxbc_tok_eof, cursor, 0, 0, 0)
+      end
+      cur_idx = read_dword(data, cursor)
+      cursor = cursor + 2
+      rr: RelDecodeResult = decode_rel_index_internal(data, cursor, limit)
+      if rr.status != dxbc_tok_ok
+        return err_operand(rr.status, rr.next_cursor, rr.diag_op_type, rr.diag_idx_repr, rr.diag_num_comp)
+      end
+      cursor = rr.next_cursor
+      cur_rel = rr.rel
+    else
+      return err_operand(dxbc_tok_unsupported, cursor, op_type, repr, num_comp)
+    end
+    if dim == 0
+      idx0 = cur_idx
+      rel0 = cur_rel
+    elsif dim == 1
+      idx1 = cur_idx
+      rel1 = cur_rel
+    elsif dim == 2
+      idx2 = cur_idx
+      rel2 = cur_rel
+    end
+    dim = dim + 1
+  end
+
+  return DxbcOperandRaw.new(
+    dxbc_tok_ok, cursor, 0, 0, 0,
+    op_type, num_comp, sel_mode, wmask,
+    sw0, sw1, sw2, sw3, idx_dim.to_u8,
+    idx0, idx1, idx2, rel0, rel1, rel2,
+    0, 0, 0, 0, neg_flag, abs_flag,
+  )
+end

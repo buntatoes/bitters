@@ -10,6 +10,7 @@ const vk = @import("../vk/types.zig");
 const dxbc = @import("../shader/dxbc.zig");
 const ir = @import("../shader/ir.zig");
 const d3d = @import("types.zig");
+const rts0_h = @import("root_sig_core_h");
 
 const HResult = abi.HResult;
 const win_cc = abi.win_cc;
@@ -127,20 +128,12 @@ fn readF32(data: []const u8, off: usize) !f32 {
     return @bitCast(try readU32(data, off));
 }
 
-/// Wraps an `RTS0` payload inside a valid DXBC container.
+/// Wraps an `RTS0` payload inside a valid DXBC container via native H (`root_sig_core.hln`).
 fn wrapRts0InDxbc(allocator: std.mem.Allocator, rts0: []const u8) ![]u8 {
-    const chunk_off: u32 = 36;
-    const total_size: u32 = chunk_off + 8 + @as(u32, @intCast(rts0.len));
-    var out = try allocator.alloc(u8, total_size);
-    @memset(out, 0);
-    @memcpy(out[0..4], &dxbc.DXBC_MAGIC);
-    std.mem.writeInt(u32, out[20..24], 1, .little);
-    std.mem.writeInt(u32, out[24..28], total_size, .little);
-    std.mem.writeInt(u32, out[28..32], 1, .little);
-    std.mem.writeInt(u32, out[32..36], chunk_off, .little);
-    @memcpy(out[chunk_off .. chunk_off + 4], &RTS0_FOURCC);
-    std.mem.writeInt(u32, out[chunk_off + 4 ..][0..4], @intCast(rts0.len), .little);
-    @memcpy(out[chunk_off + 8 ..][0..rts0.len], rts0);
+    const total_size: usize = 44 + rts0.len;
+    const out = try allocator.alloc(u8, total_size);
+    const src_ptr: [*c]u8 = if (rts0.len > 0) @constCast(rts0.ptr) else null;
+    _ = rts0_h.F_rts0_write_dxbc_wrapper(out.ptr, src_ptr, rts0.len);
     return out;
 }
 
@@ -306,17 +299,16 @@ pub fn extractRts0Payload(blob: []const u8) ![]const u8 {
 /// Parses an `RTS0` (or DXBC-wrapped `RTS0`) root signature blob into owned v1.0 & v1.1 structs.
 pub fn parseRootSignatureBlob(allocator: std.mem.Allocator, blob: []const u8) !ParsedRootSignature {
     const rts0 = try extractRts0Payload(blob);
-    if (rts0.len < 24) return error.InvalidRootSignature;
+    const hdr = rts0_h.F_rts0_parse_header(if (rts0.len == 0) null else @constCast(rts0.ptr), rts0.len);
+    if (!hdr.valid) return error.InvalidRootSignature;
 
-    const ver_raw = try readU32(rts0, 0);
-    if (ver_raw != 1 and ver_raw != 2) return error.InvalidRootSignature;
-    const ver: d3d.D3D_ROOT_SIGNATURE_VERSION = @enumFromInt(ver_raw);
+    const ver: d3d.D3D_ROOT_SIGNATURE_VERSION = @enumFromInt(hdr.version);
     const is_v1_1 = (ver == .v1_1);
-    const num_params = try readU32(rts0, 4);
-    const params_off = try readU32(rts0, 8);
-    const num_samplers = try readU32(rts0, 12);
-    const samplers_off = try readU32(rts0, 16);
-    const flags = try readU32(rts0, 20);
+    const num_params = hdr.num_params;
+    const params_off = hdr.params_offset;
+    const num_samplers = hdr.num_samplers;
+    const samplers_off = hdr.samplers_offset;
+    const flags = hdr.flags;
 
     var out = ParsedRootSignature{
         .allocator = allocator,
@@ -711,23 +703,11 @@ pub const VulkanRootSigLayout = struct {
     }
 
     fn visibilityToVkStages(vis: d3d.D3D12_SHADER_VISIBILITY) u32 {
-        return switch (vis) {
-            .VERTEX => vk.ShaderStageFlags.VERTEX,
-            .PIXEL => vk.ShaderStageFlags.FRAGMENT,
-            else => vk.ShaderStageFlags.ALL_GRAPHICS | vk.ShaderStageFlags.COMPUTE,
-        };
+        return rts0_h.F_rts0_visibility_to_vk_stages(@intFromEnum(vis));
     }
 
     fn bindingBaseFor(vis: d3d.D3D12_SHADER_VISIBILITY, kind: d3d.D3D12_DESCRIPTOR_RANGE_TYPE, reg: u32) u32 {
-        const stage_off: u32 = if (vis == .PIXEL) ir.BindingBase.fragment_offset else 0;
-        const base: u32 = switch (kind) {
-            .CBV => ir.BindingBase.cbuffer,
-            .SRV => ir.BindingBase.srv,
-            .SAMPLER => ir.BindingBase.sampler,
-            .UAV => ir.BindingBase.uav,
-            _ => 0,
-        };
-        return stage_off + base + reg;
+        return rts0_h.F_rts0_binding_base_for(@intFromEnum(vis), @intFromEnum(kind), reg);
     }
 
     fn addBindingUnique(

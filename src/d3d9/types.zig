@@ -8,6 +8,7 @@ const std = @import("std");
 const abi = @import("../com/abi.zig");
 const dxgi = @import("../dxgi/types.zig");
 const vk = @import("../vk/types.zig");
+const d3d9_h = @import("d3d9_core_h");
 
 pub const D3D_SDK_VERSION: u32 = 32;
 pub const D3D9b_SDK_VERSION: u32 = 31;
@@ -102,39 +103,7 @@ pub const D3DFORMAT = enum(u32) {
 };
 
 pub fn toDxgiFormat(fmt: D3DFORMAT) dxgi.DXGI_FORMAT {
-    return switch (fmt) {
-        .A8R8G8B8 => .B8G8R8A8_UNORM,
-        .X8R8G8B8, .R8G8B8 => .B8G8R8X8_UNORM,
-        .A8B8G8R8, .X8B8G8R8 => .R8G8B8A8_UNORM,
-        .R5G6B5 => .B5G6R5_UNORM,
-        .A1R5G5B5, .X1R5G5B5 => .B5G5R5A1_UNORM,
-        .A8, .L8 => .R8_UNORM,
-        .A8L8 => .R8G8_UNORM,
-        .V8U8 => .R8G8_SNORM,
-        .Q8W8V8U8 => .R8G8B8A8_SNORM,
-        .A2B10G10R10, .A2R10G10B10 => .R10G10B10A2_UNORM,
-        .G16R16 => .R16G16_UNORM,
-        .V16U16 => .R16G16_SNORM,
-        .A16B16G16R16 => .R16G16B16A16_UNORM,
-        .L16 => .R16_UNORM,
-        .R16F => .R16_FLOAT,
-        .G16R16F => .R16G16_FLOAT,
-        .A16B16G16R16F => .R16G16B16A16_FLOAT,
-        .R32F => .R32_FLOAT,
-        .G32R32F => .R32G32_FLOAT,
-        .A32B32G32A32F => .R32G32B32A32_FLOAT,
-        .D16, .D16_LOCKABLE => .D16_UNORM,
-        .D24S8, .D24X8, .D24X4S4, .D24FS8, .INTZ => .D24_UNORM_S8_UINT,
-        .D32, .D32F_LOCKABLE => .D32_FLOAT,
-        .INDEX16 => .R16_UINT,
-        .INDEX32 => .R32_UINT,
-        .DXT1 => .BC1_UNORM,
-        .DXT2, .DXT3 => .BC2_UNORM,
-        .DXT4, .DXT5 => .BC3_UNORM,
-        .ATI1 => .BC4_UNORM,
-        .ATI2 => .BC5_UNORM,
-        else => .UNKNOWN,
-    };
+    return @enumFromInt(d3d9_h.F_d3d9_format_to_dxgi(@intFromEnum(fmt)));
 }
 
 pub fn toVkFormat(fmt: D3DFORMAT) vk.Format {
@@ -142,20 +111,11 @@ pub fn toVkFormat(fmt: D3DFORMAT) vk.Format {
 }
 
 pub fn formatBytesPerPixel(fmt: D3DFORMAT) u32 {
-    return switch (fmt) {
-        .A32B32G32A32F => 16,
-        .A16B16G16R16F, .A16B16G16R16, .G32R32F => 8,
-        .R5G6B5, .A1R5G5B5, .X1R5G5B5, .A4R4G4B4, .X4R4G4B4, .A8L8, .V8U8, .R16F, .L16, .D16, .D16_LOCKABLE, .INDEX16 => 2,
-        .A8, .L8, .R3G3B2 => 1,
-        else => 4,
-    };
+    return d3d9_h.F_d3d9_format_bpp(@intFromEnum(fmt));
 }
 
 pub fn isDepthFormat(fmt: D3DFORMAT) bool {
-    return switch (fmt) {
-        .D16, .D16_LOCKABLE, .D15S1, .D24S8, .D24X8, .D24X4S4, .D24FS8, .D32, .D32F_LOCKABLE, .INTZ => true,
-        else => false,
-    };
+    return d3d9_h.F_d3d9_format_is_depth(@intFromEnum(fmt));
 }
 
 pub const D3DPOOL = enum(u32) {
@@ -345,31 +305,7 @@ pub const D3DFVF = struct {
 };
 
 pub fn fvfVertexSize(fvf: u32) u32 {
-    var sz: u32 = 0;
-    const pos = fvf & D3DFVF.POSITION_MASK;
-    if (pos == D3DFVF.XYZ) {
-        sz += 12;
-    } else if (pos == D3DFVF.XYZRHW or pos == D3DFVF.XYZW) {
-        sz += 16;
-    } else if (pos == D3DFVF.XYZB1) {
-        sz += 16;
-    }
-    if ((fvf & D3DFVF.NORMAL) != 0) sz += 12;
-    if ((fvf & D3DFVF.PSIZE) != 0) sz += 4;
-    if ((fvf & D3DFVF.DIFFUSE) != 0) sz += 4;
-    if ((fvf & D3DFVF.SPECULAR) != 0) sz += 4;
-    const tex_count = (fvf & D3DFVF.TEXCOUNT_MASK) >> D3DFVF.TEXCOUNT_SHIFT;
-    for (0..@min(tex_count, 8)) |i| {
-        const fmt_bits = (fvf >> @intCast(16 + i * 2)) & 0x3;
-        sz += switch (fmt_bits) {
-            0 => 8, // 2 floats (default)
-            1 => 12, // 3 floats
-            2 => 16, // 4 floats
-            3 => 4, // 1 float
-            else => 8,
-        };
-    }
-    return sz;
+    return d3d9_h.F_d3d9_fvf_vertex_size(fvf);
 }
 
 pub const D3DDECLTYPE = enum(u8) {
@@ -395,24 +331,7 @@ pub const D3DDECLTYPE = enum(u8) {
 };
 
 pub fn declTypeToDxgiFormat(dt: D3DDECLTYPE) dxgi.DXGI_FORMAT {
-    return switch (dt) {
-        .FLOAT1 => .R32_FLOAT,
-        .FLOAT2 => .R32G32_FLOAT,
-        .FLOAT3 => .R32G32B32_FLOAT,
-        .FLOAT4 => .R32G32B32A32_FLOAT,
-        .D3DCOLOR => .B8G8R8A8_UNORM,
-        .UBYTE4 => .R8G8B8A8_UINT,
-        .UBYTE4N => .R8G8B8A8_UNORM,
-        .SHORT2 => .R16G16_SINT,
-        .SHORT4 => .R16G16B16A16_SINT,
-        .SHORT2N => .R16G16_SNORM,
-        .SHORT4N => .R16G16B16A16_SNORM,
-        .USHORT2N => .R16G16_UNORM,
-        .USHORT4N => .R16G16B16A16_UNORM,
-        .FLOAT16_2 => .R16G16_FLOAT,
-        .FLOAT16_4 => .R16G16B16A16_FLOAT,
-        else => .R32G32B32A32_FLOAT,
-    };
+    return @enumFromInt(d3d9_h.F_d3d9_decl_type_to_dxgi(@intFromEnum(dt)));
 }
 
 pub const D3DMATRIX = extern struct {
@@ -427,28 +346,16 @@ pub const D3DMATRIX = extern struct {
         return .{};
     }
 
-    /// Standard row-major D3D matrix multiplication `a * b`.
+    /// Standard row-major D3D matrix multiplication `a * b` via native H (`d3d9_core.hln`).
     pub fn mul(a: D3DMATRIX, b: D3DMATRIX) D3DMATRIX {
         var out: D3DMATRIX = undefined;
-        for (0..4) |r| {
-            for (0..4) |c| {
-                out.m[r][c] =
-                    a.m[r][0] * b.m[0][c] +
-                    a.m[r][1] * b.m[1][c] +
-                    a.m[r][2] * b.m[2][c] +
-                    a.m[r][3] * b.m[3][c];
-            }
-        }
+        d3d9_h.F_d3d9_matrix_mul(@ptrCast(@constCast(&a.m)), @ptrCast(@constCast(&b.m)), @ptrCast(&out.m));
         return out;
     }
 
     pub fn transpose(a: D3DMATRIX) D3DMATRIX {
         var out: D3DMATRIX = undefined;
-        for (0..4) |r| {
-            for (0..4) |c| {
-                out.m[r][c] = a.m[c][r];
-            }
-        }
+        d3d9_h.F_d3d9_matrix_transpose(@ptrCast(@constCast(&a.m)), @ptrCast(&out.m));
         return out;
     }
 };
@@ -724,11 +631,9 @@ pub const D3DCAPS9 = extern struct {
 };
 
 pub fn argbToFloat4(color: u32) [4]f32 {
-    const a: f32 = @as(f32, @floatFromInt((color >> 24) & 0xFF)) / 255.0;
-    const r: f32 = @as(f32, @floatFromInt((color >> 16) & 0xFF)) / 255.0;
-    const g: f32 = @as(f32, @floatFromInt((color >> 8) & 0xFF)) / 255.0;
-    const b: f32 = @as(f32, @floatFromInt(color & 0xFF)) / 255.0;
-    return .{ r, g, b, a };
+    var out: [4]f32 = undefined;
+    d3d9_h.F_d3d9_argb_to_float4(color, &out);
+    return out;
 }
 
 test "D3D9 ABI struct layouts, format mappings, and FVF size calculation" {

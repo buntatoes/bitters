@@ -21,6 +21,8 @@ const d3d = @import("types.zig");
 const res = @import("resources.zig");
 const trace = @import("trace.zig");
 const game_fixes = @import("../game_fixes.zig");
+const fmt_h = @import("format_core_h");
+const state_h = @import("state_core_h");
 
 pub const MAX_BOUND_VBS = 16;
 pub const MAX_BOUND_CBS = 14;
@@ -185,127 +187,47 @@ pub const DispatchState = struct {
 };
 
 pub fn d3dTopologyToVk(topo: d3d.D3D_PRIMITIVE_TOPOLOGY) u32 {
-    return switch (topo) {
-        .POINTLIST => 0,
-        .LINELIST => 1,
-        .LINESTRIP => 2,
-        .TRIANGLELIST => 3,
-        .TRIANGLESTRIP => 4,
-        else => 3,
-    };
+    return state_h.F_d3d_topology_to_vk(@intFromEnum(topo));
 }
 
 pub fn d3dCullModeToVk(cull: u32) u32 {
-    return switch (cull) {
-        1 => 0, // NONE
-        2 => 1, // FRONT
-        3 => 2, // BACK
-        else => 0,
-    };
+    return state_h.F_d3d_cull_mode_to_vk(cull);
 }
 
 pub fn d3dCompareFuncToVk(func: u32) u32 {
-    return switch (func) {
-        1 => 0, // NEVER
-        2 => 1, // LESS
-        3 => 2, // EQUAL
-        4 => 3, // LESS_EQUAL
-        5 => 4, // GREATER
-        6 => 5, // NOT_EQUAL
-        7 => 6, // GREATER_EQUAL
-        8 => 7, // ALWAYS
-        else => 1,
-    };
+    return state_h.F_d3d_compare_func_to_vk(func);
 }
 
 pub fn d3dBlendFactorToVk(factor: u32) u32 {
-    return switch (factor) {
-        1 => 0, // ZERO
-        2 => 1, // ONE
-        3 => 2, // SRC_COLOR
-        4 => 3, // INV_SRC_COLOR
-        5 => 6, // SRC_ALPHA
-        6 => 7, // INV_SRC_ALPHA
-        7 => 8, // DEST_ALPHA
-        8 => 9, // INV_DEST_ALPHA
-        9 => 4, // DEST_COLOR
-        10 => 5, // INV_DEST_COLOR
-        11 => 14, // SRC_ALPHA_SAT
-        14 => 10, // BLEND_FACTOR -> CONSTANT_COLOR
-        15 => 11, // INV_BLEND_FACTOR -> ONE_MINUS_CONSTANT_COLOR
-        16 => 15, // SRC1_COLOR
-        17 => 16, // INV_SRC1_COLOR
-        18 => 17, // SRC1_ALPHA
-        19 => 18, // INV_SRC1_ALPHA
-        else => 1,
-    };
+    return state_h.F_d3d_blend_factor_to_vk(factor);
 }
 
 pub fn isSrgbVkFormat(fmt: vk.Format) bool {
-    return switch (fmt) {
-        .r8g8b8a8_srgb,
-        .b8g8r8a8_srgb,
-        .bc1_rgba_srgb_block,
-        .bc2_srgb_block,
-        .bc3_srgb_block,
-        .bc7_srgb_block,
-        => true,
-        else => false,
-    };
+    return fmt_h.F_vk_is_srgb_format(@intFromEnum(fmt));
 }
 
 /// Normalizes sRGB/signed-block format variants into their canonical copy-compatible Vulkan format.
 pub fn canonicalCopyVkFormat(fmt: vk.Format) vk.Format {
-    return switch (fmt) {
-        .r8g8b8a8_srgb => .r8g8b8a8_unorm,
-        .b8g8r8a8_srgb => .b8g8r8a8_unorm,
-        .bc1_rgba_srgb_block => .bc1_rgba_unorm_block,
-        .bc2_srgb_block => .bc2_unorm_block,
-        .bc3_srgb_block => .bc3_unorm_block,
-        .bc4_snorm_block => .bc4_unorm_block,
-        .bc5_snorm_block => .bc5_unorm_block,
-        .bc6h_sfloat_block => .bc6h_ufloat_block,
-        .bc7_srgb_block => .bc7_unorm_block,
-        else => fmt,
-    };
+    return @enumFromInt(fmt_h.F_vk_canonical_copy_format(@intFromEnum(fmt)));
 }
 
 /// Returns true when `vkCmdCopyImage` can copy texels/blocks directly between `a` and `b`
 /// without channel swizzling (identical formats, typeless/typed views, or sRGB/linear pairs).
 pub fn vkFormatsCopyCompatible(a: vk.Format, b: vk.Format) bool {
-    if (a == .undefined or b == .undefined) return false;
-    return canonicalCopyVkFormat(a) == canonicalCopyVkFormat(b);
+    return fmt_h.F_vk_formats_copy_compatible(@intFromEnum(a), @intFromEnum(b));
 }
 
 pub fn d3dBlendOpToVk(op: u32) u32 {
-    return switch (op) {
-        1 => 0, // ADD
-        2 => 1, // SUBTRACT
-        3 => 2, // REV_SUBTRACT
-        4 => 3, // MIN
-        5 => 4, // MAX
-        else => 0,
-    };
+    return state_h.F_d3d_blend_op_to_vk(op);
 }
 
 pub fn d3dAddressModeToVk(mode: u32) u32 {
-    return switch (mode) {
-        1 => 0, // WRAP -> REPEAT
-        2 => 1, // MIRROR -> MIRRORED_REPEAT
-        3 => 2, // CLAMP -> CLAMP_TO_EDGE
-        4 => 3, // BORDER -> CLAMP_TO_BORDER
-        else => 2,
-    };
+    return state_h.F_d3d_address_mode_to_vk(mode);
 }
 
 /// Maps a D3D11 RGBA float sampler border color to the closest standard Vulkan VkBorderColor.
 pub fn d3dBorderColorToVk(color: [4]f32) u32 {
-    // VK_BORDER_COLOR_FLOAT_TRANSPARENT_BLACK = 0
-    // VK_BORDER_COLOR_FLOAT_OPAQUE_BLACK = 2
-    // VK_BORDER_COLOR_FLOAT_OPAQUE_WHITE = 4
-    if (color[0] >= 0.5 or color[1] >= 0.5 or color[2] >= 0.5) return 4;
-    if (color[3] >= 0.5) return 2;
-    return 0;
+    return state_h.F_d3d_border_color_to_vk(color[0], color[1], color[2], color[3]);
 }
 
 pub const VkFilterSpec = struct {
@@ -315,11 +237,8 @@ pub const VkFilterSpec = struct {
 };
 
 pub fn d3dFilterToVk(filter: u32) VkFilterSpec {
-    return .{
-        .min = if ((filter & 0x10) != 0) 1 else 0,
-        .mag = if ((filter & 0x04) != 0) 1 else 0,
-        .mip = if ((filter & 0x01) != 0) 1 else 0,
-    };
+    const f = state_h.F_d3d_filter_to_vk(filter);
+    return .{ .min = f.min, .mag = f.mag, .mip = f.mip };
 }
 
 pub const NegotiatedDeviceFeatures = struct {
@@ -452,19 +371,12 @@ pub fn resolveDepthFormat(
     d32s8_optimal_features: u32,
     want_stencil: bool,
 ) vk.Format {
-    const DS = vk.FormatFeatureFlags.DEPTH_STENCIL_ATTACHMENT;
-    if (want_stencil) {
-        if (requested == .d24_unorm_s8_uint and (d24s8_optimal_features & DS) != 0) {
-            return .d24_unorm_s8_uint;
-        }
-        if ((d32s8_optimal_features & DS) != 0) return .d32_sfloat_s8_uint;
-        if ((d24s8_optimal_features & DS) != 0) return .d24_unorm_s8_uint;
-        return .d32_sfloat_s8_uint;
-    }
-    if (requested == .d16_unorm or requested == .r16_unorm or requested == .r16_sfloat) {
-        return .d16_unorm;
-    }
-    return .d32_sfloat;
+    return @enumFromInt(fmt_h.F_vk_resolve_depth_format(
+        @intFromEnum(requested),
+        d24s8_optimal_features,
+        d32s8_optimal_features,
+        want_stencil,
+    ));
 }
 
 fn readEnvVar(name: [*:0]const u8, buf: []u8) ?[]const u8 {
@@ -860,32 +772,11 @@ inline fn mixHash(h: u64, v: u64) u64 {
 }
 
 pub fn d3dStencilOpToVk(op: u32) u32 {
-    return switch (op) {
-        1 => 0, // KEEP
-        2 => 1, // ZERO
-        3 => 2, // REPLACE
-        4 => 3, // INCR_SAT -> INCREMENT_AND_CLAMP
-        5 => 4, // DECR_SAT -> DECREMENT_AND_CLAMP
-        6 => 5, // INVERT
-        7 => 6, // INCR -> INCREMENT_AND_WRAP
-        8 => 7, // DECR -> DECREMENT_AND_WRAP
-        else => 0,
-    };
+    return state_h.F_d3d_stencil_op_to_vk(op);
 }
 
 pub fn isStencilFormat(fmt: dxgi.DXGI_FORMAT) bool {
-    return switch (fmt) {
-        .D24_UNORM_S8_UINT,
-        .R24G8_TYPELESS,
-        .R24_UNORM_X8_TYPELESS,
-        .X24_TYPELESS_G8_UINT,
-        .D32_FLOAT_S8X24_UINT,
-        .R32G8X24_TYPELESS,
-        .R32_FLOAT_X8X24_TYPELESS,
-        .X32_TYPELESS_G8X24_UINT,
-        => true,
-        else => false,
-    };
+    return fmt_h.F_dxgi_is_stencil_format(@intFromEnum(fmt));
 }
 
 pub fn computePipelineKey(
@@ -6345,28 +6236,16 @@ pub const GpuDevice = struct {
     };
 
     inline fn decodePixelRgb8(data: []const u8, off: usize, fmt_class: PixelFormatClass) [3]u8 {
-        return switch (fmt_class) {
-            .rgba8 => .{ data[off + 0], data[off + 1], data[off + 2] },
-            .bgra8 => .{ data[off + 2], data[off + 1], data[off + 0] },
-            .r10g10b10a2 => blk: {
-                const w = std.mem.readInt(u32, data[off..][0..4], .little);
-                const r10: u32 = w & 0x3FF;
-                const g10: u32 = (w >> 10) & 0x3FF;
-                const b10: u32 = (w >> 20) & 0x3FF;
-                break :blk .{ @intCast(r10 >> 2), @intCast(g10 >> 2), @intCast(b10 >> 2) };
-            },
-        };
+        const fc: state_h.E_main__PixelFormatClass = @enumFromInt(@intFromEnum(fmt_class));
+        const rgb = state_h.F_decode_pixel_rgb8(@constCast(data.ptr), off, fc);
+        return .{ rgb.r, rgb.g, rgb.b };
     }
 
     pub fn classifyBackbufferFormat(fmt: dxgi.DXGI_FORMAT) PixelFormatClass {
-        return switch (fmt) {
-            .B8G8R8A8_UNORM, .B8G8R8A8_UNORM_SRGB, .B8G8R8A8_TYPELESS => .bgra8,
-            .R10G10B10A2_UNORM, .R10G10B10A2_TYPELESS => .r10g10b10a2,
-            else => .rgba8,
-        };
+        return @enumFromInt(@intFromEnum(state_h.F_classify_backbuffer_format(@intFromEnum(fmt))));
     }
 
-    /// Computes luminance, non-black coverage, and quantized RGB bucket diversity from an RGBA8/BGRA8/R10G10B10A2 buffer.
+    /// Computes luminance, non-black coverage, and quantized RGB bucket diversity from an RGBA8/BGRA8/R10G10B10A2 buffer via native H.
     pub fn analyzeBackbufferPixels(
         data: []const u8,
         width: u32,
@@ -6374,44 +6253,18 @@ pub const GpuDevice = struct {
         row_pitch: usize,
         fmt_class: PixelFormatClass,
     ) BackbufferProbeStats {
-        var st = BackbufferProbeStats{ .width = width, .height = height };
-        if (width == 0 or height == 0 or row_pitch < @as(usize, width) * 4 or data.len < row_pitch * height) return st;
-        const step_x: u32 = @max(width / 160, 1);
-        const step_y: u32 = @max(height / 90, 1);
-        var sum_luma: u64 = 0;
-        var nonblack: u32 = 0;
-        var bright: u32 = 0;
-        var buckets: [512]u8 = @splat(0);
-        var unique_buckets: u32 = 0;
-        var y: u32 = 0;
-        while (y < height) : (y += step_y) {
-            const row = @as(usize, y) * row_pitch;
-            var x: u32 = 0;
-            while (x < width) : (x += step_x) {
-                const off = row + @as(usize, x) * 4;
-                const rgb = decodePixelRgb8(data, off, fmt_class);
-                const r: u32 = rgb[0];
-                const g: u32 = rgb[1];
-                const b: u32 = rgb[2];
-                const luma: u32 = (r * 77 + g * 150 + b * 29) >> 8;
-                sum_luma += luma;
-                if (r > 8 or g > 8 or b > 8) nonblack += 1;
-                if (luma >= 40) bright += 1;
-                const bidx: usize = ((r >> 5) << 6) | ((g >> 5) << 3) | (b >> 5);
-                if (buckets[bidx] == 0) {
-                    buckets[bidx] = 1;
-                    unique_buckets += 1;
-                }
-                st.sampled_pixels += 1;
-            }
-        }
-        if (st.sampled_pixels > 0) {
-            st.mean_luma = @intCast(sum_luma / st.sampled_pixels);
-            st.nonblack_pct = (nonblack * 100) / st.sampled_pixels;
-            st.bright_pct = (bright * 100) / st.sampled_pixels;
-            st.color_buckets = unique_buckets;
-        }
-        return st;
+        const ptr: [*c]u8 = if (data.len > 0) @constCast(data.ptr) else null;
+        const fc: state_h.E_main__PixelFormatClass = @enumFromInt(@intFromEnum(fmt_class));
+        const r = state_h.F_analyze_backbuffer_pixels(ptr, data.len, width, height, row_pitch, fc);
+        return .{
+            .width = r.width,
+            .height = r.height,
+            .sampled_pixels = r.sampled_pixels,
+            .mean_luma = r.mean_luma,
+            .nonblack_pct = r.nonblack_pct,
+            .bright_pct = r.bright_pct,
+            .color_buckets = r.color_buckets,
+        };
     }
 
     /// Opt-in Tier-1 frame regression probe (only invoked when BITTERS_REGRESS_PROBE=1 or BITTERS_DUMP_PPM is set).

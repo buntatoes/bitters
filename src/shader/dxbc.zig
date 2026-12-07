@@ -5,6 +5,7 @@
 
 const std = @import("std");
 const dxbc_h = @import("dxbc_container_h");
+const dxbc_tok_h = @import("dxbc_token_h");
 
 inline fn dxbcPtr(s: []const u8) [*c]u8 {
     return if (s.len == 0) null else @constCast(s.ptr);
@@ -194,69 +195,40 @@ pub const SignatureElement = struct {
     min_precision: u32 = 0,
 };
 
-fn readCString(data: []const u8, offset: u32) ParseError![]const u8 {
-    if (offset >= data.len) return error.InvalidStringOffset;
-    const tail = data[offset..];
-    const nul = std.mem.indexOfScalar(u8, tail, 0) orelse return error.InvalidStringOffset;
-    return tail[0..nul];
-}
-
-/// Parses an `ISGN`/`OSGN`/`ISG1`/`OSG1` signature chunk into `SignatureElement`s.
+/// Parses an `ISGN`/`OSGN`/`ISG1`/`OSG1`/`OSG5` signature chunk via native H (`dxbc_token.hln`).
 /// `semantic_name` slices point directly into `chunk.data` (zero-copy strings).
 pub fn parseSignatureChunk(allocator: std.mem.Allocator, chunk: ChunkView) ParseError![]SignatureElement {
     const data = chunk.data;
-    if (data.len < 8) return error.InvalidSignatureChunk;
-
-    const is_v1 = chunk.is(FourCC.ISG1) or chunk.is(FourCC.OSG1);
-    const is_osg5 = chunk.is(FourCC.OSG5);
-    const elem_size: usize = if (is_v1) 32 else if (is_osg5) 28 else 24;
-    const elem_count = std.mem.readInt(u32, data[0..4], .little);
-    const table_bytes = std.math.mul(usize, elem_count, elem_size) catch return error.InvalidSignatureChunk;
-    if (8 + table_bytes > data.len) return error.InvalidSignatureChunk;
+    const kind: u32 = if (chunk.is(FourCC.ISG1) or chunk.is(FourCC.OSG1))
+        2
+    else if (chunk.is(FourCC.OSG5))
+        1
+    else
+        0;
+    const elem_count = dxbc_tok_h.F_dxbc_sig_validate_header(dxbcPtr(data), data.len, kind);
+    if (elem_count == 0xFFFF_FFFF) return error.InvalidSignatureChunk;
 
     const out = try allocator.alloc(SignatureElement, elem_count);
     errdefer allocator.free(out);
 
     var i: u32 = 0;
     while (i < elem_count) : (i += 1) {
-        const base = 8 + @as(usize, i) * elem_size;
-        if (is_v1 or is_osg5) {
-            const stream = std.mem.readInt(u32, data[base + 0 ..][0..4], .little);
-            const name_off = std.mem.readInt(u32, data[base + 4 ..][0..4], .little);
-            const sem_idx = std.mem.readInt(u32, data[base + 8 ..][0..4], .little);
-            const sv_raw = std.mem.readInt(u32, data[base + 12 ..][0..4], .little);
-            const comp_raw = std.mem.readInt(u32, data[base + 16 ..][0..4], .little);
-            const reg = std.mem.readInt(u32, data[base + 20 ..][0..4], .little);
-            const masks = std.mem.readInt(u32, data[base + 24 ..][0..4], .little);
-            const min_prec: u32 = if (is_v1) std.mem.readInt(u32, data[base + 28 ..][0..4], .little) else 0;
-            out[i] = .{
-                .semantic_name = try readCString(data, name_off),
-                .semantic_index = sem_idx,
-                .system_value_type = @enumFromInt(sv_raw),
-                .component_type = @enumFromInt(comp_raw),
-                .register = reg,
-                .mask = @truncate(masks & 0x0F),
-                .read_write_mask = @truncate((masks >> 8) & 0x0F),
-                .stream = stream,
-                .min_precision = min_prec,
-            };
-        } else {
-            const name_off = std.mem.readInt(u32, data[base + 0 ..][0..4], .little);
-            const sem_idx = std.mem.readInt(u32, data[base + 4 ..][0..4], .little);
-            const sv_raw = std.mem.readInt(u32, data[base + 8 ..][0..4], .little);
-            const comp_raw = std.mem.readInt(u32, data[base + 12 ..][0..4], .little);
-            const reg = std.mem.readInt(u32, data[base + 16 ..][0..4], .little);
-            const masks = std.mem.readInt(u32, data[base + 20 ..][0..4], .little);
-            out[i] = .{
-                .semantic_name = try readCString(data, name_off),
-                .semantic_index = sem_idx,
-                .system_value_type = @enumFromInt(sv_raw),
-                .component_type = @enumFromInt(comp_raw),
-                .register = reg,
-                .mask = @truncate(masks & 0x0F),
-                .read_write_mask = @truncate((masks >> 8) & 0x0F),
-            };
-        }
+        const raw = dxbc_tok_h.F_dxbc_sig_parse_element(dxbcPtr(data), data.len, kind, i);
+        if (raw.status == 3) return error.InvalidSignatureChunk;
+        if (raw.status == 4) return error.InvalidStringOffset;
+        const off: usize = raw.name_offset;
+        const nlen: usize = raw.name_len;
+        out[i] = .{
+            .semantic_name = data[off .. off + nlen],
+            .semantic_index = raw.semantic_index,
+            .system_value_type = @enumFromInt(raw.system_value_type),
+            .component_type = @enumFromInt(raw.component_type),
+            .register = raw.register_idx,
+            .mask = raw.mask,
+            .read_write_mask = raw.read_write_mask,
+            .stream = raw.stream,
+            .min_precision = raw.min_precision,
+        };
     }
     return out;
 }
@@ -274,16 +246,19 @@ pub const RdefHeader = struct {
 
 pub fn parseRdefHeader(chunk: ChunkView) ParseError!RdefHeader {
     const data = chunk.data;
-    if (data.len < 28) return error.InvalidChunkBounds;
-    const creator_off = std.mem.readInt(u32, data[24..28], .little);
+    const raw = dxbc_tok_h.F_dxbc_parse_rdef_header(dxbcPtr(data), data.len);
+    if (raw.status == 3) return error.InvalidChunkBounds;
+    if (raw.status == 4) return error.InvalidStringOffset;
+    const coff: usize = raw.creator_offset;
+    const clen: usize = raw.creator_len;
     return .{
-        .cbuffer_count = std.mem.readInt(u32, data[0..4], .little),
-        .cbuffer_offset = std.mem.readInt(u32, data[4..8], .little),
-        .resource_binding_count = std.mem.readInt(u32, data[8..12], .little),
-        .resource_binding_offset = std.mem.readInt(u32, data[12..16], .little),
-        .target_version = std.mem.readInt(u32, data[16..20], .little),
-        .flags = std.mem.readInt(u32, data[20..24], .little),
-        .creator = try readCString(data, creator_off),
+        .cbuffer_count = raw.cbuffer_count,
+        .cbuffer_offset = raw.cbuffer_offset,
+        .resource_binding_count = raw.resource_binding_count,
+        .resource_binding_offset = raw.resource_binding_offset,
+        .target_version = raw.target_version,
+        .flags = raw.flags,
+        .creator = data[coff .. coff + clen],
     };
 }
 
@@ -785,152 +760,42 @@ fn readDword(data: []const u8, dword_idx: usize) ParseError!u32 {
     return std.mem.readInt(u32, data[byte_off..][0..4], .little);
 }
 
-fn decodeRelIndex(data: []const u8, cursor: *usize, end_dword: usize) ParseError!RelIndex {
-    if (cursor.* >= end_dword) return error.UnexpectedEndOfStream;
-    const sub_tok: OperandToken = @bitCast(try readDword(data, cursor.*));
-    cursor.* += 1;
-
-    var ext = sub_tok.extended;
-    while (ext) {
-        if (cursor.* >= end_dword) return error.UnexpectedEndOfStream;
-        const ext_tok: ExtendedOperandToken = @bitCast(try readDword(data, cursor.*));
-        cursor.* += 1;
-        ext = ext_tok.extended;
-    }
-
-    var rel = RelIndex{
-        .present = true,
-        .operand_type = sub_tok.operand_type,
-        .component = sub_tok.swizzle()[0],
+inline fn relFromH(r: dxbc_tok_h.T_DxbcRelIdxRaw) RelIndex {
+    return .{
+        .present = r.present,
+        .operand_type = @enumFromInt(@as(u8, @truncate(r.operand_type))),
+        .reg = r.reg,
+        .sub_index = r.sub_index,
+        .component = @truncate(r.component),
     };
-
-    var dim: usize = 0;
-    while (dim < sub_tok.index_dim) : (dim += 1) {
-        const val: u32 = switch (sub_tok.indexRepr(dim)) {
-            .immediate32 => blk: {
-                if (cursor.* >= end_dword) return error.UnexpectedEndOfStream;
-                const v = try readDword(data, cursor.*);
-                cursor.* += 1;
-                break :blk v;
-            },
-            .immediate64 => blk: {
-                if (cursor.* + 1 >= end_dword) return error.UnexpectedEndOfStream;
-                const v = try readDword(data, cursor.*);
-                cursor.* += 2;
-                break :blk v;
-            },
-            else => {
-                recordDiag(1, 0, @intFromEnum(sub_tok.operand_type), @intFromEnum(sub_tok.indexRepr(dim)), @intFromEnum(sub_tok.num_components));
-                return error.UnsupportedOperand;
-            },
-        };
-        if (dim == 0) rel.reg = val else if (dim == 1) rel.sub_index = val;
-    }
-
-    return rel;
 }
 
 fn decodeOperand(data: []const u8, cursor: *usize, end_dword: usize) ParseError!Operand {
-    if (cursor.* >= end_dword) return error.UnexpectedEndOfStream;
-    const tok: OperandToken = @bitCast(try readDword(data, cursor.*));
-    cursor.* += 1;
-
-    var op = Operand{
-        .operand_type = tok.operand_type,
-        .num_components = tok.num_components,
-        .selection_mode = tok.selection_mode,
-        .write_mask = if (tok.selection_mode == .mask) tok.writeMask() else 0xF,
-        .swizzle = tok.swizzle(),
-        .index_dim = tok.index_dim,
+    const raw = dxbc_tok_h.F_dxbc_decode_operand(dxbcPtr(data), data.len, cursor.*, end_dword);
+    cursor.* = raw.next_cursor;
+    if (raw.status == 1) return error.UnexpectedEndOfStream;
+    if (raw.status == 2) {
+        recordDiag(1, 0, raw.diag_operand_type, raw.diag_index_repr, raw.diag_num_components);
+        return error.UnsupportedOperand;
+    }
+    return .{
+        .operand_type = @enumFromInt(@as(u8, @truncate(raw.operand_type))),
+        .num_components = @enumFromInt(@as(u2, @truncate(raw.num_components))),
+        .selection_mode = @enumFromInt(@as(u2, @truncate(raw.selection_mode))),
+        .write_mask = @truncate(raw.write_mask),
+        .swizzle = .{
+            @truncate(raw.swizzle0),
+            @truncate(raw.swizzle1),
+            @truncate(raw.swizzle2),
+            @truncate(raw.swizzle3),
+        },
+        .index_dim = @truncate(raw.index_dim),
+        .indices = .{ raw.idx0, raw.idx1, raw.idx2 },
+        .rel_indices = .{ relFromH(raw.rel0), relFromH(raw.rel1), relFromH(raw.rel2) },
+        .imm32 = .{ raw.imm0, raw.imm1, raw.imm2, raw.imm3 },
+        .neg = raw.neg,
+        .abs = raw.abs_mod,
     };
-
-    var ext = tok.extended;
-    while (ext) {
-        if (cursor.* >= end_dword) return error.UnexpectedEndOfStream;
-        const ext_tok: ExtendedOperandToken = @bitCast(try readDword(data, cursor.*));
-        cursor.* += 1;
-        if (ext_tok.ext_type == 1) {
-            op.neg = ext_tok.neg;
-            op.abs = ext_tok.abs;
-        }
-        ext = ext_tok.extended;
-    }
-
-    if (tok.operand_type == .immediate32) {
-        const count: usize = switch (tok.num_components) {
-            .one => 1,
-            .four => 4,
-            else => {
-                recordDiag(1, 0, @intFromEnum(tok.operand_type), 0, @intFromEnum(tok.num_components));
-                return error.UnsupportedOperand;
-            },
-        };
-        var lane: usize = 0;
-        while (lane < count) : (lane += 1) {
-            if (cursor.* >= end_dword) return error.UnexpectedEndOfStream;
-            op.imm32[lane] = try readDword(data, cursor.*);
-            cursor.* += 1;
-        }
-        if (count == 1) {
-            // Broadcast scalar immediate for convenient uniform 4-lane access.
-            op.imm32[1] = op.imm32[0];
-            op.imm32[2] = op.imm32[0];
-            op.imm32[3] = op.imm32[0];
-        }
-        return op;
-    }
-
-    if (tok.operand_type == .immediate64) {
-        const count: usize = switch (tok.num_components) {
-            .one => 2,
-            .four => 8,
-            else => {
-                recordDiag(1, 0, @intFromEnum(tok.operand_type), 0, @intFromEnum(tok.num_components));
-                return error.UnsupportedOperand;
-            },
-        };
-        if (cursor.* + count > end_dword) return error.UnexpectedEndOfStream;
-        cursor.* += count;
-        return op;
-    }
-
-    var dim: usize = 0;
-    while (dim < tok.index_dim) : (dim += 1) {
-        switch (tok.indexRepr(dim)) {
-            .immediate32 => {
-                if (cursor.* >= end_dword) return error.UnexpectedEndOfStream;
-                op.indices[dim] = try readDword(data, cursor.*);
-                cursor.* += 1;
-            },
-            .immediate64 => {
-                if (cursor.* + 1 >= end_dword) return error.UnexpectedEndOfStream;
-                op.indices[dim] = try readDword(data, cursor.*);
-                cursor.* += 2;
-            },
-            .relative => {
-                op.indices[dim] = 0;
-                op.rel_indices[dim] = try decodeRelIndex(data, cursor, end_dword);
-            },
-            .immediate32_plus_relative => {
-                if (cursor.* >= end_dword) return error.UnexpectedEndOfStream;
-                op.indices[dim] = try readDword(data, cursor.*);
-                cursor.* += 1;
-                op.rel_indices[dim] = try decodeRelIndex(data, cursor, end_dword);
-            },
-            .immediate64_plus_relative => {
-                if (cursor.* + 1 >= end_dword) return error.UnexpectedEndOfStream;
-                op.indices[dim] = try readDword(data, cursor.*);
-                cursor.* += 2;
-                op.rel_indices[dim] = try decodeRelIndex(data, cursor, end_dword);
-            },
-            else => {
-                recordDiag(1, 0, @intFromEnum(tok.operand_type), @intFromEnum(tok.indexRepr(dim)), @intFromEnum(tok.num_components));
-                return error.UnsupportedOperand;
-            },
-        }
-    }
-
-    return op;
 }
 
 /// Parses a DXBC container and decodes its signatures and SM 4.0/5.0 instructions.

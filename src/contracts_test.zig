@@ -30,6 +30,13 @@ const d3d12_types = @import("d3d12/types.zig");
 const d3d12_dev = @import("d3d12/device.zig");
 const d3d9_dev = @import("d3d9/device.zig");
 const d3d9_types = @import("d3d9/types.zig");
+const d3d9_ff = @import("d3d9/fixed_func.zig");
+const d3d12_rs = @import("d3d12/root_sig.zig");
+const vk_barriers = @import("vk/barriers.zig");
+const simd_hash = @import("simd/hash.zig");
+const simd_pixel = @import("simd/pixel.zig");
+const simd_vertex = @import("simd/vertex.zig");
+const dxso = @import("shader/dxso.zig");
 const gpu_pipeline = @import("d3d11/gpu_pipeline.zig");
 const shader_compiler = @import("shader/root.zig");
 const ir = @import("shader/ir.zig");
@@ -5771,4 +5778,78 @@ test "contract: a stale CPU mirror does not wipe a GPU-resident mip on partial u
     try std.testing.expectEqual(abi.HResult.S_OK, ctx.lpVtbl.Map(ctx, stg_raw, 0, .READ, 0, &mapped));
     try std.testing.expectEqualSlices(u8, &red, @as([*]const u8, @ptrCast(mapped.pData.?))[0..4]);
     ctx.lpVtbl.Unmap(ctx, stg_raw, 0);
+}
+
+test "contract: freestanding H core modules parity across SIMD, DXGI, Vulkan, D3D9/11/12, DXSO, and DXBC" {
+    // 1. BLAKE3 multi-chunk parity against Zig stdlib + state hashing
+    var payload: [4096]u8 = undefined;
+    for (&payload, 0..) |*b, i| b.* = @truncate(i *% 73 +% 19);
+    var expected_b3: [32]u8 = undefined;
+    std.crypto.hash.Blake3.hash(&payload, &expected_b3, .{});
+    try std.testing.expectEqualSlices(u8, &expected_b3, &simd_hash.hashBytecodeBlake3(&payload));
+    try std.testing.expectEqual(simd_hash.hashStateBytes(&payload, 0x1234), simd_hash.hashStateBytes(&payload, 0x1234));
+
+    // 2. Pixel swizzle and vertex fan expansion
+    const px_src = [_]u8{ 10, 20, 30, 255, 40, 50, 60, 128 };
+    var px_dst: [8]u8 = undefined;
+    simd_pixel.swizzleBgraRgba(&px_dst, &px_src);
+    try std.testing.expectEqualSlices(u8, &.{ 30, 20, 10, 255, 60, 50, 40, 128 }, &px_dst);
+    const fan_src = [_]u16{ 0, 1, 2, 3 };
+    var fan_idx: [6]u32 = undefined;
+    try std.testing.expectEqual(@as(usize, 6), simd_vertex.expandTriangleFanU16ToListU32(&fan_idx, &fan_src));
+    try std.testing.expectEqualSlices(u32, &.{ 0, 1, 2, 0, 2, 3 }, &fan_idx);
+
+    // 3. DXGI/VkFormat and BC7 surface layout
+    try std.testing.expectEqual(vk.Format.bc7_unorm_block, dxgi.toVkFormat(.BC7_UNORM));
+    try std.testing.expect(dxgi.supportsTypedUav(.R32_FLOAT));
+    const bc_layout = d3d.formatRowPitchAndRows(.BC7_UNORM, 10, 6);
+    try std.testing.expectEqual(@as(usize, 48), bc_layout.row_pitch);
+    try std.testing.expectEqual(@as(usize, 2), bc_layout.row_count);
+
+    // 4. Sync2 barrier transition tracker
+    var bt = vk_barriers.BarrierTracker.init(std.testing.allocator);
+    defer bt.deinit();
+    const emitted = try bt.transitionImage(0xBEEF, vk.ImageAspectFlags.COLOR, .{
+        .layout = .color_attachment_optimal,
+        .stage = vk.PipelineStageFlags2.COLOR_ATTACHMENT_OUTPUT,
+        .access = vk.AccessFlags2.COLOR_ATTACHMENT_WRITE,
+        .is_write = true,
+    });
+    try std.testing.expect(emitted);
+    try std.testing.expectEqual(@as(usize, 1), bt.pending_images.items.len);
+    try std.testing.expectEqual(vk.ImageLayout.color_attachment_optimal, bt.pending_images.items[0].newLayout);
+
+    // 5. D3D9 FVF, format, and matrix math
+    try std.testing.expectEqual(dxgi.DXGI_FORMAT.B8G8R8A8_UNORM, d3d9_types.toDxgiFormat(.A8R8G8B8));
+    try std.testing.expectEqual(@as(u32, 28), d3d9_types.fvfVertexSize(d3d9_types.D3DFVF.XYZRHW | d3d9_types.D3DFVF.DIFFUSE | d3d9_types.D3DFVF.TEX1));
+    const ff_key = d3d9_ff.FvfKey.fromFvf(d3d9_types.D3DFVF.XYZRHW | d3d9_types.D3DFVF.TEX1, true);
+    try std.testing.expect(ff_key.is_rhw and ff_key.has_tex1 and ff_key.has_texture_bound);
+    const id_m = d3d9_types.D3DMATRIX.identity();
+    const prod = d3d9_types.D3DMATRIX.mul(id_m, id_m);
+    try std.testing.expectEqual(@as(f32, 1.0), prod.m[0][0]);
+    try std.testing.expectEqual(@as(f32, 0.0), prod.m[0][1]);
+
+    // 6. D3D12 RTS0 serialize -> DXBC wrap -> parse round-trip
+    const desc10 = d3d12_types.D3D12_ROOT_SIGNATURE_DESC{ .Flags = 0x1 };
+    const vdesc = d3d12_types.D3D12_VERSIONED_ROOT_SIGNATURE_DESC{ .Version = .v1_0, .u = .{ .Desc_1_0 = desc10 } };
+    const blob = try d3d12_rs.serializeVersionedDescToBytes(std.testing.allocator, &vdesc);
+    defer std.testing.allocator.free(blob);
+    var parsed = try d3d12_rs.parseRootSignatureBlob(std.testing.allocator, blob);
+    defer parsed.deinit();
+    try std.testing.expectEqual(@as(u32, 0x1), parsed.flags);
+    var vk_layout = try d3d12_rs.VulkanRootSigLayout.build(std.testing.allocator, &parsed);
+    defer vk_layout.deinit(std.testing.allocator);
+
+    // 7. DXSO minimal vs_2_0 decode
+    const vs20 = [_]u32{ 0xFFFE_0200, 0x0000_FFFF };
+    var dxso_mod = try dxso.decodeModule(std.testing.allocator, std.mem.sliceAsBytes(&vs20));
+    defer dxso_mod.deinit(std.testing.allocator);
+    try std.testing.expectEqual(dxso.DxsoStage.vertex, dxso_mod.version.stage);
+    try std.testing.expectEqual(@as(u8, 2), dxso_mod.version.major);
+
+    // 8. DXGI swapchain resolver & present-mode negotiation
+    const modes = [_]vk.PresentModeKHR{ .fifo_khr, .mailbox_khr, .immediate_khr };
+    try std.testing.expectEqual(vk.PresentModeKHR.mailbox_khr, vk_loader.choosePresentMode(&modes, 0, false));
+    try std.testing.expectEqual(vk.PresentModeKHR.immediate_khr, vk_loader.choosePresentMode(&modes, 0, true));
+    try std.testing.expectEqual(vk.ColorSpaceKHR.hdr10_st2084_ext, dxgi.dxgiColorSpaceToVk(dxgi.DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020).?);
 }

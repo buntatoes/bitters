@@ -10,6 +10,7 @@ const shader_compiler = @import("../shader/root.zig");
 const vk = @import("../vk/types.zig");
 const d3d = @import("types.zig");
 const trace = @import("trace.zig");
+const state_h = @import("state_core_h");
 
 const win_cc = abi.win_cc;
 const HResult = abi.HResult;
@@ -316,18 +317,11 @@ const buffer_vtbl = ID3D11BufferVtbl{
 };
 
 pub fn computeFullMipLevels(w: u32, h: u32, d: u32) u32 {
-    var dim: u32 = @max(@max(w, h), d);
-    if (dim <= 1) return 1;
-    var mips: u32 = 1;
-    while (dim > 1) : (dim >>= 1) {
-        mips += 1;
-    }
-    return mips;
+    return state_h.F_compute_full_mip_levels(w, h, d);
 }
 
 pub fn mipDim(dim: u32, mip: u32) u32 {
-    if (mip >= 32) return 1;
-    return @max(dim >> @intCast(mip), 1);
+    return state_h.F_mip_dim(dim, mip);
 }
 
 pub const Texture2D = extern struct {
