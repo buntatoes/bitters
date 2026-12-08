@@ -318,11 +318,11 @@ const buffer_vtbl = ID3D11BufferVtbl{
 };
 
 pub fn computeFullMipLevels(w: u32, h: u32, d: u32) u32 {
-    return state_h.F_compute_full_mip_levels(w, h, d);
+    return state_h.state_core_h__compute_full_mip_levels(w, h, d);
 }
 
 pub fn mipDim(dim: u32, mip: u32) u32 {
-    return state_h.F_mip_dim(dim, mip);
+    return state_h.state_core_h__mip_dim(dim, mip);
 }
 
 pub const Texture2D = extern struct {
@@ -538,7 +538,7 @@ pub const Texture2D = extern struct {
 
     /// Computes byte offset and surface layout for D3D11 subresource index `sub = array_slice * MipLevels + mip`.
     pub fn subresourceInfo(self: *const Texture2D, sub: u32) ?SubresourceInfo {
-        const idx = res_h.F_d3d11_decompose_subresource(sub, self.desc.MipLevels, self.desc.ArraySize);
+        const idx = res_h.resources_core_h__d3d11_decompose_subresource(sub, self.desc.MipLevels, self.desc.ArraySize);
         if (!idx.valid) return null;
         const mips = @max(self.desc.MipLevels, 1);
         const slices = @max(self.desc.ArraySize, 1);
@@ -976,7 +976,7 @@ pub const View = extern struct {
 
         switch (self.kind) {
             .srv => {
-                const n = res_h.F_d3d11_normalize_view_desc(
+                const n = res_h.resources_core_h__d3d11_normalize_view_desc(
                     @intFromEnum(self.kind),
                     self.srv_desc.ViewDimension,
                     @intFromEnum(self.srv_desc.Format),
@@ -996,7 +996,7 @@ pub const View = extern struct {
                 self.srv_desc.u3 = n.u3;
             },
             .rtv => {
-                const n = res_h.F_d3d11_normalize_view_desc(
+                const n = res_h.resources_core_h__d3d11_normalize_view_desc(
                     @intFromEnum(self.kind),
                     self.rtv_desc.ViewDimension,
                     @intFromEnum(self.rtv_desc.Format),
@@ -1015,7 +1015,7 @@ pub const View = extern struct {
                 self.rtv_desc.u2 = n.u2;
             },
             .uav => {
-                const n = res_h.F_d3d11_normalize_view_desc(
+                const n = res_h.resources_core_h__d3d11_normalize_view_desc(
                     @intFromEnum(self.kind),
                     self.uav_desc.ViewDimension,
                     @intFromEnum(self.uav_desc.Format),
@@ -1034,7 +1034,7 @@ pub const View = extern struct {
                 self.uav_desc.u2 = n.u2;
             },
             .dsv => {
-                const n = res_h.F_d3d11_normalize_view_desc(
+                const n = res_h.resources_core_h__d3d11_normalize_view_desc(
                     @intFromEnum(self.kind),
                     self.dsv_desc.ViewDimension,
                     @intFromEnum(self.dsv_desc.Format),
@@ -1433,7 +1433,7 @@ pub const StateObject = extern struct {
                 const e = arr[i];
                 const slot = @min(e.InputSlot, 15);
                 const elem_size = d3d.formatBytesPerPixel(e.Format);
-                const off_res = res_h.F_d3d11_resolve_input_element_offset(e.AlignedByteOffset, slot_offsets[slot], elem_size);
+                const off_res = res_h.resources_core_h__d3d11_resolve_input_element_offset(e.AlignedByteOffset, slot_offsets[slot], elem_size);
                 const off: u32 = off_res.byte_offset;
                 slot_offsets[slot] = off_res.next_slot_cursor;
 
@@ -1583,7 +1583,7 @@ pub const QueryObject = extern struct {
     }
 
     pub fn dataSizeForQuery(query_type: u32) u32 {
-        return res_h.F_d3d11_query_data_size(query_type);
+        return res_h.resources_core_h__d3d11_query_data_size(query_type);
     }
 
     fn qi(self_raw: *anyopaque, _: *const abi.Guid, ppv: *?*anyopaque) callconv(win_cc) i32 {

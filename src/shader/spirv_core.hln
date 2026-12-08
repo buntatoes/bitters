@@ -198,3 +198,34 @@ def spv_interp_decorations(interp_mode: U32, is_int: Bool) -> U32
   end
   return 0
 end
+
+# Returns the number of 32-bit words per element for a structured/typed buffer stride.
+def spv_structured_stride_words(stride_bytes: U32) -> U32
+  w: U32 = stride_bytes / 4
+  if w == 0
+    return 1
+  end
+  return w
+end
+
+# Returns the source vec4 lane (0..3) for the Nth sequential dword store (`out_offset`)
+# under `write_mask`, clamped strictly to `stride_bytes / 4` words (-1 when done).
+def spv_structured_store_lane_at(write_mask: U8, stride_bytes: U32, out_offset: U32) -> I32
+  stride_words: U32 = spv_structured_stride_words(stride_bytes)
+  if out_offset >= stride_words
+    return -1
+  end
+  seen: U32 = 0
+  lane: U32 = 0
+  while lane < 4
+    bit: U8 = 1.to_u8 << lane.to_u8
+    if (write_mask & bit) != 0.to_u8
+      if seen == out_offset
+        return lane.to_i32
+      end
+      seen = seen + 1
+    end
+    lane = lane + 1
+  end
+  return -1
+end

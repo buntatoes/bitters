@@ -443,7 +443,7 @@ pub fn translateBlendDesc(src: *const d3d10.D3D10_BLEND_DESC) d3d11_types.D3D11_
         .AlphaToCoverageEnable = src.AlphaToCoverageEnable,
         .IndependentBlendEnable = 0,
     };
-    const scalars = d3d10_h.T_D3d10BlendScalarDesc{
+    const scalars = d3d10_h.D3d10BlendScalarDesc{
         .alpha_to_coverage = src.AlphaToCoverageEnable,
         .src_blend = src.SrcBlend,
         .dest_blend = src.DestBlend,
@@ -452,8 +452,8 @@ pub fn translateBlendDesc(src: *const d3d10.D3D10_BLEND_DESC) d3d11_types.D3D11_
         .dest_blend_alpha = src.DestBlendAlpha,
         .blend_op_alpha = src.BlendOpAlpha,
     };
-    const out_rts: [*c]d3d10_h.T_D3d11RtBlendRaw = @ptrCast(&dst.RenderTarget);
-    dst.IndependentBlendEnable = d3d10_h.F_d3d10_translate_blend_desc(
+    const out_rts: [*c]d3d10_h.D3d11RtBlendRaw = @ptrCast(&dst.RenderTarget);
+    dst.IndependentBlendEnable = d3d10_h.d3d10_core_h__d3d10_translate_blend_desc(
         scalars,
         @constCast(&src.BlendEnable),
         @constCast(&src.RenderTargetWriteMask),
@@ -468,14 +468,14 @@ pub fn translateBlendDesc1(src: *const d3d10.D3D10_BLEND_DESC1) d3d11_types.D3D1
         .AlphaToCoverageEnable = src.AlphaToCoverageEnable,
         .IndependentBlendEnable = src.IndependentBlendEnable,
     };
-    const src_rts: [*c]d3d10_h.T_D3d11RtBlendRaw = @ptrCast(@constCast(&src.RenderTarget));
-    const out_rts: [*c]d3d10_h.T_D3d11RtBlendRaw = @ptrCast(&dst.RenderTarget);
-    d3d10_h.F_d3d10_translate_blend_desc1_rts(src_rts, out_rts);
+    const src_rts: [*c]d3d10_h.D3d11RtBlendRaw = @ptrCast(@constCast(&src.RenderTarget));
+    const out_rts: [*c]d3d10_h.D3d11RtBlendRaw = @ptrCast(&dst.RenderTarget);
+    d3d10_h.d3d10_core_h__d3d10_translate_blend_desc1_rts(src_rts, out_rts);
     return dst;
 }
 
 fn translateBufferDesc(src: *const d3d10.D3D10_BUFFER_DESC) d3d11_types.D3D11_BUFFER_DESC {
-    const r = d3d10_h.F_d3d10_translate_buffer_desc(.{
+    const r = d3d10_h.d3d10_core_h__d3d10_translate_buffer_desc(.{
         .byte_width = src.ByteWidth,
         .usage = @intFromEnum(src.Usage),
         .bind_flags = src.BindFlags,
@@ -493,7 +493,7 @@ fn translateBufferDesc(src: *const d3d10.D3D10_BUFFER_DESC) d3d11_types.D3D11_BU
 }
 
 fn translateTexture2DDesc(src: *const d3d10.D3D10_TEXTURE2D_DESC) d3d11_types.D3D11_TEXTURE2D_DESC {
-    const r = d3d10_h.F_d3d10_translate_tex2d_desc(.{
+    const r = d3d10_h.d3d10_core_h__d3d10_translate_tex2d_desc(.{
         .width = src.Width,
         .height = src.Height,
         .mip_levels = src.MipLevels,

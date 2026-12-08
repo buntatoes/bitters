@@ -178,15 +178,15 @@ const Win32Sync = if (builtin.os.tag == .windows) struct {
 // ============================================================================
 
 fn d3d12StateToVkLayout(state: u32) vk.ImageLayout {
-    return @enumFromInt(d3d12_h.F_d3d12_state_to_vk_layout(state));
+    return @enumFromInt(d3d12_h.d3d12_core_h__d3d12_state_to_vk_layout(state));
 }
 
 fn d3d12StateToVkStage(state: u32) u64 {
-    return d3d12_h.F_d3d12_state_to_vk_stage(state);
+    return d3d12_h.d3d12_core_h__d3d12_state_to_vk_stage(state);
 }
 
 fn d3d12StateToVkAccess(state: u32) u64 {
-    return d3d12_h.F_d3d12_state_to_vk_access(state);
+    return d3d12_h.d3d12_core_h__d3d12_state_to_vk_access(state);
 }
 
 /// Compiles either DXIL (SM 6.0+) or DXBC (SM 5.0/5.1) shader bytecode to SPIR-V 1.6 words.
@@ -1329,7 +1329,7 @@ pub const Resource12 = struct {
     vk_layout: vk.ImageLayout = .undefined,
 
     fn computeByteSize(desc: *const d3d.D3D12_RESOURCE_DESC) usize {
-        return d3d12_h.F_d3d12_resource_byte_size(
+        return d3d12_h.d3d12_core_h__d3d12_resource_byte_size(
             @intFromEnum(desc.Dimension),
             desc.Width,
             desc.Height,
@@ -3455,7 +3455,7 @@ pub const Device12 = struct {
         if (descs) |ds| {
             for (0..num) |i| {
                 const sz: u64 = Resource12.computeByteSize(&ds[i]);
-                total += d3d12_h.F_d3d12_align_up_u64(sz, 65536);
+                total += d3d12_h.d3d12_core_h__d3d12_align_up_u64(sz, 65536);
             }
         }
         out.* = .{ .SizeInBytes = @max(total, 65536), .Alignment = 65536 };
@@ -3467,7 +3467,7 @@ pub const Device12 = struct {
     }
 
     fn getCustomHeapProperties(_: *anyopaque, out: *d3d.D3D12_HEAP_PROPERTIES, _: u32, heap_type: d3d.D3D12_HEAP_TYPE) callconv(win_cc) *d3d.D3D12_HEAP_PROPERTIES {
-        const p = d3d12_h.F_d3d12_custom_heap_properties(@intFromEnum(heap_type));
+        const p = d3d12_h.d3d12_core_h__d3d12_custom_heap_properties(@intFromEnum(heap_type));
         out.* = .{
             .Type = @enumFromInt(p.heap_type),
             .CPUPageProperty = @enumFromInt(p.cpu_page_property),
@@ -3593,7 +3593,7 @@ pub const Device12 = struct {
 
         for (0..num_subs) |i| {
             const sub = first_sub + @as(u32, @intCast(i));
-            const st = d3d12_h.F_d3d12_copyable_footprint_step(
+            const st = d3d12_h.d3d12_core_h__d3d12_copyable_footprint_step(
                 @intFromEnum(desc.Dimension),
                 desc.Width,
                 desc.Height,

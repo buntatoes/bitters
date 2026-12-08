@@ -302,16 +302,16 @@ pub const SurfaceLayout = struct {
 
 /// Returns block byte size (8 or 16) for 4x4 BC1-BC7 block-compressed DXGI formats, or 0 for uncompressed.
 pub fn formatBlockBytes(fmt: dxgi.DXGI_FORMAT) u32 {
-    return fmt_h.F_dxgi_format_block_bytes(@intFromEnum(fmt));
+    return fmt_h.format_core_h__dxgi_format_block_bytes(@intFromEnum(fmt));
 }
 
 pub fn formatRowPitchAndRows(fmt: dxgi.DXGI_FORMAT, width: u32, height: u32) SurfaceLayout {
-    const r = fmt_h.F_dxgi_format_row_pitch_and_rows(@intFromEnum(fmt), width, height);
+    const r = fmt_h.format_core_h__dxgi_format_row_pitch_and_rows(@intFromEnum(fmt), width, height);
     return .{ .row_pitch = r.row_pitch, .row_count = r.row_count, .block_dim = r.block_dim };
 }
 
 pub fn formatBytesPerPixel(fmt: dxgi.DXGI_FORMAT) u32 {
-    return fmt_h.F_dxgi_format_bytes_per_pixel(@intFromEnum(fmt));
+    return fmt_h.format_core_h__dxgi_format_bytes_per_pixel(@intFromEnum(fmt));
 }
 
 test "D3D11 ABI struct sizes and format BPP" {

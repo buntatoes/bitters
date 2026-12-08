@@ -55,7 +55,7 @@ pub fn selectMemoryType(
     rebar_used_bytes: u64,
     vram_pressure: bool,
 ) ?MemorySelection {
-    var types_buf: [vk.MAX_MEMORY_TYPES]alloc_h.T_MemTypeDesc = undefined;
+    var types_buf: [vk.MAX_MEMORY_TYPES]alloc_h.MemTypeDesc = undefined;
     const t_cnt = @min(@as(usize, mem_props.memoryTypeCount), vk.MAX_MEMORY_TYPES);
     for (0..t_cnt) |i| {
         types_buf[i] = .{
@@ -63,7 +63,7 @@ pub fn selectMemoryType(
             .heap_index = mem_props.memoryTypes[i].heapIndex,
         };
     }
-    var heaps_buf: [vk.MAX_MEMORY_HEAPS]alloc_h.T_MemHeapDesc = undefined;
+    var heaps_buf: [vk.MAX_MEMORY_HEAPS]alloc_h.MemHeapDesc = undefined;
     const h_cnt = @min(@as(usize, mem_props.memoryHeapCount), vk.MAX_MEMORY_HEAPS);
     for (0..h_cnt) |i| {
         heaps_buf[i] = .{
@@ -77,7 +77,7 @@ pub fn selectMemoryType(
         .full_rebar => 1,
         .unified_memory => 2,
     };
-    const res = alloc_h.F_select_memory_type_core(
+    const res = alloc_h.allocator_core_h__select_memory_type_core(
         &types_buf,
         @intCast(t_cnt),
         &heaps_buf,
@@ -136,7 +136,7 @@ pub const MemoryChunk = struct {
         const align_val = @max(@as(u64, 1), alignment);
 
         for (self.free_ranges.items, 0..) |range, idx| {
-            const plan = alloc_h.F_plan_free_range_alloc(range.offset, range.size, size, align_val);
+            const plan = alloc_h.allocator_core_h__plan_free_range_alloc(range.offset, range.size, size, align_val);
             if (!plan.fits) continue;
 
             if (plan.action == 0) {

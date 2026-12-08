@@ -33,7 +33,7 @@ pub const AROMATIC_DASH_NOTE: [:0]const u8 =
 /// `"angostura"` -> 3 dashes for a classic foam finish, anything else -> 0).
 pub fn dashCount(value: ?[]const u8) u8 {
     const raw = value orelse return 0;
-    return vh.F_dash_count(slicePtr(raw), raw.len);
+    return vh.vendor_core_h__dash_count(slicePtr(raw), raw.len);
 }
 
 var dash_checked = std.atomic.Value(bool).init(false);
@@ -181,7 +181,7 @@ pub const GpuVendor = enum(u8) {
     other,
 
     pub fn fromVendorId(vendor_id: u32) GpuVendor {
-        return @enumFromInt(@intFromEnum(vh.F_vendor_from_id(vendor_id)));
+        return @enumFromInt(vh.vendor_core_h__vendor_from_id(vendor_id));
     }
 
     pub fn displayName(self: GpuVendor) []const u8 {
@@ -228,11 +228,11 @@ pub const IcdDriver = enum(u8) {
     other,
 
     pub fn fromDriverId(driver_id: u32) IcdDriver {
-        return @enumFromInt(@intFromEnum(vh.F_icd_from_driver_id(driver_id)));
+        return @enumFromInt(vh.vendor_core_h__icd_from_driver_id(driver_id));
     }
 
     pub fn fromDriverName(name: []const u8) IcdDriver {
-        return @enumFromInt(@intFromEnum(vh.F_icd_from_driver_name(slicePtr(name), name.len)));
+        return @enumFromInt(vh.vendor_core_h__icd_from_driver_name(slicePtr(name), name.len));
     }
 };
 
@@ -247,7 +247,7 @@ pub const NvidiaArchitecture = enum(u8) {
     future_rtx,
 
     pub fn supportTier(self: NvidiaArchitecture) SupportTier {
-        return @enumFromInt(@intFromEnum(vh.F_nvidia_support_tier(@enumFromInt(@intFromEnum(self)))));
+        return @enumFromInt(vh.vendor_core_h__nvidia_support_tier(@intFromEnum(self)));
     }
 };
 
@@ -263,7 +263,7 @@ pub const IntelArchitecture = enum(u8) {
     xe3_lpg,
 
     pub fn supportTier(self: IntelArchitecture) SupportTier {
-        return @enumFromInt(@intFromEnum(vh.F_intel_support_tier(@enumFromInt(@intFromEnum(self)))));
+        return @enumFromInt(vh.vendor_core_h__intel_support_tier(@intFromEnum(self)));
     }
 };
 
@@ -279,24 +279,24 @@ pub const IntelClassification = struct {
 
 /// Classifies an AMD PCI device ID into GCN vs RDNA1/2/3/4/APU families.
 pub fn classifyAmdArchitecture(device_id: u32, device_type: PhysicalDeviceType) AmdArchitecture {
-    return @enumFromInt(@intFromEnum(vh.F_classify_amd_arch(device_id, @intFromEnum(device_type))));
+    return @enumFromInt(vh.vendor_core_h__classify_amd_arch(device_id, @intFromEnum(device_type)));
 }
 
 /// Classifies an NVIDIA PCI device ID into its GPU generation and support tier.
 pub fn classifyNvidiaArchitecture(device_id: u32) NvidiaClassification {
-    const h_arch = vh.F_classify_nvidia_arch(device_id);
+    const h_arch = vh.vendor_core_h__classify_nvidia_arch(device_id);
     return .{
-        .architecture = @enumFromInt(@intFromEnum(h_arch)),
-        .tier = @enumFromInt(@intFromEnum(vh.F_nvidia_support_tier(h_arch))),
+        .architecture = @enumFromInt(h_arch),
+        .tier = @enumFromInt(vh.vendor_core_h__nvidia_support_tier(h_arch)),
     };
 }
 
 /// Classifies an Intel PCI device ID into its GPU generation and support tier.
 pub fn classifyIntelArchitecture(device_id: u32) IntelClassification {
-    const h_arch = vh.F_classify_intel_arch(device_id);
+    const h_arch = vh.vendor_core_h__classify_intel_arch(device_id);
     return .{
-        .architecture = @enumFromInt(@intFromEnum(h_arch)),
-        .tier = @enumFromInt(@intFromEnum(vh.F_intel_support_tier(h_arch))),
+        .architecture = @enumFromInt(h_arch),
+        .tier = @enumFromInt(vh.vendor_core_h__intel_support_tier(h_arch)),
     };
 }
 
@@ -316,7 +316,7 @@ pub fn scorePhysicalDevice(
     api_version: u32,
     device_type: PhysicalDeviceType,
 ) u32 {
-    return vh.F_score_physical_device(vendor_id, device_id, api_version, @intFromEnum(device_type));
+    return vh.vendor_core_h__score_physical_device(vendor_id, device_id, api_version, @intFromEnum(device_type));
 }
 
 pub const DxgiMemorySplit = struct {
@@ -379,7 +379,7 @@ pub fn analyzeMemoryProperties(mem_props: anytype) MemoryAnalysis {
 /// Computes a safe DXGI DedicatedVideoMemory / SharedSystemMemory split so
 /// unified-memory integrated GPUs never report 0 bytes of dedicated VRAM.
 pub fn computeDxgiMemorySplit(mem: MemoryAnalysis, unified_memory_igpu: bool) DxgiMemorySplit {
-    const split = vh.F_compute_dxgi_memory_split(mem.total_device_local_bytes, mem.total_host_only_bytes, unified_memory_igpu);
+    const split = vh.vendor_core_h__compute_dxgi_memory_split(mem.total_device_local_bytes, mem.total_host_only_bytes, unified_memory_igpu);
     return .{
         .dedicated_video_memory = split.dedicated_video_memory,
         .shared_system_memory = split.shared_system_memory,

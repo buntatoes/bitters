@@ -103,7 +103,7 @@ pub const D3DFORMAT = enum(u32) {
 };
 
 pub fn toDxgiFormat(fmt: D3DFORMAT) dxgi.DXGI_FORMAT {
-    return @enumFromInt(d3d9_h.F_d3d9_format_to_dxgi(@intFromEnum(fmt)));
+    return @enumFromInt(d3d9_h.d3d9_core_h__d3d9_format_to_dxgi(@intFromEnum(fmt)));
 }
 
 pub fn toVkFormat(fmt: D3DFORMAT) vk.Format {
@@ -111,11 +111,11 @@ pub fn toVkFormat(fmt: D3DFORMAT) vk.Format {
 }
 
 pub fn formatBytesPerPixel(fmt: D3DFORMAT) u32 {
-    return d3d9_h.F_d3d9_format_bpp(@intFromEnum(fmt));
+    return d3d9_h.d3d9_core_h__d3d9_format_bpp(@intFromEnum(fmt));
 }
 
 pub fn isDepthFormat(fmt: D3DFORMAT) bool {
-    return d3d9_h.F_d3d9_format_is_depth(@intFromEnum(fmt));
+    return d3d9_h.d3d9_core_h__d3d9_format_is_depth(@intFromEnum(fmt));
 }
 
 pub const D3DPOOL = enum(u32) {
@@ -305,7 +305,7 @@ pub const D3DFVF = struct {
 };
 
 pub fn fvfVertexSize(fvf: u32) u32 {
-    return d3d9_h.F_d3d9_fvf_vertex_size(fvf);
+    return d3d9_h.d3d9_core_h__d3d9_fvf_vertex_size(fvf);
 }
 
 pub const D3DDECLTYPE = enum(u8) {
@@ -331,7 +331,7 @@ pub const D3DDECLTYPE = enum(u8) {
 };
 
 pub fn declTypeToDxgiFormat(dt: D3DDECLTYPE) dxgi.DXGI_FORMAT {
-    return @enumFromInt(d3d9_h.F_d3d9_decl_type_to_dxgi(@intFromEnum(dt)));
+    return @enumFromInt(d3d9_h.d3d9_core_h__d3d9_decl_type_to_dxgi(@intFromEnum(dt)));
 }
 
 pub const D3DMATRIX = extern struct {
@@ -349,13 +349,13 @@ pub const D3DMATRIX = extern struct {
     /// Standard row-major D3D matrix multiplication `a * b` via native H (`d3d9_core.hln`).
     pub fn mul(a: D3DMATRIX, b: D3DMATRIX) D3DMATRIX {
         var out: D3DMATRIX = undefined;
-        d3d9_h.F_d3d9_matrix_mul(@ptrCast(@constCast(&a.m)), @ptrCast(@constCast(&b.m)), @ptrCast(&out.m));
+        d3d9_h.d3d9_core_h__d3d9_matrix_mul(@ptrCast(@constCast(&a.m)), @ptrCast(@constCast(&b.m)), @ptrCast(&out.m));
         return out;
     }
 
     pub fn transpose(a: D3DMATRIX) D3DMATRIX {
         var out: D3DMATRIX = undefined;
-        d3d9_h.F_d3d9_matrix_transpose(@ptrCast(@constCast(&a.m)), @ptrCast(&out.m));
+        d3d9_h.d3d9_core_h__d3d9_matrix_transpose(@ptrCast(@constCast(&a.m)), @ptrCast(&out.m));
         return out;
     }
 };
@@ -632,7 +632,7 @@ pub const D3DCAPS9 = extern struct {
 
 pub fn argbToFloat4(color: u32) [4]f32 {
     var out: [4]f32 = undefined;
-    d3d9_h.F_d3d9_argb_to_float4(color, &out);
+    d3d9_h.d3d9_core_h__d3d9_argb_to_float4(color, &out);
     return out;
 }
 

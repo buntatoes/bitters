@@ -21,11 +21,32 @@ pub const BufferAccess = struct {
     is_write: bool = false,
 };
 
+const TrackedImageState = struct {
+    layout: vk.ImageLayout = .undefined,
+    stage: u64 = vk.PipelineStageFlags2.NONE,
+    access: u64 = vk.AccessFlags2.NONE,
+    is_write: bool = false,
+    write_stage: u64 = vk.PipelineStageFlags2.NONE,
+    write_access: u64 = vk.AccessFlags2.NONE,
+    vis_stage: u64 = vk.PipelineStageFlags2.NONE,
+    vis_access: u64 = vk.AccessFlags2.NONE,
+};
+
+const TrackedBufferState = struct {
+    stage: u64 = vk.PipelineStageFlags2.NONE,
+    access: u64 = vk.AccessFlags2.NONE,
+    is_write: bool = false,
+    write_stage: u64 = vk.PipelineStageFlags2.NONE,
+    write_access: u64 = vk.AccessFlags2.NONE,
+    vis_stage: u64 = vk.PipelineStageFlags2.NONE,
+    vis_access: u64 = vk.AccessFlags2.NONE,
+};
+
 /// Tracks per-image and per-buffer Sync2 state and batches pending barriers before draw/dispatch/transfer.
 pub const BarrierTracker = struct {
     gpa: std.mem.Allocator,
-    image_states: std.AutoHashMapUnmanaged(vk.Image, ImageAccess) = .{},
-    buffer_states: std.AutoHashMapUnmanaged(vk.Buffer, BufferAccess) = .{},
+    image_states: std.AutoHashMapUnmanaged(vk.Image, TrackedImageState) = .{},
+    buffer_states: std.AutoHashMapUnmanaged(vk.Buffer, TrackedBufferState) = .{},
     pending_images: std.ArrayListUnmanaged(vk.ImageMemoryBarrier2) = .empty,
     pending_buffers: std.ArrayListUnmanaged(vk.BufferMemoryBarrier2) = .empty,
 
@@ -67,13 +88,17 @@ pub const BarrierTracker = struct {
         next: ImageAccess,
     ) !bool {
         const gop = try self.image_states.getOrPut(self.gpa, image);
-        const prev: ImageAccess = if (gop.found_existing) gop.value_ptr.* else .{};
+        const prev: TrackedImageState = if (gop.found_existing) gop.value_ptr.* else .{};
 
-        const ev = barriers_h.F_eval_image_transition(
+        const ev = barriers_h.barriers_core_h__eval_image_transition(
             @intFromEnum(prev.layout),
             prev.stage,
             prev.access,
             prev.is_write,
+            prev.write_stage,
+            prev.write_access,
+            prev.vis_stage,
+            prev.vis_access,
             @intFromEnum(next.layout),
             next.stage,
             next.access,
@@ -84,6 +109,10 @@ pub const BarrierTracker = struct {
             .stage = ev.new_stage,
             .access = ev.new_access,
             .is_write = ev.new_is_write,
+            .write_stage = ev.new_write_stage,
+            .write_access = ev.new_write_access,
+            .vis_stage = ev.new_vis_stage,
+            .vis_access = ev.new_vis_access,
         };
         if (!ev.emit_barrier) return false;
 
@@ -107,12 +136,16 @@ pub const BarrierTracker = struct {
         next: BufferAccess,
     ) !bool {
         const gop = try self.buffer_states.getOrPut(self.gpa, buffer);
-        const prev: BufferAccess = if (gop.found_existing) gop.value_ptr.* else .{};
+        const prev: TrackedBufferState = if (gop.found_existing) gop.value_ptr.* else .{};
 
-        const ev = barriers_h.F_eval_buffer_access(
+        const ev = barriers_h.barriers_core_h__eval_buffer_access(
             prev.stage,
             prev.access,
             prev.is_write,
+            prev.write_stage,
+            prev.write_access,
+            prev.vis_stage,
+            prev.vis_access,
             next.stage,
             next.access,
             next.is_write,
@@ -121,6 +154,10 @@ pub const BarrierTracker = struct {
             .stage = ev.new_stage,
             .access = ev.new_access,
             .is_write = ev.new_is_write,
+            .write_stage = ev.new_write_stage,
+            .write_access = ev.new_write_access,
+            .vis_stage = ev.new_vis_stage,
+            .vis_access = ev.new_vis_access,
         };
         if (!ev.emit_barrier) return false;
 

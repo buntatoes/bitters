@@ -130,7 +130,7 @@ fn isEnvFlagEnabled(name: [*:0]const u8) bool {
 
 /// Returns true if an adapter with `vendor_id` should be hidden by VODKA_HIDE_NVIDIA_GPU / VODKA_HIDE_AMD_GPU.
 pub fn shouldHideAdapterVendor(vendor_id: u32, hide_nvidia: bool, hide_amd: bool) bool {
-    return adapter_h.F_dxgi_should_hide_vendor(vendor_id, hide_nvidia, hide_amd);
+    return adapter_h.adapter_core_h__dxgi_should_hide_vendor(vendor_id, hide_nvidia, hide_amd);
 }
 
 pub const FactoryState = struct {

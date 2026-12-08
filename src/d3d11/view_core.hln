@@ -382,3 +382,40 @@ def d3d11_compute_pipeline_key(vs_key: U64, gs_key: U64, ps_key: U64, il_hash: U
   end
   return h
 end
+
+# VkComponentSwizzle values: 0=IDENTITY, 1=ZERO, 2=ONE, 3=R, 4=G, 5=B, 6=A.
+@[repr(C)]
+struct ViewComponentSwizzle
+  r: U32
+  g: U32
+  b: U32
+  a: U32
+end
+
+# Resolves VkComponentMapping for D3D11 views:
+# - A8_UNORM SRVs map R -> A (0, 0, 0, R)
+# - Stencil SRVs (X24_TYPELESS_G8_UINT / X32_TYPELESS_G8X24_UINT) map R -> G (0, R, 0, 0)
+def d3d11_resolve_view_swizzle(kind: U32, is_a8: Bool, aspect_mask: U32) -> ViewComponentSwizzle
+  if is_a8
+    return ViewComponentSwizzle.new(1, 1, 1, 3)
+  end
+  if kind == 0 and aspect_mask == vk_aspect_stencil
+    return ViewComponentSwizzle.new(1, 3, 1, 1)
+  end
+  return ViewComponentSwizzle.new(0, 0, 0, 0)
+end
+
+# Returns VkQueryControlFlags for vkCmdBeginQuery (VK_QUERY_CONTROL_PRECISE_BIT = 0x1
+# for D3D11_QUERY_OCCLUSION when occlusionQueryPrecise is enabled).
+def d3d11_occlusion_query_begin_flags(query_type: U32, precise_supported: Bool) -> U32
+  if query_type == 1 and precise_supported
+    return 1
+  end
+  return 0
+end
+
+# Returns true when ID3D11DeviceContext::Flush should kick an asynchronous submission
+# for recorded occlusion query batches without interrupting an open query.
+def d3d11_should_flush_occlusion_batch(frame_active: Bool, has_active_query: Bool, occ_used: U32) -> Bool
+  return frame_active and !has_active_query and occ_used > 0
+end

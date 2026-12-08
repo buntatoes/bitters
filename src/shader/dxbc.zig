@@ -15,7 +15,7 @@ inline fn tagToU32Le(tag: [4]u8) u32 {
     return std.mem.readInt(u32, &tag, .little);
 }
 
-inline fn spanToChunkView(bytes: []const u8, span: dxbc_h.T_DxbcChunkSpan) ?ChunkView {
+inline fn spanToChunkView(bytes: []const u8, span: dxbc_h.DxbcChunkSpan) ?ChunkView {
     if (!span.found) return null;
     var fcc: [4]u8 = undefined;
     std.mem.writeInt(u32, &fcc, span.fourcc_le, .little);
@@ -103,15 +103,15 @@ pub const DxbcContainer = struct {
     /// Validates container magic, total size, chunk count, and every chunk offset/size
     /// without allocating (implemented in dxbc_container.hln).
     pub fn parse(bytes: []const u8) ParseError!DxbcContainer {
-        const info = dxbc_h.F_dxbc_parse_container(dxbcPtr(bytes), bytes.len);
+        const info = dxbc_h.dxbc_container_h__dxbc_parse_container(dxbcPtr(bytes), bytes.len);
         switch (info.status) {
-            .ok => {},
-            .too_short => return error.TooShort,
-            .invalid_magic => return error.InvalidMagic,
-            .invalid_container_size => return error.InvalidContainerSize,
-            .invalid_chunk_table => return error.InvalidChunkTable,
-            .invalid_chunk_bounds => return error.InvalidChunkBounds,
-            _ => return error.InvalidChunkBounds,
+            dxbc_h.E_main__DxbcParseStatus_ok => {},
+            dxbc_h.E_main__DxbcParseStatus_too_short => return error.TooShort,
+            dxbc_h.E_main__DxbcParseStatus_invalid_magic => return error.InvalidMagic,
+            dxbc_h.E_main__DxbcParseStatus_invalid_container_size => return error.InvalidContainerSize,
+            dxbc_h.E_main__DxbcParseStatus_invalid_chunk_table => return error.InvalidChunkTable,
+            dxbc_h.E_main__DxbcParseStatus_invalid_chunk_bounds => return error.InvalidChunkBounds,
+            else => return error.InvalidChunkBounds,
         }
 
         var checksum: [16]u8 = undefined;
@@ -128,27 +128,27 @@ pub const DxbcContainer = struct {
 
     /// Returns chunk at `index` (zero-copy slice into `self.bytes`).
     pub fn getChunk(self: DxbcContainer, index: u32) ?ChunkView {
-        return spanToChunkView(self.bytes, dxbc_h.F_dxbc_get_chunk(dxbcPtr(self.bytes), self.bytes.len, self.chunk_count, index));
+        return spanToChunkView(self.bytes, dxbc_h.dxbc_container_h__dxbc_get_chunk(dxbcPtr(self.bytes), self.bytes.len, self.chunk_count, index));
     }
 
     /// Finds the first chunk matching `tag`.
     pub fn findChunk(self: DxbcContainer, tag: [4]u8) ?ChunkView {
-        return spanToChunkView(self.bytes, dxbc_h.F_dxbc_find_chunk(dxbcPtr(self.bytes), self.bytes.len, self.chunk_count, tagToU32Le(tag)));
+        return spanToChunkView(self.bytes, dxbc_h.dxbc_container_h__dxbc_find_chunk(dxbcPtr(self.bytes), self.bytes.len, self.chunk_count, tagToU32Le(tag)));
     }
 
     /// Returns the shader bytecode chunk (`SHEX` preferred over `SHDR`).
     pub fn shaderChunk(self: DxbcContainer) ?ChunkView {
-        return spanToChunkView(self.bytes, dxbc_h.F_dxbc_find_shader_chunk(dxbcPtr(self.bytes), self.bytes.len, self.chunk_count));
+        return spanToChunkView(self.bytes, dxbc_h.dxbc_container_h__dxbc_find_shader_chunk(dxbcPtr(self.bytes), self.bytes.len, self.chunk_count));
     }
 
     /// Returns the input signature chunk (`ISG1` preferred over `ISGN`).
     pub fn inputSignatureChunk(self: DxbcContainer) ?ChunkView {
-        return spanToChunkView(self.bytes, dxbc_h.F_dxbc_find_isgn_chunk(dxbcPtr(self.bytes), self.bytes.len, self.chunk_count));
+        return spanToChunkView(self.bytes, dxbc_h.dxbc_container_h__dxbc_find_isgn_chunk(dxbcPtr(self.bytes), self.bytes.len, self.chunk_count));
     }
 
     /// Returns the output signature chunk (`OSG1` > `OSG5` > `OSGN`).
     pub fn outputSignatureChunk(self: DxbcContainer) ?ChunkView {
-        return spanToChunkView(self.bytes, dxbc_h.F_dxbc_find_osgn_chunk(dxbcPtr(self.bytes), self.bytes.len, self.chunk_count));
+        return spanToChunkView(self.bytes, dxbc_h.dxbc_container_h__dxbc_find_osgn_chunk(dxbcPtr(self.bytes), self.bytes.len, self.chunk_count));
     }
 };
 
@@ -205,7 +205,7 @@ pub fn parseSignatureChunk(allocator: std.mem.Allocator, chunk: ChunkView) Parse
         1
     else
         0;
-    const elem_count = dxbc_tok_h.F_dxbc_sig_validate_header(dxbcPtr(data), data.len, kind);
+    const elem_count = dxbc_tok_h.dxbc_token_h__dxbc_sig_validate_header(dxbcPtr(data), data.len, kind);
     if (elem_count == 0xFFFF_FFFF) return error.InvalidSignatureChunk;
 
     const out = try allocator.alloc(SignatureElement, elem_count);
@@ -213,7 +213,7 @@ pub fn parseSignatureChunk(allocator: std.mem.Allocator, chunk: ChunkView) Parse
 
     var i: u32 = 0;
     while (i < elem_count) : (i += 1) {
-        const raw = dxbc_tok_h.F_dxbc_sig_parse_element(dxbcPtr(data), data.len, kind, i);
+        const raw = dxbc_tok_h.dxbc_token_h__dxbc_sig_parse_element(dxbcPtr(data), data.len, kind, i);
         if (raw.status == 3) return error.InvalidSignatureChunk;
         if (raw.status == 4) return error.InvalidStringOffset;
         const off: usize = raw.name_offset;
@@ -246,7 +246,7 @@ pub const RdefHeader = struct {
 
 pub fn parseRdefHeader(chunk: ChunkView) ParseError!RdefHeader {
     const data = chunk.data;
-    const raw = dxbc_tok_h.F_dxbc_parse_rdef_header(dxbcPtr(data), data.len);
+    const raw = dxbc_tok_h.dxbc_token_h__dxbc_parse_rdef_header(dxbcPtr(data), data.len);
     if (raw.status == 3) return error.InvalidChunkBounds;
     if (raw.status == 4) return error.InvalidStringOffset;
     const coff: usize = raw.creator_offset;
@@ -760,7 +760,7 @@ fn readDword(data: []const u8, dword_idx: usize) ParseError!u32 {
     return std.mem.readInt(u32, data[byte_off..][0..4], .little);
 }
 
-inline fn relFromH(r: dxbc_tok_h.T_DxbcRelIdxRaw) RelIndex {
+inline fn relFromH(r: dxbc_tok_h.DxbcRelIdxRaw) RelIndex {
     return .{
         .present = r.present,
         .operand_type = @enumFromInt(@as(u8, @truncate(r.operand_type))),
@@ -771,7 +771,7 @@ inline fn relFromH(r: dxbc_tok_h.T_DxbcRelIdxRaw) RelIndex {
 }
 
 fn decodeOperand(data: []const u8, cursor: *usize, end_dword: usize) ParseError!Operand {
-    const raw = dxbc_tok_h.F_dxbc_decode_operand(dxbcPtr(data), data.len, cursor.*, end_dword);
+    const raw = dxbc_tok_h.dxbc_token_h__dxbc_decode_operand(dxbcPtr(data), data.len, cursor.*, end_dword);
     cursor.* = raw.next_cursor;
     if (raw.status == 1) return error.UnexpectedEndOfStream;
     if (raw.status == 2) {

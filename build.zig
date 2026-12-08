@@ -84,7 +84,7 @@ pub fn build(b: *std.Build) void {
     const pe_archs = b.option([]const u8, "pe-archs", "Comma-separated Windows PE architectures: x86_64,i386,aarch64 (default: all)") orelse "all";
 
     // Compile H (.hln) core modules directly to native LLVM object files (.o / .obj)
-    // alongside thin zero-body Zig ABI bindings (`--emit-zig-abi`).
+    // alongside standard C11 headers (`--emit-c-header`) imported via translate-c.
     var host_h_mods: [h_modules.len]*std.Build.Module = undefined;
     for (h_modules, 0..) |spec, idx| {
         host_h_mods[idx] = compileNativeHModule(b, spec.import_name, spec.src_path, target, optimize);
@@ -246,19 +246,20 @@ fn compileNativeHModule(
         cmd.addArg("--pic");
     }
     cmd.addArgs(&.{ "--symbol-prefix", b.fmt("{s}__", .{name}) });
-    cmd.addArg("--emit-zig-abi");
-    const abi_zig = cmd.addOutputFileArg(b.fmt("{s}_abi.zig", .{name}));
+    cmd.addArg("--emit-c-header");
+    const hdr_h = cmd.addOutputFileArg(b.fmt("{s}.h", .{name}));
     cmd.addFileArg(b.path(h_src));
     cmd.addArg("-o");
     const obj_ext = if (target.result.os.tag == .windows) "obj" else "o";
     const obj_file = cmd.addOutputFileArg(b.fmt("{s}.{s}", .{ name, obj_ext }));
 
-    const mod = b.createModule(.{
-        .root_source_file = abi_zig,
+    const tc = b.addTranslateC(.{
+        .root_source_file = hdr_h,
         .target = target,
         .optimize = optimize,
         .link_libc = false,
     });
+    const mod = tc.createModule();
     mod.addObjectFile(obj_file);
     return mod;
 }

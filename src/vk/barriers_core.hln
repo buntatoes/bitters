@@ -15,6 +15,10 @@ struct ImageTransitionEval
   new_stage: U64
   new_access: U64
   new_is_write: Bool
+  new_write_stage: U64
+  new_write_access: U64
+  new_vis_stage: U64
+  new_vis_access: U64
   barrier_src_stage: U64
   barrier_src_access: U64
   barrier_old_layout: U32
@@ -26,6 +30,10 @@ struct BufferAccessEval
   new_stage: U64
   new_access: U64
   new_is_write: Bool
+  new_write_stage: U64
+  new_write_access: U64
+  new_vis_stage: U64
+  new_vis_access: U64
   barrier_src_stage: U64
   barrier_src_access: U64
 end
@@ -36,39 +44,119 @@ def eval_image_transition(
   prev_stage: U64,
   prev_access: U64,
   prev_is_write: Bool,
+  prev_write_stage: U64,
+  prev_write_access: U64,
+  prev_vis_stage: U64,
+  prev_vis_access: U64,
   next_layout: U32,
   next_stage: U64,
   next_access: U64,
   next_is_write: Bool
 ) -> ImageTransitionEval
   layout_changed = prev_layout != next_layout
-  needs_sync = layout_changed or prev_is_write or (next_is_write and prev_access != access2_none)
 
-  if !needs_sync
+  if next_is_write
+    needs_sync = layout_changed or prev_is_write or prev_access != access2_none
+    if !needs_sync
+      return ImageTransitionEval.new(
+        false,
+        next_layout,
+        next_stage,
+        next_access,
+        true,
+        next_stage,
+        next_access,
+        stage2_none,
+        access2_none,
+        0,
+        0,
+        prev_layout
+      )
+    end
+    src_stage = prev_stage
+    if src_stage == stage2_none
+      src_stage = stage2_top_of_pipe
+    end
     return ImageTransitionEval.new(
-      false,
+      true,
       next_layout,
-      prev_stage | next_stage,
-      prev_access | next_access,
-      next_is_write,
-      0,
-      0,
+      next_stage,
+      next_access,
+      true,
+      next_stage,
+      next_access,
+      stage2_none,
+      access2_none,
+      src_stage,
+      prev_access,
       prev_layout
     )
   end
 
-  src_stage = prev_stage
-  if src_stage == stage2_none
-    src_stage = stage2_top_of_pipe
+  if layout_changed or prev_is_write
+    src_stage = prev_stage
+    if src_stage == stage2_none
+      src_stage = stage2_top_of_pipe
+    end
+    w_stage = prev_write_stage
+    w_access = prev_write_access
+    if prev_is_write
+      w_stage = prev_stage
+      w_access = prev_access
+    elsif layout_changed
+      w_stage = stage2_none
+      w_access = access2_none
+    end
+    return ImageTransitionEval.new(
+      true,
+      next_layout,
+      next_stage,
+      next_access,
+      false,
+      w_stage,
+      w_access,
+      next_stage,
+      next_access,
+      src_stage,
+      prev_access,
+      prev_layout
+    )
   end
+
+  # Multi-reader RAW check: if a prior write exists and this reader introduces
+  # a stage or access not yet made visible since that write, emit a RAW barrier
+  # from the writer while accumulating all active reader stages for the next WAR.
+  uncovered_stage = (next_stage & prev_vis_stage) != next_stage
+  uncovered_access = (next_access & prev_vis_access) != next_access
+  if prev_write_stage != stage2_none and (uncovered_stage or uncovered_access)
+    return ImageTransitionEval.new(
+      true,
+      next_layout,
+      prev_stage | next_stage,
+      prev_access | next_access,
+      false,
+      prev_write_stage,
+      prev_write_access,
+      prev_vis_stage | next_stage,
+      prev_vis_access | next_access,
+      prev_write_stage,
+      prev_write_access,
+      prev_layout
+    )
+  end
+
   ImageTransitionEval.new(
-    true,
+    false,
     next_layout,
-    next_stage,
-    next_access,
-    next_is_write,
-    src_stage,
-    prev_access,
+    prev_stage | next_stage,
+    prev_access | next_access,
+    false,
+    prev_write_stage,
+    prev_write_access,
+    prev_vis_stage | next_stage,
+    prev_vis_access | next_access,
+    0,
+    0,
     prev_layout
   )
 end
@@ -78,29 +166,86 @@ def eval_buffer_access(
   prev_stage: U64,
   prev_access: U64,
   prev_is_write: Bool,
+  prev_write_stage: U64,
+  prev_write_access: U64,
+  prev_vis_stage: U64,
+  prev_vis_access: U64,
   next_stage: U64,
   next_access: U64,
   next_is_write: Bool
 ) -> BufferAccessEval
-  needs_sync = prev_is_write or (next_is_write and prev_access != access2_none)
-
-  if !needs_sync
+  if next_is_write
+    needs_sync = prev_is_write or prev_access != access2_none
+    if !needs_sync
+      return BufferAccessEval.new(
+        false,
+        next_stage,
+        next_access,
+        true,
+        next_stage,
+        next_access,
+        stage2_none,
+        access2_none,
+        0,
+        0
+      )
+    end
     return BufferAccessEval.new(
+      true,
+      next_stage,
+      next_access,
+      true,
+      next_stage,
+      next_access,
+      stage2_none,
+      access2_none,
+      prev_stage,
+      prev_access
+    )
+  end
+
+  if prev_is_write
+    return BufferAccessEval.new(
+      true,
+      next_stage,
+      next_access,
       false,
+      prev_stage,
+      prev_access,
+      next_stage,
+      next_access,
+      prev_stage,
+      prev_access
+    )
+  end
+
+  uncovered_stage = (next_stage & prev_vis_stage) != next_stage
+  uncovered_access = (next_access & prev_vis_access) != next_access
+  if prev_write_stage != stage2_none and (uncovered_stage or uncovered_access)
+    return BufferAccessEval.new(
+      true,
       prev_stage | next_stage,
       prev_access | next_access,
-      next_is_write,
-      0,
-      0
+      false,
+      prev_write_stage,
+      prev_write_access,
+      prev_vis_stage | next_stage,
+      prev_vis_access | next_access,
+      prev_write_stage,
+      prev_write_access
     )
   end
 
   BufferAccessEval.new(
-    true,
-    next_stage,
-    next_access,
-    next_is_write,
-    prev_stage,
-    prev_access
+    false,
+    prev_stage | next_stage,
+    prev_access | next_access,
+    false,
+    prev_write_stage,
+    prev_write_access,
+    prev_vis_stage | next_stage,
+    prev_vis_access | next_access,
+    0,
+    0
   )
 end

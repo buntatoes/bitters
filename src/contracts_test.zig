@@ -5892,7 +5892,7 @@ test "contract: freestanding H core modules parity across SIMD, DXGI, Vulkan, D3
 
 test "contract: freestanding H Batch 3 parity across D3D8/9/10/11/12, Shader IR, and SPIR-V" {
     // 1. D3D10 -> D3D11 descriptor translation + exact C ABI struct parity
-    try std.testing.expectEqual(@sizeOf(d3d.D3D11_RENDER_TARGET_BLEND_DESC), @sizeOf(d3d10_h.T_D3d11RtBlendRaw));
+    try std.testing.expectEqual(@sizeOf(d3d.D3D11_RENDER_TARGET_BLEND_DESC), @sizeOf(d3d10_h.D3d11RtBlendRaw));
     var b10 = d3d10_types.D3D10_BLEND_DESC{
         .AlphaToCoverageEnable = 1,
         .SrcBlend = 5,
@@ -5921,39 +5921,39 @@ test "contract: freestanding H Batch 3 parity across D3D8/9/10/11/12, Shader IR,
     try std.testing.expectEqual(@as(u8, 0x05), b11_1.RenderTarget[3].RenderTargetWriteMask);
 
     // 2. D3D11 feature/format support, query sizes, subresource decomposition, view normalization, input offset
-    try std.testing.expectEqual(@as(u32, 0x07FF_FFFF), res_h.F_d3d11_format_support_mask(true, true));
-    try std.testing.expectEqual(@as(u32, 0x05FF_FFFF), res_h.F_d3d11_format_support_mask(true, false));
-    try std.testing.expectEqual(@as(u32, 0), res_h.F_d3d11_format_support_mask(false, true));
-    try std.testing.expectEqual(@as(u32, 0x07FF), res_h.F_d3d11_format_support2_mask(true, true));
-    try std.testing.expectEqual(@as(u32, 1), res_h.F_d3d11_msaa_quality_levels(4));
-    try std.testing.expectEqual(@as(u32, 0), res_h.F_d3d11_msaa_quality_levels(8));
+    try std.testing.expectEqual(@as(u32, 0x07FF_FFFF), res_h.resources_core_h__d3d11_format_support_mask(true, true));
+    try std.testing.expectEqual(@as(u32, 0x05FF_FFFF), res_h.resources_core_h__d3d11_format_support_mask(true, false));
+    try std.testing.expectEqual(@as(u32, 0), res_h.resources_core_h__d3d11_format_support_mask(false, true));
+    try std.testing.expectEqual(@as(u32, 0x07FF), res_h.resources_core_h__d3d11_format_support2_mask(true, true));
+    try std.testing.expectEqual(@as(u32, 1), res_h.resources_core_h__d3d11_msaa_quality_levels(4));
+    try std.testing.expectEqual(@as(u32, 0), res_h.resources_core_h__d3d11_msaa_quality_levels(8));
 
     var feat_buf: [56]u8 = @splat(0xAA);
-    try std.testing.expectEqual(abi.HResult.S_OK, res_h.F_d3d11_check_feature_support(5, &feat_buf, 56, 0, 0));
+    try std.testing.expectEqual(abi.HResult.S_OK, res_h.resources_core_h__d3d11_check_feature_support(5, &feat_buf, 56, 0, 0));
     try std.testing.expectEqual(@as(u32, 0), std.mem.readInt(u32, feat_buf[0..4], .little));
     try std.testing.expectEqual(@as(u32, 1), std.mem.readInt(u32, feat_buf[8..12], .little));
     try std.testing.expectEqual(@as(u32, 1), std.mem.readInt(u32, feat_buf[36..40], .little));
-    try std.testing.expectEqual(abi.HResult.E_INVALIDARG, res_h.F_d3d11_check_feature_support(5, &feat_buf, 16, 0, 0));
-    try std.testing.expectEqual(abi.HResult.E_INVALIDARG, res_h.F_d3d11_check_feature_support(99, &feat_buf, 8, 0, 0));
+    try std.testing.expectEqual(abi.HResult.E_INVALIDARG, res_h.resources_core_h__d3d11_check_feature_support(5, &feat_buf, 16, 0, 0));
+    try std.testing.expectEqual(abi.HResult.E_INVALIDARG, res_h.resources_core_h__d3d11_check_feature_support(99, &feat_buf, 8, 0, 0));
 
     try std.testing.expectEqual(@as(u32, 4), d3d11_res.QueryObject.dataSizeForQuery(0));
     try std.testing.expectEqual(@as(u32, 88), d3d11_res.QueryObject.dataSizeForQuery(4));
     try std.testing.expectEqual(@as(u32, 16), d3d11_res.QueryObject.dataSizeForQuery(6));
 
-    const sub_ok = res_h.F_d3d11_decompose_subresource(7, 5, 3);
+    const sub_ok = res_h.resources_core_h__d3d11_decompose_subresource(7, 5, 3);
     try std.testing.expect(sub_ok.valid);
     try std.testing.expectEqual(@as(u32, 2), sub_ok.mip);
     try std.testing.expectEqual(@as(u32, 1), sub_ok.array_slice);
-    try std.testing.expect(!res_h.F_d3d11_decompose_subresource(15, 5, 3).valid);
+    try std.testing.expect(!res_h.resources_core_h__d3d11_decompose_subresource(15, 5, 3).valid);
 
-    const norm_srv = res_h.F_d3d11_normalize_view_desc(2, 10, 0, 28, 6, 18, 1, 2, 0xFFFF_FFFF, 6, 0xFFFF_FFFF);
+    const norm_srv = res_h.resources_core_h__d3d11_normalize_view_desc(2, 10, 0, 28, 6, 18, 1, 2, 0xFFFF_FFFF, 6, 0xFFFF_FFFF);
     try std.testing.expectEqual(@as(u32, 28), norm_srv.format);
     try std.testing.expectEqual(@as(u32, 4), norm_srv.u1);
     try std.testing.expectEqual(@as(u32, 2), norm_srv.u3);
-    const norm_rtv3d = res_h.F_d3d11_normalize_view_desc(0, 8, 0, 28, 4, 1, 16, 1, 2, 0xFFFF_FFFF, 0);
+    const norm_rtv3d = res_h.resources_core_h__d3d11_normalize_view_desc(0, 8, 0, 28, 4, 1, 16, 1, 2, 0xFFFF_FFFF, 0);
     try std.testing.expectEqual(@as(u32, 6), norm_rtv3d.u2);
 
-    const off_app = res_h.F_d3d11_resolve_input_element_offset(0xFFFF_FFFF, 12, 16);
+    const off_app = res_h.resources_core_h__d3d11_resolve_input_element_offset(0xFFFF_FFFF, 12, 16);
     try std.testing.expectEqual(@as(u32, 12), off_app.byte_offset);
     try std.testing.expectEqual(@as(u32, 28), off_app.next_slot_cursor);
 
@@ -5961,18 +5961,18 @@ test "contract: freestanding H Batch 3 parity across D3D8/9/10/11/12, Shader IR,
     try std.testing.expectEqual(@as(u32, 19), ir.BindingBase.bindingFor(.vertex, .sampled_image_2d, 3));
     try std.testing.expectEqual(@as(u32, 256 + 144 + 2), ir.BindingBase.bindingFor(.fragment, .sampler, 2));
     try std.testing.expectEqual(@as(u32, 512 + 160 + 1), ir.BindingBase.bindingFor(.geometry, .storage_image_2d, 1));
-    try std.testing.expectEqual(@as(i32, 0), ir_h.F_ir_map_stage(1));
-    try std.testing.expectEqual(@as(i32, 2), ir_h.F_ir_map_stage(0));
-    try std.testing.expectEqual(@as(i32, -1), ir_h.F_ir_map_stage(3));
+    try std.testing.expectEqual(@as(i32, 0), ir_h.ir_core_h__ir_map_stage(1));
+    try std.testing.expectEqual(@as(i32, 2), ir_h.ir_core_h__ir_map_stage(0));
+    try std.testing.expectEqual(@as(i32, -1), ir_h.ir_core_h__ir_map_stage(3));
 
     const sv_pos = "sV_PoSiTiOn";
-    try std.testing.expectEqual(@as(u32, @intFromEnum(ir.Builtin.frag_coord)), ir_h.F_ir_map_builtin(2, 0, 0, @constCast(sv_pos.ptr), sv_pos.len));
-    try std.testing.expectEqual(@as(u32, @intFromEnum(ir.Builtin.position)), ir_h.F_ir_map_builtin(0, 1, 0, @constCast(sv_pos.ptr), sv_pos.len));
+    try std.testing.expectEqual(@as(u32, @intFromEnum(ir.Builtin.frag_coord)), ir_h.ir_core_h__ir_map_builtin(2, 0, 0, @constCast(sv_pos.ptr), sv_pos.len));
+    try std.testing.expectEqual(@as(u32, @intFromEnum(ir.Builtin.position)), ir_h.ir_core_h__ir_map_builtin(0, 1, 0, @constCast(sv_pos.ptr), sv_pos.len));
     const sv_rt = "SV_RenderTargetArrayIndex";
-    try std.testing.expectEqual(@as(u32, @intFromEnum(ir.Builtin.layer)), ir_h.F_ir_map_builtin(1, 1, 0, @constCast(sv_rt.ptr), sv_rt.len));
+    try std.testing.expectEqual(@as(u32, @intFromEnum(ir.Builtin.layer)), ir_h.ir_core_h__ir_map_builtin(1, 1, 0, @constCast(sv_rt.ptr), sv_rt.len));
     const sv_gs = "sv_gsinstanceid";
-    try std.testing.expectEqual(@as(u32, @intFromEnum(ir.Builtin.gs_invocation_id)), ir_h.F_ir_map_builtin(1, 0, 0, @constCast(sv_gs.ptr), sv_gs.len));
-    try std.testing.expectEqual(@as(u32, 4), ir_h.F_ir_map_io_type_tag(3, @intFromEnum(ir.Builtin.global_invocation_id)));
+    try std.testing.expectEqual(@as(u32, @intFromEnum(ir.Builtin.gs_invocation_id)), ir_h.ir_core_h__ir_map_builtin(1, 0, 0, @constCast(sv_gs.ptr), sv_gs.len));
+    try std.testing.expectEqual(@as(u32, 4), ir_h.ir_core_h__ir_map_io_type_tag(3, @intFromEnum(ir.Builtin.global_invocation_id)));
 
     // 4. SPIR-V demote scanner, image spec, GS execution modes, builtin IDs, and interpolation decorations
     const spv_with_demote = [_]u32{
@@ -5988,27 +5988,27 @@ test "contract: freestanding H Batch 3 parity across D3D8/9/10/11/12, Shader IR,
     };
     try std.testing.expect(spirv.spirvUsesDemoteCapability(&spv_with_demote));
     try std.testing.expect(!spirv.spirvUsesDemoteCapability(&spv_no_demote));
-    const img_cube_arr = spv_h.F_spv_image_type_spec(@intFromEnum(ir.DescriptorKind.sampled_image_cube_array));
+    const img_cube_arr = spv_h.spirv_core_h__spv_image_type_spec(@intFromEnum(ir.DescriptorKind.sampled_image_cube_array));
     try std.testing.expectEqual(@as(u32, 3), img_cube_arr.dim);
     try std.testing.expectEqual(@as(u32, 1), img_cube_arr.arrayed);
-    try std.testing.expectEqual(@as(u32, 23), spv_h.F_spv_gs_input_exec_mode(7));
-    try std.testing.expectEqual(@as(u32, 28), spv_h.F_spv_gs_output_exec_mode(3));
-    try std.testing.expectEqual(@as(i32, 42), spv_h.F_spv_builtin_id(@intFromEnum(ir.Builtin.vertex_id), 0));
-    try std.testing.expectEqual(@as(i32, 7), spv_h.F_spv_builtin_id(@intFromEnum(ir.Builtin.primitive_id), 1));
-    try std.testing.expectEqual(@as(i32, -1), spv_h.F_spv_builtin_id(@intFromEnum(ir.Builtin.primitive_id), 2));
-    try std.testing.expectEqual(@as(u32, 12), spv_h.F_spv_interp_decorations(7, false));
-    try std.testing.expectEqual(@as(u32, 1), spv_h.F_spv_interp_decorations(2, true));
+    try std.testing.expectEqual(@as(u32, 23), spv_h.spirv_core_h__spv_gs_input_exec_mode(7));
+    try std.testing.expectEqual(@as(u32, 28), spv_h.spirv_core_h__spv_gs_output_exec_mode(3));
+    try std.testing.expectEqual(@as(i32, 42), spv_h.spirv_core_h__spv_builtin_id(@intFromEnum(ir.Builtin.vertex_id), 0));
+    try std.testing.expectEqual(@as(i32, 7), spv_h.spirv_core_h__spv_builtin_id(@intFromEnum(ir.Builtin.primitive_id), 1));
+    try std.testing.expectEqual(@as(i32, -1), spv_h.spirv_core_h__spv_builtin_id(@intFromEnum(ir.Builtin.primitive_id), 2));
+    try std.testing.expectEqual(@as(u32, 12), spv_h.spirv_core_h__spv_interp_decorations(7, false));
+    try std.testing.expectEqual(@as(u32, 1), spv_h.spirv_core_h__spv_interp_decorations(2, true));
 
     // 5. D3D9 DXSO scanner, draw/state maps, ASCII copy + D3D8 caps/surface helpers
     const dxso_comment_stream = [_]u32{ 0xFFFE_0300, (2 << 16) | 0xFFFE, 0x0000_FFFF, 0x1234_5678, 0x0000_FFFF };
-    try std.testing.expectEqual(@as(usize, 5), d3d9_h.F_d3d9_scan_dxso_word_count(@constCast(&dxso_comment_stream)));
-    try std.testing.expectEqual(@as(u32, 12), d3d9_h.F_d3d9_prim_count_to_vertex_count(4, 4));
-    try std.testing.expectEqual(@as(u32, 5), d3d9_h.F_d3d9_topology_to_d3d11(5));
-    try std.testing.expectEqual(@as(u32, 6), d3d9_h.F_d3d9_blend_to_d3d11(6));
-    try std.testing.expectEqual(@as(u32, 2), d3d9_h.F_d3d9_blend_to_d3d11(99));
+    try std.testing.expectEqual(@as(usize, 5), d3d9_h.d3d9_core_h__d3d9_scan_dxso_word_count(@constCast(&dxso_comment_stream)));
+    try std.testing.expectEqual(@as(u32, 12), d3d9_h.d3d9_core_h__d3d9_prim_count_to_vertex_count(4, 4));
+    try std.testing.expectEqual(@as(u32, 5), d3d9_h.d3d9_core_h__d3d9_topology_to_d3d11(5));
+    try std.testing.expectEqual(@as(u32, 6), d3d9_h.d3d9_core_h__d3d9_blend_to_d3d11(6));
+    try std.testing.expectEqual(@as(u32, 2), d3d9_h.d3d9_core_h__d3d9_blend_to_d3d11(99));
     var ascii_buf: [8]u8 = @splat(0xFF);
     const ascii_src = "BittersVulkan";
-    d3d9_h.F_d3d9_copy_ascii_z(&ascii_buf, ascii_buf.len, @constCast(ascii_src.ptr), ascii_src.len);
+    d3d9_h.d3d9_core_h__d3d9_copy_ascii_z(&ascii_buf, ascii_buf.len, @constCast(ascii_src.ptr), ascii_src.len);
     try std.testing.expectEqualSlices(u8, "Bitters", ascii_buf[0..7]);
     try std.testing.expectEqual(@as(u8, 0), ascii_buf[7]);
     const surf8 = d3d8_types.D3DSURFACE_DESC8.fromD3D9(.{ .Format = .A8R8G8B8, .Width = 64, .Height = 32 });
@@ -6018,18 +6018,241 @@ test "contract: freestanding H Batch 3 parity across D3D8/9/10/11/12, Shader IR,
     try std.testing.expectEqual(@as(u32, 2048), caps8.MaxTextureHeight);
 
     // 6. D3D12 alignment, custom heap properties, and copyable footprint placement math
-    try std.testing.expectEqual(@as(u64, 65536), d3d12_h.F_d3d12_align_up_u64(1, 65536));
-    try std.testing.expectEqual(@as(u64, 512), d3d12_h.F_d3d12_align_up_u64(257, 512));
-    const heap_up = d3d12_h.F_d3d12_custom_heap_properties(@intFromEnum(d3d12_types.D3D12_HEAP_TYPE.UPLOAD));
+    try std.testing.expectEqual(@as(u64, 65536), d3d12_h.d3d12_core_h__d3d12_align_up_u64(1, 65536));
+    try std.testing.expectEqual(@as(u64, 512), d3d12_h.d3d12_core_h__d3d12_align_up_u64(257, 512));
+    const heap_up = d3d12_h.d3d12_core_h__d3d12_custom_heap_properties(@intFromEnum(d3d12_types.D3D12_HEAP_TYPE.UPLOAD));
     try std.testing.expectEqual(@as(u32, 2), heap_up.cpu_page_property);
     try std.testing.expectEqual(@as(u32, 1), heap_up.memory_pool);
-    const heap_def = d3d12_h.F_d3d12_custom_heap_properties(@intFromEnum(d3d12_types.D3D12_HEAP_TYPE.DEFAULT));
+    const heap_def = d3d12_h.d3d12_core_h__d3d12_custom_heap_properties(@intFromEnum(d3d12_types.D3D12_HEAP_TYPE.DEFAULT));
     try std.testing.expectEqual(@as(u32, 2), heap_def.memory_pool);
-    const fp0 = d3d12_h.F_d3d12_copyable_footprint_step(4, 16, 8, 4, 3, @intFromEnum(dxgi.DXGI_FORMAT.R8G8B8A8_UNORM), 1, 0);
+    const fp0 = d3d12_h.d3d12_core_h__d3d12_copyable_footprint_step(4, 16, 8, 4, 3, @intFromEnum(dxgi.DXGI_FORMAT.R8G8B8A8_UNORM), 1, 0);
     try std.testing.expectEqual(@as(u32, 8), fp0.width);
     try std.testing.expectEqual(@as(u32, 4), fp0.height);
     try std.testing.expectEqual(@as(u32, 2), fp0.depth);
     try std.testing.expectEqual(@as(u64, 32), fp0.row_size_bytes);
     try std.testing.expectEqual(@as(u32, 256), fp0.row_pitch);
     try std.testing.expectEqual(@as(u64, 2048), fp0.next_offset);
+}
+
+test "contract: Sync2 multi-reader RAW barriers, store_structured stride clamp, packed SV_RenderTargetArrayIndex, and occlusion GetData S_FALSE preservation" {
+    const alloc = std.testing.allocator;
+
+    // 1. BarrierTracker must emit a RAW barrier for EVERY distinct reader stage after a write
+    //    (e.g. LightGridCS write -> VolumetricFogCS read -> DeferredLightPS read -> elided 2nd PS read -> WAR).
+    {
+        var tracker = vk_barriers.BarrierTracker.init(alloc);
+        defer tracker.deinit();
+        const img: vk.Image = 0xD001;
+        const buf: vk.Buffer = 0xD002;
+
+        // Image: CS write -> CS read (barrier) -> FS read (MUST emit RAW barrier from CS write!) -> 2nd FS read (elided)
+        try std.testing.expect(try tracker.transitionImage(img, vk.ImageAspectFlags.COLOR, .{
+            .layout = .general,
+            .stage = vk.PipelineStageFlags2.COMPUTE_SHADER,
+            .access = vk.AccessFlags2.SHADER_STORAGE_WRITE,
+            .is_write = true,
+        }));
+        tracker.resetPending();
+        try std.testing.expect(try tracker.transitionImage(img, vk.ImageAspectFlags.COLOR, .{
+            .layout = .shader_read_only_optimal,
+            .stage = vk.PipelineStageFlags2.COMPUTE_SHADER,
+            .access = vk.AccessFlags2.SHADER_SAMPLED_READ,
+            .is_write = false,
+        }));
+        tracker.resetPending();
+        try std.testing.expect(try tracker.transitionImage(img, vk.ImageAspectFlags.COLOR, .{
+            .layout = .shader_read_only_optimal,
+            .stage = vk.PipelineStageFlags2.FRAGMENT_SHADER,
+            .access = vk.AccessFlags2.SHADER_SAMPLED_READ,
+            .is_write = false,
+        }));
+        try std.testing.expectEqual(vk.PipelineStageFlags2.COMPUTE_SHADER, tracker.pending_images.items[0].srcStageMask);
+        try std.testing.expectEqual(vk.AccessFlags2.SHADER_STORAGE_WRITE, tracker.pending_images.items[0].srcAccessMask);
+        tracker.resetPending();
+        try std.testing.expect(!try tracker.transitionImage(img, vk.ImageAspectFlags.COLOR, .{
+            .layout = .shader_read_only_optimal,
+            .stage = vk.PipelineStageFlags2.FRAGMENT_SHADER,
+            .access = vk.AccessFlags2.SHADER_SAMPLED_READ,
+            .is_write = false,
+        }));
+        // Next write must wait on BOTH CS and FS readers.
+        try std.testing.expect(try tracker.transitionImage(img, vk.ImageAspectFlags.COLOR, .{
+            .layout = .general,
+            .stage = vk.PipelineStageFlags2.COMPUTE_SHADER,
+            .access = vk.AccessFlags2.SHADER_STORAGE_WRITE,
+            .is_write = true,
+        }));
+        try std.testing.expectEqual(
+            vk.PipelineStageFlags2.COMPUTE_SHADER | vk.PipelineStageFlags2.FRAGMENT_SHADER,
+            tracker.pending_images.items[0].srcStageMask,
+        );
+        tracker.resetPending();
+
+        // Buffer: CS write -> CS read (barrier) -> FS read (MUST emit RAW barrier from CS write!) -> 2nd FS read (elided)
+        try std.testing.expect(!try tracker.accessBuffer(buf, .{
+            .stage = vk.PipelineStageFlags2.COMPUTE_SHADER,
+            .access = vk.AccessFlags2.SHADER_STORAGE_WRITE,
+            .is_write = true,
+        }));
+        try std.testing.expect(try tracker.accessBuffer(buf, .{
+            .stage = vk.PipelineStageFlags2.COMPUTE_SHADER,
+            .access = vk.AccessFlags2.SHADER_STORAGE_READ,
+            .is_write = false,
+        }));
+        tracker.resetPending();
+        try std.testing.expect(try tracker.accessBuffer(buf, .{
+            .stage = vk.PipelineStageFlags2.FRAGMENT_SHADER,
+            .access = vk.AccessFlags2.SHADER_STORAGE_READ,
+            .is_write = false,
+        }));
+        try std.testing.expectEqual(vk.PipelineStageFlags2.COMPUTE_SHADER, tracker.pending_buffers.items[0].srcStageMask);
+        try std.testing.expectEqual(vk.AccessFlags2.SHADER_STORAGE_WRITE, tracker.pending_buffers.items[0].srcAccessMask);
+        tracker.resetPending();
+        try std.testing.expect(!try tracker.accessBuffer(buf, .{
+            .stage = vk.PipelineStageFlags2.FRAGMENT_SHADER,
+            .access = vk.AccessFlags2.SHADER_STORAGE_READ,
+            .is_write = false,
+        }));
+    }
+
+    // 2. SPIR-V .store_structured on stride=4 RWBuffer<uint> with write_mask=0xF must emit exactly 1 OpStore.
+    {
+        var ir_mod = ir.IrModule{ .stage = .compute };
+        defer ir_mod.deinit(alloc);
+        ir_mod.workgroup_size = .{ 1, 1, 1 };
+        try ir_mod.bindings.append(alloc, .{
+            .kind = .storage_buffer_rw,
+            .d3d_slot = 0,
+            .binding = ir.BindingBase.bindingFor(.compute, .storage_buffer_rw, 0),
+            .stride_bytes = 4,
+            .is_typed_uav_buf = true,
+            .is_structured = true,
+        });
+        const entry = try ir_mod.addBlock(alloc);
+        const c0 = try ir_mod.emit(alloc, entry, ir.Type.u32_ty, .{ .const_u32 = 0 });
+        const v4 = try ir_mod.emit(alloc, entry, ir.Type.vec4f, .{ .const_vec4f = .{ 1.0, 2.0, 3.0, 4.0 } });
+        _ = try ir_mod.emit(alloc, entry, ir.Type.void_ty, .{ .store_structured = .{
+            .binding_index = 0,
+            .elem_index = c0,
+            .byte_offset = c0,
+            .value = v4,
+            .write_mask = 0xF,
+        } });
+        ir_mod.blocks.items[entry].terminator = .ret;
+
+        const words = try spirv.emitSpirv(alloc, &ir_mod);
+        defer alloc.free(words);
+        var store_count: u32 = 0;
+        var wi: usize = 5;
+        while (wi < words.len) {
+            const wc: usize = words[wi] >> 16;
+            const op: u16 = @truncate(words[wi] & 0xFFFF);
+            if (wc == 0) break;
+            if (op == 62) store_count += 1; // OpStore
+            wi += wc;
+        }
+        try std.testing.expectEqual(@as(u32, 1), store_count);
+    }
+
+    // 3. Packed GS output: TEXCOORD0 in o1.xy (mask 0x3) + SV_RenderTargetArrayIndex in o1.z (mask 0x4).
+    //    Writing o1.z must emit store_output to the BuiltIn.layer IoVar extracting lane 2.
+    {
+        var gs_w: std.ArrayList(u32) = .empty;
+        defer gs_w.deinit(alloc);
+        try gs_w.append(alloc, dxbc.encodeOpcodeToken(.dcl_gs_input_primitive, 1, 1)); // point
+        try gs_w.append(alloc, dxbc.encodeOpcodeToken(.dcl_gs_output_primitive_topology, 1, 5)); // trianglestrip
+        try gs_w.append(alloc, dxbc.encodeOpcodeToken(.dcl_max_output_vertex_count, 2, 0));
+        try gs_w.append(alloc, 3);
+        // mov o1.z, l(0, 0, 5, 0) (raw bit pattern 5 in lane 2)
+        {
+            const s = gs_w.items.len;
+            try gs_w.append(alloc, 0);
+            try dxbc.appendDstReg(&gs_w, alloc, .output, 1, 0x4); // o1.z
+            try dxbc.appendImm4u(&gs_w, alloc, .{ 0, 0, 5, 0 });
+            gs_w.items[s] = dxbc.encodeOpcodeToken(.mov, @intCast(gs_w.items.len - s), 0);
+        }
+        try gs_w.append(alloc, dxbc.encodeOpcodeToken(.emit, 1, 0));
+        try gs_w.append(alloc, dxbc.encodeOpcodeToken(.ret, 1, 0));
+
+        const gs_bc = try dxbc.buildTestDxbc(
+            alloc,
+            .geometry,
+            5,
+            0,
+            &.{.{ .semantic_name = "SV_Position", .semantic_index = 0, .system_value_type = .position, .component_type = .float32, .register = 0, .mask = 0xF }},
+            &.{
+                .{ .semantic_name = "SV_Position", .semantic_index = 0, .system_value_type = .position, .component_type = .float32, .register = 0, .mask = 0xF },
+                .{ .semantic_name = "TEXCOORD", .semantic_index = 0, .system_value_type = .undefined, .component_type = .float32, .register = 1, .mask = 0x3 },
+                .{ .semantic_name = "SV_RenderTargetArrayIndex", .semantic_index = 0, .system_value_type = .render_target_array_index, .component_type = .uint32, .register = 1, .mask = 0x4 },
+            },
+            gs_w.items,
+        );
+        defer alloc.free(gs_bc);
+        var parsed = try dxbc.decodeModule(alloc, gs_bc);
+        defer parsed.deinit(alloc);
+        var lowered = try ir.lowerDxbcToIr(alloc, &parsed);
+        defer lowered.deinit(alloc);
+
+        var layer_io_idx: ?u32 = null;
+        for (lowered.io_vars.items, 0..) |io, idx| {
+            if (io.direction == .output and io.builtin == .layer) {
+                layer_io_idx = @intCast(idx);
+                try std.testing.expectEqual(@as(u4, 0x4), io.mask);
+            }
+        }
+        try std.testing.expect(layer_io_idx != null);
+
+        var stored_layer = false;
+        var extracted_lane2 = false;
+        for (lowered.values.items) |inst| {
+            switch (inst.op) {
+                .store_output => |so| {
+                    if (so.io_index == layer_io_idx.?) stored_layer = true;
+                },
+                .extract => |ex| {
+                    if (ex.index == 2) extracted_lane2 = true;
+                },
+                else => {},
+            }
+        }
+        try std.testing.expect(stored_layer);
+        try std.testing.expect(extracted_lane2);
+    }
+
+    // 4. negotiateDeviceFeatures enables occlusionQueryPrecise when supported, and
+    //    ID3D11DeviceContext::GetData leaves *pData untouched when returning S_FALSE.
+    {
+        const neg = d3d11_exec.negotiateDeviceFeatures(
+            .{ .occlusionQueryPrecise = vk.TRUE },
+            .{},
+            .{},
+            &.{},
+            .{},
+        );
+        try std.testing.expect(neg.occlusion_query_precise);
+        try std.testing.expectEqual(vk.TRUE, neg.core_features.occlusionQueryPrecise);
+
+        var dev_raw: ?*anyopaque = null;
+        var ctx_raw: ?*anyopaque = null;
+        try std.testing.expectEqual(abi.HResult.S_OK, d3d11_dev.createDeviceCommon(0, null, 0, &dev_raw, null, &ctx_raw));
+        const dev: *d3d11_dev.Device = @ptrCast(@alignCast(dev_raw.?));
+        const ctx: *d3d11_dev.Context = @ptrCast(@alignCast(ctx_raw.?));
+        defer _ = dev.lpVtbl.Release(dev);
+        defer _ = ctx.lpVtbl.Release(ctx);
+
+        if (dev.ensureGpuDevice()) |_| {
+            const qd = d3d11_res.D3D11_QUERY_DESC{ .Query = 1, .MiscFlags = 0 };
+            var q_raw: ?*anyopaque = null;
+            try std.testing.expectEqual(abi.HResult.S_OK, dev.lpVtbl.CreateQuery(dev, &qd, &q_raw));
+            const q_obj: *d3d11_res.QueryObject = @ptrCast(@alignCast(q_raw.?));
+            defer _ = d3d11_res.QueryObject.release(q_raw.?);
+            // Simulate in-flight unsubmitted query (occ_epoch != 0, occ_has_result == false).
+            q_obj.occ_epoch = 1;
+            q_obj.occ_has_result = false;
+            var out_samples: u64 = 0xDEAD_BEEF_CAFE_BABE;
+            const hr = ctx.lpVtbl.GetData(ctx, q_raw, &out_samples, @sizeOf(u64), 1); // DONOTFLUSH
+            try std.testing.expectEqual(abi.HResult.S_FALSE, hr);
+            try std.testing.expectEqual(@as(u64, 0xDEAD_BEEF_CAFE_BABE), out_samples);
+        }
+    }
 }

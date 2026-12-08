@@ -309,3 +309,35 @@ def ir_map_io_type_tag(comp_type: U32, builtin: U32) -> U32
   end
   return 7
 end
+
+# Normalizes a DXBC signature component mask to its low 4 bits, defaulting 0 -> 0xF.
+def ir_normalize_sig_mask(raw_mask: U8) -> U8
+  m: U8 = raw_mask & 0x0F.to_u8
+  if m == 0.to_u8
+    return 0x0F.to_u8
+  end
+  return m
+end
+
+# Returns the lowest active lane index (0..3) in a 4-bit component mask (defaults to 0).
+def ir_io_first_lane(mask: U8) -> U8
+  if (mask & 1.to_u8) != 0.to_u8
+    return 0.to_u8
+  elsif (mask & 2.to_u8) != 0.to_u8
+    return 1.to_u8
+  elsif (mask & 4.to_u8) != 0.to_u8
+    return 2.to_u8
+  elsif (mask & 8.to_u8) != 0.to_u8
+    return 3.to_u8
+  end
+  return 0.to_u8
+end
+
+# Computes the 4-bit component mask read by a DXBC 4-lane swizzle.
+def ir_operand_read_mask(sw0: U8, sw1: U8, sw2: U8, sw3: U8) -> U8
+  m: U8 = (1.to_u8 << (sw0 & 3.to_u8)) | (1.to_u8 << (sw1 & 3.to_u8)) | (1.to_u8 << (sw2 & 3.to_u8)) | (1.to_u8 << (sw3 & 3.to_u8))
+  if m == 0.to_u8
+    return 0x0F.to_u8
+  end
+  return m
+end

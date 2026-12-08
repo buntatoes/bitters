@@ -110,7 +110,7 @@ pub const D3DSURFACE_DESC8 = extern struct {
             .Type = src.Type,
             .Usage = src.Usage,
             .Pool = src.Pool,
-            .Size = d3d9_h.F_d3d8_surface_byte_size(src.Width, src.Height, @intFromEnum(src.Format)),
+            .Size = d3d9_h.d3d9_core_h__d3d8_surface_byte_size(src.Width, src.Height, @intFromEnum(src.Format)),
             .MultiSampleType = src.MultiSampleType,
             .Width = src.Width,
             .Height = src.Height,
@@ -177,8 +177,8 @@ pub const D3DCAPS8 = extern struct {
         return .{
             .DeviceType = src.DeviceType,
             .AdapterOrdinal = src.AdapterOrdinal,
-            .MaxTextureWidth = d3d9_h.F_d3d8_clamp_max_tex_dim(src.MaxTextureWidth),
-            .MaxTextureHeight = d3d9_h.F_d3d8_clamp_max_tex_dim(src.MaxTextureHeight),
+            .MaxTextureWidth = d3d9_h.d3d9_core_h__d3d8_clamp_max_tex_dim(src.MaxTextureWidth),
+            .MaxTextureHeight = d3d9_h.d3d9_core_h__d3d8_clamp_max_tex_dim(src.MaxTextureHeight),
             .MaxAnisotropy = src.MaxAnisotropy,
             .MaxStreams = src.MaxStreams,
         };

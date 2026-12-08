@@ -22,7 +22,7 @@ pub const FvfKey = packed struct(u32) {
     _pad: u28 = 0,
 
     pub fn fromFvf(fvf: u32, texture_bound: bool) FvfKey {
-        return @bitCast(d3d9_h.F_d3d9_fvf_decode_key(fvf, texture_bound));
+        return @bitCast(d3d9_h.d3d9_core_h__d3d9_fvf_decode_key(fvf, texture_bound));
     }
 
     pub fn raw(self: FvfKey) u32 {
@@ -308,8 +308,8 @@ pub fn createShaderFromSpirv(kind: res.ShaderKind, spv_words: []u32) ?*res.Shade
 
 /// Builds a Bitters `res.StateObject` input layout from a D3D9/D3D8 FVF bitmask via native H (`d3d9_core.hln`).
 pub fn buildInputLayoutFromFvf(fvf: u32) ?*res.StateObject {
-    var raw_elems: [8]d3d9_h.T_D3d9FvfElement = undefined;
-    const count = d3d9_h.F_d3d9_fvf_build_elements(fvf, &raw_elems);
+    var raw_elems: [8]d3d9_h.D3d9FvfElement = undefined;
+    const count = d3d9_h.d3d9_core_h__d3d9_fvf_build_elements(fvf, &raw_elems);
     var elems: [8]res.ResolvedInputElement = @splat(.{});
     for (0..count) |i| {
         elems[i] = .{

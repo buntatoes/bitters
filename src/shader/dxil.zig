@@ -318,7 +318,7 @@ pub const BitReader = struct {
 
     pub fn readBits(self: *BitReader, count: u6) DxilError!u64 {
         const ptr: [*c]u8 = if (self.data.len == 0) null else @constCast(self.data.ptr);
-        const r = dxil_h.F_dxil_bit_read(ptr, self.data.len, self.bit_pos, count);
+        const r = dxil_h.dxil_core_h__dxil_bit_read(ptr, self.data.len, self.bit_pos, count);
         if (r.status != 0) return error.UnexpectedEndOfBitstream;
         self.bit_pos = r.next_bit_pos;
         return r.value;
@@ -330,7 +330,7 @@ pub const BitReader = struct {
 
     pub fn readVbr(self: *BitReader, width: u6) DxilError!u64 {
         const ptr: [*c]u8 = if (self.data.len == 0) null else @constCast(self.data.ptr);
-        const r = dxil_h.F_dxil_bit_read_vbr(ptr, self.data.len, self.bit_pos, width);
+        const r = dxil_h.dxil_core_h__dxil_bit_read_vbr(ptr, self.data.len, self.bit_pos, width);
         if (r.status == 3) return error.UnexpectedEndOfBitstream;
         if (r.status != 0) return error.InvalidAbbrevEncoding;
         self.bit_pos = r.next_bit_pos;
@@ -338,17 +338,17 @@ pub const BitReader = struct {
     }
 
     pub fn align32(self: *BitReader) DxilError!void {
-        const r = dxil_h.F_dxil_bit_align32(self.data.len, self.bit_pos);
+        const r = dxil_h.dxil_core_h__dxil_bit_align32(self.data.len, self.bit_pos);
         if (r.status != 0) return error.UnexpectedEndOfBitstream;
         self.bit_pos = r.next_bit_pos;
     }
 
     pub fn decodeChar6(v: u64) u8 {
-        return dxil_h.F_dxil_decode_char6(v);
+        return dxil_h.dxil_core_h__dxil_decode_char6(v);
     }
 
     pub fn decodeSignedVbr(v: u64) i64 {
-        return dxil_h.F_dxil_decode_signed_vbr(v);
+        return dxil_h.dxil_core_h__dxil_decode_signed_vbr(v);
     }
 };
 
@@ -1657,7 +1657,7 @@ pub fn decodeDxil(allocator: std.mem.Allocator, bytes: []const u8) DxilError!Dxi
     const data = dxil_chunk.data;
     if (data.len < 24) return error.InvalidDxilHeader;
 
-    const hp = dxil_h.F_dxil_parse_program_header(if (data.len == 0) null else @constCast(data.ptr), data.len);
+    const hp = dxil_h.dxil_core_h__dxil_parse_program_header(if (data.len == 0) null else @constCast(data.ptr), data.len);
     if (hp.status == 1) return error.InvalidDxilHeader;
     if (hp.status != 0) return error.InvalidBitcodeMagic;
 

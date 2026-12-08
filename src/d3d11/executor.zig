@@ -188,47 +188,47 @@ pub const DispatchState = struct {
 };
 
 pub fn d3dTopologyToVk(topo: d3d.D3D_PRIMITIVE_TOPOLOGY) u32 {
-    return state_h.F_d3d_topology_to_vk(@intFromEnum(topo));
+    return state_h.state_core_h__d3d_topology_to_vk(@intFromEnum(topo));
 }
 
 pub fn d3dCullModeToVk(cull: u32) u32 {
-    return state_h.F_d3d_cull_mode_to_vk(cull);
+    return state_h.state_core_h__d3d_cull_mode_to_vk(cull);
 }
 
 pub fn d3dCompareFuncToVk(func: u32) u32 {
-    return state_h.F_d3d_compare_func_to_vk(func);
+    return state_h.state_core_h__d3d_compare_func_to_vk(func);
 }
 
 pub fn d3dBlendFactorToVk(factor: u32) u32 {
-    return state_h.F_d3d_blend_factor_to_vk(factor);
+    return state_h.state_core_h__d3d_blend_factor_to_vk(factor);
 }
 
 pub fn isSrgbVkFormat(fmt: vk.Format) bool {
-    return fmt_h.F_vk_is_srgb_format(@intFromEnum(fmt));
+    return fmt_h.format_core_h__vk_is_srgb_format(@intFromEnum(fmt));
 }
 
 /// Normalizes sRGB/signed-block format variants into their canonical copy-compatible Vulkan format.
 pub fn canonicalCopyVkFormat(fmt: vk.Format) vk.Format {
-    return @enumFromInt(fmt_h.F_vk_canonical_copy_format(@intFromEnum(fmt)));
+    return @enumFromInt(fmt_h.format_core_h__vk_canonical_copy_format(@intFromEnum(fmt)));
 }
 
 /// Returns true when `vkCmdCopyImage` can copy texels/blocks directly between `a` and `b`
 /// without channel swizzling (identical formats, typeless/typed views, or sRGB/linear pairs).
 pub fn vkFormatsCopyCompatible(a: vk.Format, b: vk.Format) bool {
-    return fmt_h.F_vk_formats_copy_compatible(@intFromEnum(a), @intFromEnum(b));
+    return fmt_h.format_core_h__vk_formats_copy_compatible(@intFromEnum(a), @intFromEnum(b));
 }
 
 pub fn d3dBlendOpToVk(op: u32) u32 {
-    return state_h.F_d3d_blend_op_to_vk(op);
+    return state_h.state_core_h__d3d_blend_op_to_vk(op);
 }
 
 pub fn d3dAddressModeToVk(mode: u32) u32 {
-    return state_h.F_d3d_address_mode_to_vk(mode);
+    return state_h.state_core_h__d3d_address_mode_to_vk(mode);
 }
 
 /// Maps a D3D11 RGBA float sampler border color to the closest standard Vulkan VkBorderColor.
 pub fn d3dBorderColorToVk(color: [4]f32) u32 {
-    return state_h.F_d3d_border_color_to_vk(color[0], color[1], color[2], color[3]);
+    return state_h.state_core_h__d3d_border_color_to_vk(color[0], color[1], color[2], color[3]);
 }
 
 pub const VkFilterSpec = struct {
@@ -238,7 +238,7 @@ pub const VkFilterSpec = struct {
 };
 
 pub fn d3dFilterToVk(filter: u32) VkFilterSpec {
-    const f = state_h.F_d3d_filter_to_vk(filter);
+    const f = state_h.state_core_h__d3d_filter_to_vk(filter);
     return .{ .min = f.min, .mag = f.mag, .mip = f.mip };
 }
 
@@ -253,6 +253,7 @@ pub const NegotiatedDeviceFeatures = struct {
     depth_bias_clamp: bool = false,
     texture_compression_bc: bool = false,
     sampler_anisotropy: bool = false,
+    occlusion_query_precise: bool = false,
     independent_blend: bool = false,
     depth_clamp: bool = false,
     fill_mode_non_solid: bool = false,
@@ -306,6 +307,7 @@ pub fn negotiateDeviceFeatures(
         .depthBiasClamp = if (supported_f10.depthBiasClamp != 0) vk.TRUE else vk.FALSE,
         .fillModeNonSolid = if (supported_f10.fillModeNonSolid != 0) vk.TRUE else vk.FALSE,
         .samplerAnisotropy = if (supported_f10.samplerAnisotropy != 0) vk.TRUE else vk.FALSE,
+        .occlusionQueryPrecise = if (supported_f10.occlusionQueryPrecise != 0) vk.TRUE else vk.FALSE,
         .textureCompressionBC = if (supported_f10.textureCompressionBC != 0) vk.TRUE else vk.FALSE,
         .vertexPipelineStoresAndAtomics = if (supported_f10.vertexPipelineStoresAndAtomics != 0) vk.TRUE else vk.FALSE,
         .fragmentStoresAndAtomics = if (supported_f10.fragmentStoresAndAtomics != 0) vk.TRUE else vk.FALSE,
@@ -333,6 +335,7 @@ pub fn negotiateDeviceFeatures(
     out.depth_bias_clamp = out.core_features.depthBiasClamp != 0;
     out.texture_compression_bc = out.core_features.textureCompressionBC != 0;
     out.sampler_anisotropy = out.core_features.samplerAnisotropy != 0;
+    out.occlusion_query_precise = out.core_features.occlusionQueryPrecise != 0;
     out.independent_blend = out.core_features.independentBlend != 0;
     out.depth_clamp = out.core_features.depthClamp != 0;
     out.fill_mode_non_solid = out.core_features.fillModeNonSolid != 0;
@@ -350,7 +353,7 @@ pub fn negotiateDeviceFeatures(
     out.depth_clip_enable = hasExtInList(available_exts, "VK_EXT_depth_clip_enable");
     out.image_view_min_lod = hasExtInList(available_exts, "VK_EXT_image_view_min_lod");
 
-    const fl = view_h.F_d3d11_resolve_feature_limits(
+    const fl = view_h.view_core_h__d3d11_resolve_feature_limits(
         out.sampler_anisotropy,
         limits.maxSamplerAnisotropy,
         limits.minUniformBufferOffsetAlignment,
@@ -375,7 +378,7 @@ pub fn resolveDepthFormat(
     d32s8_optimal_features: u32,
     want_stencil: bool,
 ) vk.Format {
-    return @enumFromInt(fmt_h.F_vk_resolve_depth_format(
+    return @enumFromInt(fmt_h.format_core_h__vk_resolve_depth_format(
         @intFromEnum(requested),
         d24s8_optimal_features,
         d32s8_optimal_features,
@@ -776,11 +779,11 @@ inline fn mixHash(h: u64, v: u64) u64 {
 }
 
 pub fn d3dStencilOpToVk(op: u32) u32 {
-    return state_h.F_d3d_stencil_op_to_vk(op);
+    return state_h.state_core_h__d3d_stencil_op_to_vk(op);
 }
 
 pub fn isStencilFormat(fmt: dxgi.DXGI_FORMAT) bool {
-    return fmt_h.F_dxgi_is_stencil_format(@intFromEnum(fmt));
+    return fmt_h.format_core_h__dxgi_is_stencil_format(@intFromEnum(fmt));
 }
 
 pub fn computePipelineKey(
@@ -806,7 +809,7 @@ pub fn computePipelineKey(
     }
     const rt_ptr: [*c]u32 = if (rt_fmts.len == 0) null else @ptrCast(@constCast(rt_fmts.ptr));
     const vb_ptr: [*c]u64 = if (vb_n == 0) null else &vb_pairs[0];
-    return view_h.F_d3d11_compute_pipeline_key(
+    return view_h.view_core_h__d3d11_compute_pipeline_key(
         std.mem.readInt(u64, state.vs.blake3_key[0..8], .little),
         if (state.gs) |gs| std.mem.readInt(u64, gs.blake3_key[0..8], .little) else 0x3333_CCCC,
         if (state.ps) |ps| std.mem.readInt(u64, ps.blake3_key[0..8], .little) else 0x5555_AAAA,
@@ -1838,6 +1841,14 @@ pub const GpuDevice = struct {
         return null;
     }
 
+    pub fn shouldFlushOcclusionBatch(self: *const GpuDevice) bool {
+        return view_h.view_core_h__d3d11_should_flush_occlusion_batch(
+            self.frame_active,
+            self.active_occ_query != null,
+            self.slots[self.cur_slot].occ_used,
+        );
+    }
+
     pub fn destroy(self: *GpuDevice) void {
         unregisterGpuDevice(self.gpu_id);
         self.gpu_id = 0;
@@ -2861,7 +2872,7 @@ pub const GpuDevice = struct {
             .srv => v.srv_desc.u3,
             else => 0,
         };
-        const r = view_h.F_d3d11_resolve_tex2d_view(.{
+        const r = view_h.view_core_h__d3d11_resolve_tex2d_view(.{
             .kind = kind_id,
             .view_dim = view_dim,
             .view_dxgi_fmt = @intFromEnum(view_dxgi),
@@ -2926,10 +2937,8 @@ pub const GpuDevice = struct {
         }
 
         const create_iv = self.loader.vkCreateImageView orelse return .{ .view = tex.vk_view, .fmt = base_fmt, .base_mip = params.base_mip, .layer_count = params.layer_count, .view_type = 1 };
-        const comps: vk.ComponentMapping = if (params.is_a8)
-            .{ .r = 1, .g = 1, .b = 1, .a = 3 }
-        else
-            .{};
+        const sw = view_h.view_core_h__d3d11_resolve_view_swizzle(@intFromEnum(v.kind), params.is_a8, params.aspect_mask);
+        const comps = vk.ComponentMapping{ .r = sw.r, .g = sw.g, .b = sw.b, .a = sw.a };
         // Strip VK_IMAGE_USAGE_STORAGE_BIT for sRGB views on STORAGE-capable images
         // (Vulkan VUID-VkImageViewCreateInfo-image-01762) so sRGB RTV/SRV creation succeeds.
         const need_usage_override = isSrgbVkFormat(params.format) and (tex.vk_usage & vk.ImageUsageFlags.STORAGE) != 0;
@@ -3044,7 +3053,8 @@ pub const GpuDevice = struct {
             return v.vk_view_alt;
         }
         const create_iv = self.loader.vkCreateImageView orelse return null;
-        const comps: vk.ComponentMapping = if (params.is_a8) .{ .r = 1, .g = 1, .b = 1, .a = 3 } else .{};
+        const sw = view_h.view_core_h__d3d11_resolve_view_swizzle(@intFromEnum(v.kind), params.is_a8, params.aspect_mask);
+        const comps = vk.ComponentMapping{ .r = sw.r, .g = sw.g, .b = sw.b, .a = sw.a };
         const need_usage_override = isSrgbVkFormat(params.format) and (tex.vk_usage & vk.ImageUsageFlags.STORAGE) != 0;
         var next_ptr: ?*const anyopaque = null;
         var view_usage_ci = vk.ImageViewUsageCreateInfo{
@@ -3948,12 +3958,14 @@ pub const GpuDevice = struct {
                                     } else if (tex.gpu_dirty and tex.has_contents) {
                                         try self.uploadTextureData(tex);
                                     }
-                                    _ = try self.frame_tracker.transitionImage(tex.vk_image, vk.ImageAspectFlags.COLOR, .{
+                                    if (try self.frame_tracker.transitionImage(tex.vk_image, vk.ImageAspectFlags.COLOR, .{
                                         .layout = .general,
                                         .stage = stage2,
                                         .access = vk.AccessFlags2.SHADER_STORAGE_READ | vk.AccessFlags2.SHADER_STORAGE_WRITE,
                                         .is_write = true,
-                                    });
+                                    })) {
+                                        self.endActiveRendering();
+                                    }
                                     tex.vk_layout = .general;
                                     tex.cpu_stale = true;
                                     tex.has_contents = true;
@@ -3992,12 +4004,14 @@ pub const GpuDevice = struct {
                                     }
                                     try self.ensurePersistentTexture3D(t3);
                                     if (t3.gpu_dirty and t3.has_contents) try self.uploadTexture3DData(t3);
-                                    _ = try self.frame_tracker.transitionImage(t3.vk_image, vk.ImageAspectFlags.COLOR, .{
+                                    if (try self.frame_tracker.transitionImage(t3.vk_image, vk.ImageAspectFlags.COLOR, .{
                                         .layout = .general,
                                         .stage = stage2,
                                         .access = vk.AccessFlags2.SHADER_STORAGE_READ | vk.AccessFlags2.SHADER_STORAGE_WRITE,
                                         .is_write = true,
-                                    });
+                                    })) {
+                                        self.endActiveRendering();
+                                    }
                                     t3.vk_layout = .general;
                                     t3.cpu_stale = true;
                                     t3.has_contents = true;
@@ -6147,13 +6161,13 @@ pub const GpuDevice = struct {
     };
 
     inline fn decodePixelRgb8(data: []const u8, off: usize, fmt_class: PixelFormatClass) [3]u8 {
-        const fc: state_h.E_main__PixelFormatClass = @enumFromInt(@intFromEnum(fmt_class));
-        const rgb = state_h.F_decode_pixel_rgb8(@constCast(data.ptr), off, fc);
+        const fc: state_h.E_main__PixelFormatClass = @intFromEnum(fmt_class);
+        const rgb = state_h.state_core_h__decode_pixel_rgb8(@constCast(data.ptr), off, fc);
         return .{ rgb.r, rgb.g, rgb.b };
     }
 
     pub fn classifyBackbufferFormat(fmt: dxgi.DXGI_FORMAT) PixelFormatClass {
-        return @enumFromInt(@intFromEnum(state_h.F_classify_backbuffer_format(@intFromEnum(fmt))));
+        return @enumFromInt(state_h.state_core_h__classify_backbuffer_format(@intFromEnum(fmt)));
     }
 
     /// Computes luminance, non-black coverage, and quantized RGB bucket diversity from an RGBA8/BGRA8/R10G10B10A2 buffer via native H.
@@ -6165,8 +6179,8 @@ pub const GpuDevice = struct {
         fmt_class: PixelFormatClass,
     ) BackbufferProbeStats {
         const ptr: [*c]u8 = if (data.len > 0) @constCast(data.ptr) else null;
-        const fc: state_h.E_main__PixelFormatClass = @enumFromInt(@intFromEnum(fmt_class));
-        const r = state_h.F_analyze_backbuffer_pixels(ptr, data.len, width, height, row_pitch, fc);
+        const fc: state_h.E_main__PixelFormatClass = @intFromEnum(fmt_class);
+        const r = state_h.state_core_h__analyze_backbuffer_pixels(ptr, data.len, width, height, row_pitch, fc);
         return .{
             .width = r.width,
             .height = r.height,
@@ -7458,7 +7472,8 @@ pub const GpuDevice = struct {
                         q.occ_started = true;
                         _ = q.refs.addRef();
                         slot.occ_owners.?[q_idx] = q;
-                        begin_q(self.frame_cmd, slot.occ_pool, q_idx, 0);
+                        const q_flags: u32 = view_h.view_core_h__d3d11_occlusion_query_begin_flags(q.desc.Query, self.features.occlusion_query_precise);
+                        begin_q(self.frame_cmd, slot.occ_pool, q_idx, q_flags);
                     }
                 } else {
                     q.occ_overflow = true;

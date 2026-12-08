@@ -797,7 +797,7 @@ pub const D3D12_FEATURE_DATA_D3D12_OPTIONS1 = extern struct {
 
 /// Returns bytes per pixel (or block bytes for BC formats) for footprint calculations.
 pub fn bytesPerPixel(fmt: dxgi.DXGI_FORMAT) u32 {
-    return d3d12_h.F_d3d12_bytes_per_pixel(@intFromEnum(fmt));
+    return d3d12_h.d3d12_core_h__d3d12_bytes_per_pixel(@intFromEnum(fmt));
 }
 
 test "D3D12 ABI IID uniqueness and struct layout invariants" {

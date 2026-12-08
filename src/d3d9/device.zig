@@ -1128,7 +1128,7 @@ const vdecl9_vtbl = IDirect3DVertexDeclaration9Vtbl{
 };
 
 fn scanDxsoWordCount(func_ptr: [*]const u32) usize {
-    return d3d9_h.F_d3d9_scan_dxso_word_count(@constCast(func_ptr));
+    return d3d9_h.d3d9_core_h__d3d9_scan_dxso_word_count(@constCast(func_ptr));
 }
 
 pub const Shader9 = extern struct {
@@ -1547,23 +1547,23 @@ const StreamBinding = extern struct {
 };
 
 fn primCountToVertexCount(prim: d3d9.D3DPRIMITIVETYPE, prim_count: u32) u32 {
-    return d3d9_h.F_d3d9_prim_count_to_vertex_count(@intFromEnum(prim), prim_count);
+    return d3d9_h.d3d9_core_h__d3d9_prim_count_to_vertex_count(@intFromEnum(prim), prim_count);
 }
 
 fn d3d9TopologyToD3D11(prim: d3d9.D3DPRIMITIVETYPE) d3d11_types.D3D_PRIMITIVE_TOPOLOGY {
-    return @enumFromInt(d3d9_h.F_d3d9_topology_to_d3d11(@intFromEnum(prim)));
+    return @enumFromInt(d3d9_h.d3d9_core_h__d3d9_topology_to_d3d11(@intFromEnum(prim)));
 }
 
 fn d3d9BlendToD3D11(b: u32) u32 {
-    return d3d9_h.F_d3d9_blend_to_d3d11(b);
+    return d3d9_h.d3d9_core_h__d3d9_blend_to_d3d11(b);
 }
 
 fn d3d9CullToD3D11(c: u32) u32 {
-    return d3d9_h.F_d3d9_cull_to_d3d11(c);
+    return d3d9_h.d3d9_core_h__d3d9_cull_to_d3d11(c);
 }
 
 fn d3d9AddrToD3D11(a: u32) u32 {
-    return d3d9_h.F_d3d9_addr_to_d3d11(a);
+    return d3d9_h.d3d9_core_h__d3d9_addr_to_d3d11(a);
 }
 
 pub const Device9 = extern struct {
@@ -3105,7 +3105,7 @@ const standard_d3d9_resolutions = [_][2]u32{
 
 fn copyAsciiZ(comptime N: usize, dst: *[N]u8, src: []const u8) void {
     const sp: [*c]u8 = if (src.len == 0) null else @constCast(src.ptr);
-    d3d9_h.F_d3d9_copy_ascii_z(dst, N, sp, src.len);
+    d3d9_h.d3d9_core_h__d3d9_copy_ascii_z(dst, N, sp, src.len);
 }
 
 pub const Direct3D9 = extern struct {

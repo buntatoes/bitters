@@ -1976,9 +1976,18 @@ pub const Context = extern struct {
         self.cs_uav_mask = 0;
         self.om_uav_mask = 0;
     }
-    fn flush(_: *anyopaque) callconv(win_cc) void {
-        // D3D11 ID3D11DeviceContext::Flush is an asynchronous submission hint, not a CPU-GPU fence stall.
-        // Batched commands are submitted asynchronously on Present (or on-demand before CPU readback).
+    fn flush(self_raw: *anyopaque) callconv(win_cc) void {
+        const self = fromOpaque(self_raw);
+        if (self.parent_device) |dev| {
+            if (dev.gpu_dev) |gp| {
+                const gpu: *executor.GpuDevice = @ptrCast(@alignCast(gp));
+                // Kick recorded occlusion query batches asynchronously so engines like UE4
+                // can retrieve query results without waiting for Present() or spinning on S_FALSE.
+                if (gpu.shouldFlushOcclusionBatch()) {
+                    gpu.submitFrameAsync();
+                }
+            }
+        }
     }
     fn noopVoid(_: *anyopaque) callconv(win_cc) void {}
     fn noopArgs1(_: *anyopaque, _: usize) callconv(win_cc) void {}
@@ -2029,11 +2038,11 @@ pub const Context = extern struct {
         const dst_ptr = data_raw orelse return HResult.S_OK;
         if (data_size == 0) return HResult.S_OK;
         const dst: [*]u8 = @ptrCast(dst_ptr);
-        @memset(dst[0..data_size], 0);
         const q_opt: ?*res.QueryObject = if (async_raw) |a| res.QueryObject.fromOpaque(a) else null;
         const query_type: u32 = if (q_opt) |q| q.desc.Query else 0;
         switch (query_type) {
             0 => { // D3D11_QUERY_EVENT -> TRUE
+                @memset(dst[0..data_size], 0);
                 if (data_size >= 4) std.mem.writeInt(u32, dst[0..4], 1, .little);
             },
             1, 5 => { // D3D11_QUERY_OCCLUSION / D3D11_QUERY_OCCLUSION_PREDICATE
@@ -2046,11 +2055,13 @@ pub const Context = extern struct {
                             if (gpu.getOcclusionQueryData(q, do_not_flush)) |val| {
                                 samples = val;
                             } else {
+                                // D3D11 spec: leave *pData untouched when returning S_FALSE.
                                 return HResult.S_FALSE;
                             }
                         }
                     }
                 }
+                @memset(dst[0..data_size], 0);
                 if (query_type == 1) {
                     if (data_size >= 8) std.mem.writeInt(u64, dst[0..8], samples, .little);
                 } else {
@@ -2058,14 +2069,18 @@ pub const Context = extern struct {
                 }
             },
             2 => { // D3D11_QUERY_TIMESTAMP -> monotonic tick counter
+                @memset(dst[0..data_size], 0);
                 const ts: u64 = @as(u64, g_query_ts_counter.fetchAdd(1, .monotonic)) * 1000;
                 if (data_size >= 8) std.mem.writeInt(u64, dst[0..8], ts, .little);
             },
             3 => { // D3D11_QUERY_TIMESTAMP_DISJOINT -> 1 GHz frequency, Disjoint = FALSE
+                @memset(dst[0..data_size], 0);
                 if (data_size >= 8) std.mem.writeInt(u64, dst[0..8], 1_000_000_000, .little);
                 if (data_size >= 12) std.mem.writeInt(u32, dst[8..12], 0, .little);
             },
-            else => {},
+            else => {
+                @memset(dst[0..data_size], 0);
+            },
         }
         return HResult.S_OK;
     }
@@ -3097,17 +3112,17 @@ pub const Device = extern struct {
         return HResult.E_NOTIMPL;
     }
     fn formatSupportMask(fmt: dxgi.DXGI_FORMAT) u32 {
-        return res_h.F_d3d11_format_support_mask(dxgi.toVkFormat(fmt) != .undefined, dxgi.supportsTypedUav(fmt));
+        return res_h.resources_core_h__d3d11_format_support_mask(dxgi.toVkFormat(fmt) != .undefined, dxgi.supportsTypedUav(fmt));
     }
     fn formatSupport2Mask(fmt: dxgi.DXGI_FORMAT) u32 {
-        return res_h.F_d3d11_format_support2_mask(dxgi.toVkFormat(fmt) != .undefined, dxgi.supportsTypedUav(fmt));
+        return res_h.resources_core_h__d3d11_format_support2_mask(dxgi.toVkFormat(fmt) != .undefined, dxgi.supportsTypedUav(fmt));
     }
     fn checkFormatSupport(_: *anyopaque, fmt: dxgi.DXGI_FORMAT, out: *u32) callconv(win_cc) i32 {
         out.* = formatSupportMask(fmt);
         return HResult.S_OK;
     }
     fn checkMsaa(_: *anyopaque, _: dxgi.DXGI_FORMAT, sample_count: u32, out: *u32) callconv(win_cc) i32 {
-        out.* = res_h.F_d3d11_msaa_quality_levels(sample_count);
+        out.* = res_h.resources_core_h__d3d11_msaa_quality_levels(sample_count);
         return HResult.S_OK;
     }
     fn checkCounterInfo(_: *anyopaque, _: ?*anyopaque) callconv(win_cc) void {}
@@ -3125,7 +3140,7 @@ pub const Device = extern struct {
             fmt_sup = formatSupportMask(in_fmt);
             fmt_sup2 = formatSupport2Mask(in_fmt);
         }
-        return res_h.F_d3d11_check_feature_support(feature, buf, data_size, fmt_sup, fmt_sup2);
+        return res_h.resources_core_h__d3d11_check_feature_support(feature, buf, data_size, fmt_sup, fmt_sup2);
     }
     fn getPriv(_: *anyopaque, _: *const abi.Guid, _: *u32, _: ?*anyopaque) callconv(win_cc) i32 {
         return HResult.DXGI_ERROR_NOT_FOUND;

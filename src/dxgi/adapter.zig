@@ -223,9 +223,9 @@ pub const Output = extern struct {
 
     fn getDisplayModeList(self_raw: *anyopaque, fmt: dxgi.DXGI_FORMAT, _: u32, num_modes: *u32, desc: ?[*]dxgi.DXGI_MODE_DESC) callconv(win_cc) i32 {
         const self = fromOpaque(self_raw);
-        const out_ptr: [*c]adapter_h.T_DxgiModeDescRaw = if (desc) |arr| @ptrCast(arr) else null;
+        const out_ptr: [*c]adapter_h.DxgiModeDescRaw = if (desc) |arr| @ptrCast(arr) else null;
         const cap: u32 = if (desc != null) num_modes.* else 0;
-        num_modes.* = adapter_h.F_dxgi_generate_display_modes(
+        num_modes.* = adapter_h.adapter_core_h__dxgi_generate_display_modes(
             self.width,
             self.height,
             self.refresh_hz,
@@ -239,7 +239,7 @@ pub const Output = extern struct {
 
     fn findClosestMatchingMode(self_raw: *anyopaque, to_match: *const dxgi.DXGI_MODE_DESC, closest: *dxgi.DXGI_MODE_DESC, _: ?*anyopaque) callconv(win_cc) i32 {
         const self = fromOpaque(self_raw);
-        const req = adapter_h.T_DxgiModeDescRaw{
+        const req = adapter_h.DxgiModeDescRaw{
             .width = to_match.Width,
             .height = to_match.Height,
             .refresh_num = to_match.RefreshRate.Numerator,
@@ -248,7 +248,7 @@ pub const Output = extern struct {
             .scanline_ordering = @intFromEnum(to_match.ScanlineOrdering),
             .scaling = @intFromEnum(to_match.Scaling),
         };
-        const r = adapter_h.F_dxgi_find_closest_mode(req, self.width, self.height, self.refresh_hz);
+        const r = adapter_h.adapter_core_h__dxgi_find_closest_mode(req, self.width, self.height, self.refresh_hz);
         closest.* = .{
             .Width = r.width,
             .Height = r.height,

@@ -553,7 +553,7 @@ pub const Loader = struct {
 /// Selects the optimal present mode for a given DXGI SyncInterval via native H (`swapchain_core.hln`).
 pub fn choosePresentMode(available: []const vk.PresentModeKHR, sync_interval: u32, allow_tearing: bool) vk.PresentModeKHR {
     const ptr: [*c]u32 = if (available.len == 0) null else @ptrCast(@constCast(available.ptr));
-    return @enumFromInt(sc_h.F_swapchain_choose_present_mode(ptr, available.len, sync_interval, allow_tearing));
+    return @enumFromInt(sc_h.swapchain_core_h__swapchain_choose_present_mode(ptr, available.len, sync_interval, allow_tearing));
 }
 
 test "Vulkan 1.3 baseline + 1.4 fast-path FeatureProfile and present mode negotiation" {
