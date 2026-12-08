@@ -1,5 +1,5 @@
 /*
- * SPDX-License-Identifier: Apache-2.0
+ * SPDX-License-Identifier: BSD-3-Clause
  * Copyright (c) 2026 buntatoes
  *
  * Soju (Inlined in Bitters): From-scratch Vulkan 1.0 - 1.3 (and 1.4 version

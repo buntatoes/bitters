@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: BSD-3-Clause
 // Copyright (c) 2026 buntatoes
 //
 // Core Direct3D 10 / 10.1 ID3D10Device (98 COM slots) and ID3D10Device1 (101 COM slots)

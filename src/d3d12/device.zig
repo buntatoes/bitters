@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: BSD-3-Clause
 // Copyright (c) 2026 buntatoes
 //
 // From-scratch Direct3D 12 COM runtime (`ID3D12Device`..`10`, `ID3D12CommandQueue`,

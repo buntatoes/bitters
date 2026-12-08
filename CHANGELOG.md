@@ -22,6 +22,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - Isolated per-game graphics profiles and hooks from Tier 1 core rendering paths to prevent cross-title regressions.
 - Accelerated texture uploads and shader loading while reducing GPU memory usage.
 - Standardized repository licensing, architecture/shader documentation, and static `README.md`.
+- Relicensed Bitters from `Apache-2.0` to `BSD-3-Clause` across `LICENSE`, `NOTICE`, badges, documentation, and source SPDX headers.
 
 ### Fixed
 - SPIR-V shader bitcast and crash issues in 9 Kings and regressions during 9 Kings exit handling.

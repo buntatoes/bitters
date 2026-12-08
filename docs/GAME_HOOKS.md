@@ -136,7 +136,7 @@ The 3-tier model provides a disciplined path from initial game bring-up to unive
 1. Create `src/games/g123456_example.zig`:
 
 ```zig
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: BSD-3-Clause
 // Copyright (c) 2026 buntatoes
 
 const types = @import("types.zig");

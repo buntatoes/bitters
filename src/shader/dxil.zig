@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: BSD-3-Clause
 // Copyright (c) 2026 buntatoes
 //
 // DXBC `DXIL` chunk + LLVM 3.7 bitcode container/block/abbrev/record decoder

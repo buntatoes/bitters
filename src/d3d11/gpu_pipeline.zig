@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: BSD-3-Clause
 // Copyright (c) 2026 buntatoes
 //
 // Vulkan 1.3 / 1.4 Dynamic Rendering 3D graphics pipeline execution engine for Bitters.

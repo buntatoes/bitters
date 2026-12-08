@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: BSD-3-Clause
 // Copyright (c) 2026 buntatoes
 //
 // Bitters — Direct3D 8/9/10/11/12 & DXGI to Vulkan 1.4 translation layer written from scratch in Zig.
