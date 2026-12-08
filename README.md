@@ -76,7 +76,7 @@ Bitters is the Direct3D/DXGI graphics layer of the BSD-3-Clause Pisco compatibil
 - **[Pisco](https://github.com/buntatoes/pisco)** — Steam Play compatibility tool, native H launcher & regression gate (`pisco`, `pisco-regress`), V cleanup CLI (`pisco-clean`), native Zig prefix/PE tooling, and inlined **Campari** / **Cask** / **Decant**.
 - **[Vodka](https://github.com/buntatoes/vodka)** — Standalone Windows compatibility runtime built from scratch in Zig, inline assembly, and H.
 - **[Tonic](https://github.com/buntatoes/tonic)** — From-scratch SAPI 5 (`sapi.dll`) speech synthesis (Klatt formant TTS, optional host `libspeechd` bridge) & finite-grammar MFCC/DTW ASR engine in H.
-- **[Coupe](https://github.com/buntatoes/coupe)**, **[Potato](https://github.com/buntatoes/potato)**, & **[Tumbler](https://github.com/buntatoes/tumbler)** — Companion geometry/math (`libgraphene-1.0` in H, `BSD-3-Clause`), OpenXR 1.1 loader/bridge (`libopenxr_loader.so` + `vodkaopenxr` in Zig, `Apache-2.0`), and AV1 decoder (`libdav1d` C-ABI in Zig/Assembly, `Apache-2.0`) libraries.
+- **[Coupe](https://github.com/buntatoes/coupe)**, **[Potato](https://github.com/buntatoes/potato)**, & **[Tumbler](https://github.com/buntatoes/tumbler)** — Companion geometry/math (`libgraphene-1.0` in H, `BSD-3-Clause`), OpenXR 1.1 loader/bridge (`libopenxr_loader.so` + `vodkaopenxr` in Zig, `BlueOak-1.0.0`), and AV1 decoder (`libdav1d` C-ABI in Zig/Assembly, `BlueOak-1.0.0`) libraries.
 
 ## Licensing & Attribution
 
