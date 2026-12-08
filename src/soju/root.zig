@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: BSD-3-Clause
 // Copyright (c) 2026 buntatoes
 //
 // Soju (Inlined in Bitters): Authoritative Vulkan 1.4 & SPIR-V 1.6 specification

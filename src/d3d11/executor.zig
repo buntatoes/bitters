@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: BSD-3-Clause
 // Copyright (c) 2026 buntatoes
 //
 // Persistent Vulkan 1.3 / 1.4 GPU device and frame-batched Direct3D 11 draw executor

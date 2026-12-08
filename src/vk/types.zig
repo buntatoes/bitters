@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: BSD-3-Clause
 // Copyright (c) 2026 buntatoes
 //
 // Pure-Zig Vulkan 1.3 / 1.4 core, Synchronization2, Dynamic Rendering,

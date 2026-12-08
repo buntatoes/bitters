@@ -9,7 +9,7 @@
 </p>
 
 <p align="center">
-  <a href="LICENSE"><img alt="License: Apache-2.0" src="assets/badges/license-apache2.svg" /></a>
+  <a href="LICENSE"><img alt="License: BSD-3-Clause" src="assets/badges/license-bsd3.svg" /></a>
   <img alt="Language: Zig" src="assets/badges/language-zig.svg" />
   <img alt="Backend: Vulkan 1.4" src="assets/badges/backend-vulkan14.svg" />
   <img alt="Status: Alpha" src="assets/badges/status-alpha.svg" />
@@ -24,7 +24,7 @@
 
 **Bitters** is an early-alpha, from-scratch implementation of **DXGI**, **Direct3D 12** (`d3d12.dll` + `d3d12core.dll`), **Direct3D 11 / 11.1** (`d3d11.dll`), **Direct3D 10 / 10.1** (`d3d10core.dll`), **Direct3D 9 / 9Ex** (`d3d9.dll`), and **Direct3D 8** (`d3d8.dll`) on top of **Vulkan 1.3/1.4** (`VK_KHR_dynamic_rendering`, `VK_KHR_synchronization2`, `VK_EXT_graphics_pipeline_library`, and timeline semaphores).
 
-Designed as the graphics translation layer for the **[Pisco](https://github.com/buntatoes/pisco)** compatibility stack alongside **[Vodka](https://github.com/buntatoes/vodka)** and **[Tonic](https://github.com/buntatoes/tonic)**, Bitters is written in **Zig**, **H**, and assembly under the **Apache License 2.0**, with zero third-party translation source copied from upstream projects.
+Designed as the graphics translation layer for the **[Pisco](https://github.com/buntatoes/pisco)** compatibility stack alongside **[Vodka](https://github.com/buntatoes/vodka)** and **[Tonic](https://github.com/buntatoes/tonic)**, Bitters is written in **Zig**, **H**, and assembly under the **BSD 3-Clause License**, with zero third-party translation source copied from upstream projects.
 
 ## Key Capabilities
 
@@ -71,17 +71,17 @@ Useful `build.zig` options:
 
 ## Ecosystem
 
-Bitters is the Direct3D/DXGI graphics layer of the Apache-2.0 Pisco compatibility stack:
+Bitters is the Direct3D/DXGI graphics layer of the BSD-3-Clause Pisco compatibility stack:
 
 - **[Pisco](https://github.com/buntatoes/pisco)** — Steam Play compatibility tool, native H launcher & regression gate (`pisco`, `pisco-regress`), V cleanup CLI (`pisco-clean`), native Zig prefix/PE tooling, and inlined **Campari** / **Cask** / **Decant**.
 - **[Vodka](https://github.com/buntatoes/vodka)** — Standalone Windows compatibility runtime built from scratch in Zig, inline assembly, and H.
 - **[Tonic](https://github.com/buntatoes/tonic)** — From-scratch SAPI 5 (`sapi.dll`) speech synthesis (Klatt formant TTS, optional host `libspeechd` bridge) & finite-grammar MFCC/DTW ASR engine in H.
-- **[Coupe](https://github.com/buntatoes/coupe)**, **[Potato](https://github.com/buntatoes/potato)**, & **[Tumbler](https://github.com/buntatoes/tumbler)** — Companion Apache-2.0 geometry/math (`libgraphene-1.0` in H), OpenXR 1.1 loader/bridge (`libopenxr_loader.so` + `vodkaopenxr` in Zig), and AV1 decoder (`libdav1d` C-ABI in Zig/Assembly) libraries.
+- **[Coupe](https://github.com/buntatoes/coupe)**, **[Potato](https://github.com/buntatoes/potato)**, & **[Tumbler](https://github.com/buntatoes/tumbler)** — Companion geometry/math (`libgraphene-1.0` in H, `BSD-3-Clause`), OpenXR 1.1 loader/bridge (`libopenxr_loader.so` + `vodkaopenxr` in Zig, `Apache-2.0`), and AV1 decoder (`libdav1d` C-ABI in Zig/Assembly, `Apache-2.0`) libraries.
 
 ## Licensing & Attribution
 
-- **Source Code (Apache-2.0):** All source code in this repository is `Copyright (c) 2026 buntatoes` and licensed under the **Apache License, Version 2.0** — see [LICENSE](LICENSE).
-- **Name & Logo (All Rights Reserved):** The **Bitters** name, wordmark, and logo (`assets/bitters-logo.png`) are `Copyright (c) 2026 buntatoes. All rights reserved.` The Apache-2.0 license does not grant trademark rights to use the Bitters name or logo except as required for reasonable and customary attribution.
+- **Source Code (BSD-3-Clause):** All source code in this repository is `Copyright (c) 2026 buntatoes` and licensed under the **BSD 3-Clause License** — see [LICENSE](LICENSE).
+- **Name & Logo (All Rights Reserved):** The **Bitters** name, wordmark, and logo (`assets/bitters-logo.png`) are `Copyright (c) 2026 buntatoes. All rights reserved.` The BSD 3-Clause License does not grant trademark rights to use the Bitters name or logo except as required for reasonable and customary attribution.
 
 ## Trademarks & Non-Affiliation
 

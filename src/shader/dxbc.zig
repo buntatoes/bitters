@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: BSD-3-Clause
 // Copyright (c) 2026 buntatoes
 //
 // DXBC container parser & Shader Model 4.0/5.0 bytecode decoder built from scratch in Zig.

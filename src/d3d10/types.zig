@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: BSD-3-Clause
 // Copyright (c) 2026 buntatoes
 //
 // Windows Direct3D 10 / 10.1 ABI types, enums, descriptor structures, and COM IIDs.

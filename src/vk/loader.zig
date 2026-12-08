@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: BSD-3-Clause
 // Copyright (c) 2026 buntatoes
 //
 // Dynamic Vulkan 1.3 / 1.4 loader (vulkan-1.dll on Windows PE, optional mock/host loader in tests)
