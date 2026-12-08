@@ -1,0 +1,187 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright (c) 2026 buntatoes
+#
+# DXIL program header & LLVM bitcode wrapper validator and LSB-first LLVM 3.7
+# bitstream reader primitives in freestanding H (no GC, no libc).
+
+const dxil_magic_le: U32 = 0x4C495844
+const bitcode_wrapper_magic_le: U32 = 0x0B17C0DE
+
+const dxil_ok: U32 = 0
+const dxil_err_invalid_header: U32 = 1
+const dxil_err_invalid_magic: U32 = 2
+const dxil_err_eof: U32 = 3
+const dxil_err_invalid_abbrev: U32 = 4
+
+@[repr(C)]
+struct DxilHeaderParsed
+  status: U32
+  program_version: U32
+  size_in_uint32: U32
+  dxil_magic: U32
+  dxil_version: U32
+  bitcode_offset: U32
+  bitcode_size: U32
+  bc_slice_offset: Usize
+  bc_slice_size: Usize
+end
+
+@[repr(C)]
+struct DxilBitReadResult
+  status: U32
+  value: U64
+  next_bit_pos: Usize
+end
+
+def read_u32_le(data: Ptr[U8], off: Usize) -> U32
+  b0: U32 = data[off + 0].to_u32
+  b1: U32 = data[off + 1].to_u32
+  b2: U32 = data[off + 2].to_u32
+  b3: U32 = data[off + 3].to_u32
+  return b0 | (b1 << 8) | (b2 << 16) | (b3 << 24)
+end
+
+def dxil_parse_program_header(data: Ptr[U8], data_len: Usize) -> DxilHeaderParsed
+  if data_len < 24.to_usize
+    return DxilHeaderParsed.new(dxil_err_invalid_header, 0, 0, 0, 0, 0, 0, 0.to_usize, 0.to_usize)
+  end
+  program_version: U32 = read_u32_le(data, 0)
+  size_in_uint32: U32 = read_u32_le(data, 4)
+  dxil_magic: U32 = read_u32_le(data, 8)
+  dxil_version: U32 = read_u32_le(data, 12)
+  bitcode_offset: U32 = read_u32_le(data, 16)
+  bitcode_size: U32 = read_u32_le(data, 20)
+
+  if dxil_magic != dxil_magic_le
+    return DxilHeaderParsed.new(dxil_err_invalid_header, program_version, size_in_uint32, dxil_magic, dxil_version, bitcode_offset, bitcode_size, 0.to_usize, 0.to_usize)
+  end
+
+  bc_start: Usize = 8.to_usize + bitcode_offset.to_usize
+  bc_len: Usize = bitcode_size.to_usize
+  if bc_len < 4.to_usize or bc_start > data_len or bc_len > (data_len - bc_start)
+    return DxilHeaderParsed.new(dxil_err_invalid_header, program_version, size_in_uint32, dxil_magic, dxil_version, bitcode_offset, bitcode_size, 0.to_usize, 0.to_usize)
+  end
+
+  # Unwrap LLVM bitcode wrapper (0x0B17C0DE) if present.
+  if bc_len >= 20.to_usize and read_u32_le(data, bc_start) == bitcode_wrapper_magic_le
+    inner_off: Usize = read_u32_le(data, bc_start + 8).to_usize
+    inner_size: Usize = read_u32_le(data, bc_start + 12).to_usize
+    if inner_off > bc_len or inner_size > (bc_len - inner_off)
+      return DxilHeaderParsed.new(dxil_err_invalid_magic, program_version, size_in_uint32, dxil_magic, dxil_version, bitcode_offset, bitcode_size, 0.to_usize, 0.to_usize)
+    end
+    bc_start = bc_start + inner_off
+    bc_len = inner_size
+  end
+
+  # Verify LLVM IR magic: 'B' 'C' 0xC0 0xDE
+  if bc_len < 4.to_usize
+    return DxilHeaderParsed.new(dxil_err_invalid_magic, program_version, size_in_uint32, dxil_magic, dxil_version, bitcode_offset, bitcode_size, 0.to_usize, 0.to_usize)
+  end
+  if data[bc_start + 0] != 66.to_u8 or data[bc_start + 1] != 67.to_u8 or data[bc_start + 2] != 0xC0.to_u8 or data[bc_start + 3] != 0xDE.to_u8
+    return DxilHeaderParsed.new(dxil_err_invalid_magic, program_version, size_in_uint32, dxil_magic, dxil_version, bitcode_offset, bitcode_size, 0.to_usize, 0.to_usize)
+  end
+
+  return DxilHeaderParsed.new(dxil_ok, program_version, size_in_uint32, dxil_magic, dxil_version, bitcode_offset, bitcode_size, bc_start, bc_len)
+end
+
+def dxil_bit_read(data: Ptr[U8], data_len: Usize, bit_pos_in: Usize, count: U32) -> DxilBitReadResult
+  if count == 0
+    return DxilBitReadResult.new(dxil_ok, 0.to_u64, bit_pos_in)
+  end
+  total_bits: Usize = data_len * 8
+  if bit_pos_in >= total_bits or (total_bits - bit_pos_in) < count.to_usize
+    return DxilBitReadResult.new(dxil_err_eof, 0.to_u64, bit_pos_in)
+  end
+
+  result: U64 = 0
+  shift: U64 = 0
+  rem: Usize = count.to_usize
+  bit_pos: Usize = bit_pos_in
+  while rem > 0.to_usize
+    byte_idx: Usize = bit_pos >> 3
+    bit_off: U32 = (bit_pos & 7.to_usize).to_u32
+    avail: Usize = 8.to_usize - bit_off.to_usize
+    take: Usize = rem
+    if avail < take
+      take = avail
+    end
+    mask: U32 = 0xFF
+    if take < 8.to_usize
+      mask = (1.to_u32 << take.to_u32) - 1.to_u32
+    end
+    chunk: U64 = ((data[byte_idx].to_u32 >> bit_off) & mask).to_u64
+    result = result | (chunk << shift)
+    bit_pos = bit_pos + take
+    shift = shift + take.to_u64
+    rem = rem - take
+  end
+  return DxilBitReadResult.new(dxil_ok, result, bit_pos)
+end
+
+def dxil_bit_read_vbr(data: Ptr[U8], data_len: Usize, bit_pos_in: Usize, width: U32) -> DxilBitReadResult
+  if width < 2 or width > 32
+    return DxilBitReadResult.new(dxil_err_invalid_abbrev, 0.to_u64, bit_pos_in)
+  end
+  data_bits: U32 = width - 1
+  cont_mask: U64 = 1.to_u64 << data_bits.to_u64
+  val_mask: U64 = cont_mask - 1.to_u64
+  result: U64 = 0
+  shift: U32 = 0
+  bit_pos: Usize = bit_pos_in
+  while true
+    r: DxilBitReadResult = dxil_bit_read(data, data_len, bit_pos, width)
+    if r.status != dxil_ok
+      return r
+    end
+    bit_pos = r.next_bit_pos
+    if shift < 64
+      result = result | ((r.value & val_mask) << shift.to_u64)
+    end
+    if (r.value & cont_mask) == 0.to_u64
+      return DxilBitReadResult.new(dxil_ok, result, bit_pos)
+    end
+    shift = shift + data_bits
+    if shift >= 70
+      return DxilBitReadResult.new(dxil_err_invalid_abbrev, 0.to_u64, bit_pos)
+    end
+  end
+  return DxilBitReadResult.new(dxil_err_invalid_abbrev, 0.to_u64, bit_pos)
+end
+
+def dxil_bit_align32(data_len: Usize, bit_pos_in: Usize) -> DxilBitReadResult
+  rem: Usize = bit_pos_in & 31.to_usize
+  if rem == 0.to_usize
+    return DxilBitReadResult.new(dxil_ok, 0.to_u64, bit_pos_in)
+  end
+  skip: Usize = 32.to_usize - rem
+  total_bits: Usize = data_len * 8
+  if bit_pos_in >= total_bits or (total_bits - bit_pos_in) < skip
+    return DxilBitReadResult.new(dxil_err_eof, 0.to_u64, bit_pos_in)
+  end
+  return DxilBitReadResult.new(dxil_ok, 0.to_u64, bit_pos_in + skip)
+end
+
+def dxil_decode_char6(v: U64) -> U8
+  c: U8 = (v & 0x3F.to_u64).to_u8
+  if c < 26.to_u8
+    return 97.to_u8 + c
+  end
+  if c < 52.to_u8
+    return 65.to_u8 + (c - 26.to_u8)
+  end
+  if c < 62.to_u8
+    return 48.to_u8 + (c - 52.to_u8)
+  end
+  if c == 62.to_u8
+    return 46.to_u8
+  end
+  return 95.to_u8
+end
+
+def dxil_decode_signed_vbr(v: U64) -> I64
+  mag: U64 = v >> 1
+  if (v & 1.to_u64) == 0.to_u64
+    return mag.to_i64
+  end
+  return 0.to_i64 - mag.to_i64
+end

@@ -7,6 +7,7 @@
 const std = @import("std");
 const abi = @import("../com/abi.zig");
 const dxgi = @import("../dxgi/types.zig");
+const d3d12_h = @import("d3d12_core_h");
 
 pub const Guid = abi.Guid;
 pub const win_cc = abi.win_cc;
@@ -796,14 +797,7 @@ pub const D3D12_FEATURE_DATA_D3D12_OPTIONS1 = extern struct {
 
 /// Returns bytes per pixel (or block bytes for BC formats) for footprint calculations.
 pub fn bytesPerPixel(fmt: dxgi.DXGI_FORMAT) u32 {
-    return switch (fmt) {
-        .R32G32B32A32_FLOAT, .R32G32B32A32_UINT, .R32G32B32A32_SINT, .R32G32B32A32_TYPELESS => 16,
-        .R32G32B32_FLOAT, .R32G32B32_UINT, .R32G32B32_SINT, .R32G32B32_TYPELESS => 12,
-        .R16G16B16A16_FLOAT, .R16G16B16A16_UNORM, .R16G16B16A16_UINT, .R16G16B16A16_SNORM, .R16G16B16A16_SINT, .R16G16B16A16_TYPELESS, .R32G32_FLOAT, .R32G32_UINT, .R32G32_SINT, .R32G32_TYPELESS, .D32_FLOAT_S8X24_UINT => 8,
-        .R16_FLOAT, .R16_UNORM, .R16_UINT, .R16_SNORM, .R16_SINT, .D16_UNORM, .R8G8_UNORM, .R8G8_UINT, .R8G8_SNORM, .R8G8_SINT, .B5G6R5_UNORM, .B5G5R5A1_UNORM => 2,
-        .R8_UNORM, .R8_UINT, .R8_SNORM, .R8_SINT, .A8_UNORM => 1,
-        else => 4,
-    };
+    return d3d12_h.d3d12_core_h__d3d12_bytes_per_pixel(@intFromEnum(fmt));
 }
 
 test "D3D12 ABI IID uniqueness and struct layout invariants" {

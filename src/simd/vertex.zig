@@ -14,21 +14,21 @@ const simd_h = @import("simd_core_h");
 pub fn unpackD3dColorToRgbaF32(dst: [][4]f32, src: []const u32) void {
     std.debug.assert(dst.len >= src.len);
     if (src.len == 0) return;
-    simd_h.F_unpack_d3d_color_to_rgba_f32(@ptrCast(dst.ptr), @constCast(src.ptr), src.len);
+    simd_h.simd_core_h__unpack_d3d_color_to_rgba_f32(@ptrCast(dst.ptr), @constCast(src.ptr), src.len);
 }
 
 /// Converts normalized UBYTE4N vertex attributes into 4x f32 [0.0, 1.0].
 pub fn unpackUbyte4nToF32(dst: [][4]f32, src: []const [4]u8) void {
     std.debug.assert(dst.len >= src.len);
     if (src.len == 0) return;
-    simd_h.F_unpack_ubyte4n_to_f32(@ptrCast(dst.ptr), @ptrCast(@constCast(src.ptr)), src.len);
+    simd_h.simd_core_h__unpack_ubyte4n_to_f32(@ptrCast(dst.ptr), @ptrCast(@constCast(src.ptr)), src.len);
 }
 
 /// Widens FLOAT16x4 vertex attributes into FLOAT32x4 via native H IEEE-754 half decoder.
 pub fn unpackFloat16x4ToF32(dst: [][4]f32, src: []const [4]f16) void {
     std.debug.assert(dst.len >= src.len);
     if (src.len == 0) return;
-    simd_h.F_unpack_float16x4_bits_to_f32_bits(@ptrCast(dst.ptr), @ptrCast(@constCast(src.ptr)), src.len);
+    simd_h.simd_core_h__unpack_float16x4_bits_to_f32_bits(@ptrCast(dst.ptr), @ptrCast(@constCast(src.ptr)), src.len);
 }
 
 const use_llvm_avx2_asm = (builtin.cpu.arch == .x86_64 and builtin.zig_backend == .stage2_llvm);
@@ -71,7 +71,7 @@ pub fn widenIndicesU16ToU32(dst: []u32, src: []const u16) void {
     }
 
     if (i < src.len) {
-        simd_h.F_widen_indices_u16_to_u32(dst.ptr + i, @constCast(src.ptr + i), src.len - i);
+        simd_h.simd_core_h__widen_indices_u16_to_u32(dst.ptr + i, @constCast(src.ptr + i), src.len - i);
     }
 }
 
@@ -80,7 +80,7 @@ pub fn widenIndicesU16ToU32(dst: []u32, src: []const u16) void {
 pub fn expandTriangleFanU16ToListU32(dst: []u32, src: []const u16) usize {
     if (src.len < 3) return 0;
     std.debug.assert(dst.len >= (src.len - 2) * 3);
-    return simd_h.F_expand_triangle_fan_u16_to_list_u32(dst.ptr, @constCast(src.ptr), src.len);
+    return simd_h.simd_core_h__expand_triangle_fan_u16_to_list_u32(dst.ptr, @constCast(src.ptr), src.len);
 }
 
 test "SIMD D3DCOLOR, UBYTE4N, and FLOAT16x4 vertex unpack kernels" {

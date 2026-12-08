@@ -18,6 +18,7 @@ const d3d11_types = @import("../d3d11/types.zig");
 const res = @import("../d3d11/resources.zig");
 const executor = @import("../d3d11/executor.zig");
 const d3d9 = @import("types.zig");
+const d3d9_h = @import("d3d9_core_h");
 const fixed_func = @import("fixed_func.zig");
 
 const win_cc = abi.win_cc;
@@ -1127,18 +1128,7 @@ const vdecl9_vtbl = IDirect3DVertexDeclaration9Vtbl{
 };
 
 fn scanDxsoWordCount(func_ptr: [*]const u32) usize {
-    var i: usize = 1;
-    const max_words: usize = 65536;
-    while (i < max_words) : (i += 1) {
-        const w = func_ptr[i];
-        const op: u16 = @truncate(w & 0xFFFF);
-        if (op == 0xFFFF) return i + 1;
-        if (op == dxso.COMMENT_OPCODE) {
-            const skip: usize = @intCast((w >> 16) & 0x7FFF);
-            i += skip;
-        }
-    }
-    return 0;
+    return d3d9_h.d3d9_core_h__d3d9_scan_dxso_word_count(@constCast(func_ptr));
 }
 
 pub const Shader9 = extern struct {
@@ -1557,60 +1547,23 @@ const StreamBinding = extern struct {
 };
 
 fn primCountToVertexCount(prim: d3d9.D3DPRIMITIVETYPE, prim_count: u32) u32 {
-    return switch (prim) {
-        .POINTLIST => prim_count,
-        .LINELIST => prim_count * 2,
-        .LINESTRIP => prim_count + 1,
-        .TRIANGLELIST => prim_count * 3,
-        .TRIANGLESTRIP, .TRIANGLEFAN => prim_count + 2,
-        else => prim_count * 3,
-    };
+    return d3d9_h.d3d9_core_h__d3d9_prim_count_to_vertex_count(@intFromEnum(prim), prim_count);
 }
 
 fn d3d9TopologyToD3D11(prim: d3d9.D3DPRIMITIVETYPE) d3d11_types.D3D_PRIMITIVE_TOPOLOGY {
-    return switch (prim) {
-        .POINTLIST => .POINTLIST,
-        .LINELIST => .LINELIST,
-        .LINESTRIP => .LINESTRIP,
-        .TRIANGLELIST, .TRIANGLEFAN => .TRIANGLELIST,
-        .TRIANGLESTRIP => .TRIANGLESTRIP,
-        else => .TRIANGLELIST,
-    };
+    return @enumFromInt(d3d9_h.d3d9_core_h__d3d9_topology_to_d3d11(@intFromEnum(prim)));
 }
 
 fn d3d9BlendToD3D11(b: u32) u32 {
-    return switch (b) {
-        1 => 1, // ZERO
-        2 => 2, // ONE
-        3 => 3, // SRCCOLOR
-        4 => 4, // INVSRCCOLOR
-        5 => 5, // SRCALPHA
-        6 => 6, // INVSRCALPHA
-        7 => 7, // DESTALPHA
-        8 => 8, // INVDESTALPHA
-        9 => 9, // DESTCOLOR
-        10 => 10, // INVDESTCOLOR
-        else => 2,
-    };
+    return d3d9_h.d3d9_core_h__d3d9_blend_to_d3d11(b);
 }
 
 fn d3d9CullToD3D11(c: u32) u32 {
-    return switch (c) {
-        1 => 1, // NONE
-        2 => 2, // CW -> FRONT
-        3 => 3, // CCW -> BACK
-        else => 1,
-    };
+    return d3d9_h.d3d9_core_h__d3d9_cull_to_d3d11(c);
 }
 
 fn d3d9AddrToD3D11(a: u32) u32 {
-    return switch (a) {
-        1 => 1, // WRAP
-        2 => 2, // MIRROR
-        3 => 3, // CLAMP
-        4 => 4, // BORDER
-        else => 1,
-    };
+    return d3d9_h.d3d9_core_h__d3d9_addr_to_d3d11(a);
 }
 
 pub const Device9 = extern struct {
@@ -3151,12 +3104,8 @@ const standard_d3d9_resolutions = [_][2]u32{
 };
 
 fn copyAsciiZ(comptime N: usize, dst: *[N]u8, src: []const u8) void {
-    @memset(dst, 0);
-    const n = @min(src.len, N - 1);
-    for (0..n) |i| {
-        if (src[i] == 0) break;
-        dst[i] = src[i];
-    }
+    const sp: [*c]u8 = if (src.len == 0) null else @constCast(src.ptr);
+    d3d9_h.d3d9_core_h__d3d9_copy_ascii_z(dst, N, sp, src.len);
 }
 
 pub const Direct3D9 = extern struct {

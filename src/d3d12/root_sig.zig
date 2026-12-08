@@ -133,7 +133,7 @@ fn wrapRts0InDxbc(allocator: std.mem.Allocator, rts0: []const u8) ![]u8 {
     const total_size: usize = 44 + rts0.len;
     const out = try allocator.alloc(u8, total_size);
     const src_ptr: [*c]u8 = if (rts0.len > 0) @constCast(rts0.ptr) else null;
-    _ = rts0_h.F_rts0_write_dxbc_wrapper(out.ptr, src_ptr, rts0.len);
+    _ = rts0_h.root_sig_core_h__rts0_write_dxbc_wrapper(out.ptr, src_ptr, rts0.len);
     return out;
 }
 
@@ -299,7 +299,7 @@ pub fn extractRts0Payload(blob: []const u8) ![]const u8 {
 /// Parses an `RTS0` (or DXBC-wrapped `RTS0`) root signature blob into owned v1.0 & v1.1 structs.
 pub fn parseRootSignatureBlob(allocator: std.mem.Allocator, blob: []const u8) !ParsedRootSignature {
     const rts0 = try extractRts0Payload(blob);
-    const hdr = rts0_h.F_rts0_parse_header(if (rts0.len == 0) null else @constCast(rts0.ptr), rts0.len);
+    const hdr = rts0_h.root_sig_core_h__rts0_parse_header(if (rts0.len == 0) null else @constCast(rts0.ptr), rts0.len);
     if (!hdr.valid) return error.InvalidRootSignature;
 
     const ver: d3d.D3D_ROOT_SIGNATURE_VERSION = @enumFromInt(hdr.version);
@@ -703,11 +703,11 @@ pub const VulkanRootSigLayout = struct {
     }
 
     fn visibilityToVkStages(vis: d3d.D3D12_SHADER_VISIBILITY) u32 {
-        return rts0_h.F_rts0_visibility_to_vk_stages(@intFromEnum(vis));
+        return rts0_h.root_sig_core_h__rts0_visibility_to_vk_stages(@intFromEnum(vis));
     }
 
     fn bindingBaseFor(vis: d3d.D3D12_SHADER_VISIBILITY, kind: d3d.D3D12_DESCRIPTOR_RANGE_TYPE, reg: u32) u32 {
-        return rts0_h.F_rts0_binding_base_for(@intFromEnum(vis), @intFromEnum(kind), reg);
+        return rts0_h.root_sig_core_h__rts0_binding_base_for(@intFromEnum(vis), @intFromEnum(kind), reg);
     }
 
     fn addBindingUnique(

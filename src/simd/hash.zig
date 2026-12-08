@@ -13,7 +13,7 @@ const simd_h = @import("simd_core_h");
 pub fn hashStateBytes(data: []const u8, seed: u64) u64 {
     _ = simd_root.activeDispatchLevel();
     const ptr: [*c]u8 = if (data.len > 0) @constCast(data.ptr) else null;
-    return simd_h.F_hash_state_bytes(ptr, data.len, seed);
+    return simd_h.simd_core_h__hash_state_bytes(ptr, data.len, seed);
 }
 
 /// Convenience helper hashing any extern/packed state descriptor struct.
@@ -25,7 +25,7 @@ pub fn hashStateStruct(comptime T: type, value: *const T) u64 {
 pub fn hashBytecodeBlake3(bytecode: []const u8) [32]u8 {
     var out: [32]u8 = undefined;
     const ptr: [*c]u8 = if (bytecode.len > 0) @constCast(bytecode.ptr) else null;
-    simd_h.F_blake3_hash_bytes(ptr, bytecode.len, &out);
+    simd_h.simd_core_h__blake3_hash_bytes(ptr, bytecode.len, &out);
     return out;
 }
 
@@ -33,7 +33,7 @@ pub fn hashBytecodeBlake3(bytecode: []const u8) [32]u8 {
 pub fn digestToHex(digest: [32]u8) [64]u8 {
     var in_buf = digest;
     var out: [64]u8 = undefined;
-    simd_h.F_digest_to_hex(&in_buf, &out);
+    simd_h.simd_core_h__digest_to_hex(&in_buf, &out);
     return out;
 }
 

@@ -22,6 +22,7 @@ const ir = @import("../shader/ir.zig");
 const spirv = @import("../shader/spirv.zig");
 const d3d = @import("types.zig");
 const root_sig = @import("root_sig.zig");
+const d3d12_h = @import("d3d12_core_h");
 
 const HResult = abi.HResult;
 const win_cc = abi.win_cc;
@@ -177,44 +178,15 @@ const Win32Sync = if (builtin.os.tag == .windows) struct {
 // ============================================================================
 
 fn d3d12StateToVkLayout(state: u32) vk.ImageLayout {
-    if ((state & d3d.D3D12_RESOURCE_STATES.RENDER_TARGET) != 0) return .color_attachment_optimal;
-    if ((state & d3d.D3D12_RESOURCE_STATES.DEPTH_WRITE) != 0) return .depth_stencil_attachment_optimal;
-    if ((state & d3d.D3D12_RESOURCE_STATES.DEPTH_READ) != 0) return .depth_stencil_read_only_optimal;
-    if ((state & (d3d.D3D12_RESOURCE_STATES.PIXEL_SHADER_RESOURCE | d3d.D3D12_RESOURCE_STATES.NON_PIXEL_SHADER_RESOURCE)) != 0) return .shader_read_only_optimal;
-    if ((state & d3d.D3D12_RESOURCE_STATES.UNORDERED_ACCESS) != 0) return .general;
-    if ((state & d3d.D3D12_RESOURCE_STATES.COPY_DEST) != 0) return .transfer_dst_optimal;
-    if ((state & d3d.D3D12_RESOURCE_STATES.COPY_SOURCE) != 0) return .transfer_src_optimal;
-    return .general;
+    return @enumFromInt(d3d12_h.d3d12_core_h__d3d12_state_to_vk_layout(state));
 }
 
 fn d3d12StateToVkStage(state: u32) u64 {
-    if (state == d3d.D3D12_RESOURCE_STATES.COMMON) return vk.PipelineStageFlags2.ALL_COMMANDS;
-    var s: u64 = 0;
-    if ((state & d3d.D3D12_RESOURCE_STATES.RENDER_TARGET) != 0) s |= vk.PipelineStageFlags2.COLOR_ATTACHMENT_OUTPUT;
-    if ((state & (d3d.D3D12_RESOURCE_STATES.DEPTH_WRITE | d3d.D3D12_RESOURCE_STATES.DEPTH_READ)) != 0) {
-        s |= vk.PipelineStageFlags2.EARLY_FRAGMENT_TESTS | vk.PipelineStageFlags2.LATE_FRAGMENT_TESTS;
-    }
-    if ((state & d3d.D3D12_RESOURCE_STATES.PIXEL_SHADER_RESOURCE) != 0) s |= vk.PipelineStageFlags2.FRAGMENT_SHADER;
-    if ((state & d3d.D3D12_RESOURCE_STATES.NON_PIXEL_SHADER_RESOURCE) != 0) s |= vk.PipelineStageFlags2.VERTEX_SHADER | vk.PipelineStageFlags2.COMPUTE_SHADER;
-    if ((state & d3d.D3D12_RESOURCE_STATES.UNORDERED_ACCESS) != 0) s |= vk.PipelineStageFlags2.COMPUTE_SHADER | vk.PipelineStageFlags2.FRAGMENT_SHADER;
-    if ((state & (d3d.D3D12_RESOURCE_STATES.COPY_DEST | d3d.D3D12_RESOURCE_STATES.COPY_SOURCE)) != 0) s |= vk.PipelineStageFlags2.ALL_TRANSFER;
-    if ((state & (d3d.D3D12_RESOURCE_STATES.VERTEX_AND_CONSTANT_BUFFER | d3d.D3D12_RESOURCE_STATES.INDEX_BUFFER)) != 0) s |= vk.PipelineStageFlags2.VERTEX_INPUT | vk.PipelineStageFlags2.VERTEX_SHADER;
-    return if (s == 0) vk.PipelineStageFlags2.ALL_COMMANDS else s;
+    return d3d12_h.d3d12_core_h__d3d12_state_to_vk_stage(state);
 }
 
 fn d3d12StateToVkAccess(state: u32) u64 {
-    if (state == d3d.D3D12_RESOURCE_STATES.COMMON) return vk.AccessFlags2.MEMORY_READ | vk.AccessFlags2.MEMORY_WRITE;
-    var a: u64 = 0;
-    if ((state & d3d.D3D12_RESOURCE_STATES.RENDER_TARGET) != 0) a |= vk.AccessFlags2.COLOR_ATTACHMENT_READ | vk.AccessFlags2.COLOR_ATTACHMENT_WRITE;
-    if ((state & d3d.D3D12_RESOURCE_STATES.DEPTH_WRITE) != 0) a |= vk.AccessFlags2.DEPTH_STENCIL_ATTACHMENT_WRITE;
-    if ((state & d3d.D3D12_RESOURCE_STATES.DEPTH_READ) != 0) a |= vk.AccessFlags2.DEPTH_STENCIL_ATTACHMENT_READ;
-    if ((state & (d3d.D3D12_RESOURCE_STATES.PIXEL_SHADER_RESOURCE | d3d.D3D12_RESOURCE_STATES.NON_PIXEL_SHADER_RESOURCE)) != 0) a |= vk.AccessFlags2.SHADER_READ;
-    if ((state & d3d.D3D12_RESOURCE_STATES.UNORDERED_ACCESS) != 0) a |= vk.AccessFlags2.SHADER_READ | vk.AccessFlags2.SHADER_WRITE;
-    if ((state & d3d.D3D12_RESOURCE_STATES.COPY_DEST) != 0) a |= vk.AccessFlags2.TRANSFER_WRITE;
-    if ((state & d3d.D3D12_RESOURCE_STATES.COPY_SOURCE) != 0) a |= vk.AccessFlags2.TRANSFER_READ;
-    if ((state & d3d.D3D12_RESOURCE_STATES.VERTEX_AND_CONSTANT_BUFFER) != 0) a |= vk.AccessFlags2.VERTEX_ATTRIBUTE_READ | vk.AccessFlags2.UNIFORM_READ;
-    if ((state & d3d.D3D12_RESOURCE_STATES.INDEX_BUFFER) != 0) a |= vk.AccessFlags2.INDEX_READ;
-    return a;
+    return d3d12_h.d3d12_core_h__d3d12_state_to_vk_access(state);
 }
 
 /// Compiles either DXIL (SM 6.0+) or DXBC (SM 5.0/5.1) shader bytecode to SPIR-V 1.6 words.
@@ -1357,14 +1329,13 @@ pub const Resource12 = struct {
     vk_layout: vk.ImageLayout = .undefined,
 
     fn computeByteSize(desc: *const d3d.D3D12_RESOURCE_DESC) usize {
-        if (desc.Dimension == .BUFFER) {
-            return @intCast(@max(desc.Width, 1));
-        }
-        const bpp: usize = d3d.bytesPerPixel(desc.Format);
-        const w: usize = @intCast(@max(desc.Width, 1));
-        const h: usize = @max(desc.Height, 1);
-        const d: usize = @max(desc.DepthOrArraySize, 1);
-        return w * h * d * bpp;
+        return d3d12_h.d3d12_core_h__d3d12_resource_byte_size(
+            @intFromEnum(desc.Dimension),
+            desc.Width,
+            desc.Height,
+            desc.DepthOrArraySize,
+            @intFromEnum(desc.Format),
+        );
     }
 
     fn create(
@@ -3484,7 +3455,7 @@ pub const Device12 = struct {
         if (descs) |ds| {
             for (0..num) |i| {
                 const sz: u64 = Resource12.computeByteSize(&ds[i]);
-                total += std.mem.alignForward(u64, sz, 65536);
+                total += d3d12_h.d3d12_core_h__d3d12_align_up_u64(sz, 65536);
             }
         }
         out.* = .{ .SizeInBytes = @max(total, 65536), .Alignment = 65536 };
@@ -3496,16 +3467,13 @@ pub const Device12 = struct {
     }
 
     fn getCustomHeapProperties(_: *anyopaque, out: *d3d.D3D12_HEAP_PROPERTIES, _: u32, heap_type: d3d.D3D12_HEAP_TYPE) callconv(win_cc) *d3d.D3D12_HEAP_PROPERTIES {
+        const p = d3d12_h.d3d12_core_h__d3d12_custom_heap_properties(@intFromEnum(heap_type));
         out.* = .{
-            .Type = .CUSTOM,
-            .CPUPageProperty = switch (heap_type) {
-                .UPLOAD => .WRITE_COMBINE,
-                .READBACK => .WRITE_BACK,
-                else => .NOT_AVAILABLE,
-            },
-            .MemoryPoolPreference = if (heap_type == .DEFAULT) .L1 else .L0,
-            .CreationNodeMask = 1,
-            .VisibleNodeMask = 1,
+            .Type = @enumFromInt(p.heap_type),
+            .CPUPageProperty = @enumFromInt(p.cpu_page_property),
+            .MemoryPoolPreference = @enumFromInt(p.memory_pool),
+            .CreationNodeMask = p.creation_node_mask,
+            .VisibleNodeMask = p.visible_node_mask,
         };
         return out;
     }
@@ -3621,36 +3589,35 @@ pub const Device12 = struct {
         p_row_sizes: ?[*]u64,
         p_total_bytes: ?*u64,
     ) callconv(win_cc) void {
-        const bpp: u64 = d3d.bytesPerPixel(desc.Format);
-        const mips: u32 = @max(desc.MipLevels, 1);
         var cur_off: u64 = base_offset;
 
         for (0..num_subs) |i| {
             const sub = first_sub + @as(u32, @intCast(i));
-            const mip = sub % mips;
-            const w: u32 = @intCast(@max(desc.Width >> @intCast(@min(mip, 31)), 1));
-            const h: u32 = @max(desc.Height >> @intCast(@min(mip, 31)), 1);
-            const d: u32 = if (desc.Dimension == .TEXTURE3D) @max(@as(u32, desc.DepthOrArraySize) >> @intCast(@min(mip, 15)), 1) else 1;
-            const unaligned_row: u64 = @as(u64, w) * bpp;
-            const row_pitch: u32 = @intCast(std.mem.alignForward(u64, unaligned_row, 256));
-
+            const st = d3d12_h.d3d12_core_h__d3d12_copyable_footprint_step(
+                @intFromEnum(desc.Dimension),
+                desc.Width,
+                desc.Height,
+                desc.DepthOrArraySize,
+                desc.MipLevels,
+                @intFromEnum(desc.Format),
+                sub,
+                cur_off,
+            );
             if (p_layouts) |ls| {
                 ls[i] = .{
-                    .Offset = cur_off,
+                    .Offset = st.offset,
                     .Footprint = .{
                         .Format = desc.Format,
-                        .Width = w,
-                        .Height = h,
-                        .Depth = d,
-                        .RowPitch = row_pitch,
+                        .Width = st.width,
+                        .Height = st.height,
+                        .Depth = st.depth,
+                        .RowPitch = st.row_pitch,
                     },
                 };
             }
-            if (p_num_rows) |nr| nr[i] = h;
-            if (p_row_sizes) |rs| rs[i] = unaligned_row;
-
-            const sub_bytes = @as(u64, row_pitch) * @as(u64, h) * @as(u64, d);
-            cur_off = std.mem.alignForward(u64, cur_off + sub_bytes, 512);
+            if (p_num_rows) |nr| nr[i] = st.num_rows;
+            if (p_row_sizes) |rs| rs[i] = st.row_size_bytes;
+            cur_off = st.next_offset;
         }
         if (p_total_bytes) |tb| tb.* = cur_off - base_offset;
     }

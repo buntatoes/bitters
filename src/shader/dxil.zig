@@ -8,6 +8,7 @@ const std = @import("std");
 const dxbc = @import("dxbc.zig");
 const ir = @import("ir.zig");
 const spirv = @import("spirv.zig");
+const dxil_h = @import("dxil_core_h");
 
 pub const DXIL_FOURCC: [4]u8 = .{ 'D', 'X', 'I', 'L' };
 pub const DXIL_MAGIC: u32 = 0x4C49_5844; // "DXIL" little-endian
@@ -316,25 +317,11 @@ pub const BitReader = struct {
     }
 
     pub fn readBits(self: *BitReader, count: u6) DxilError!u64 {
-        if (count == 0) return 0;
-        if (self.remainingBits() < count) return error.UnexpectedEndOfBitstream;
-
-        var result: u64 = 0;
-        var shift: u6 = 0;
-        var rem: usize = count;
-        while (rem > 0) {
-            const byte_idx = self.bit_pos >> 3;
-            const bit_off: u3 = @truncate(self.bit_pos & 7);
-            const avail: usize = 8 - @as(usize, bit_off);
-            const take: usize = @min(rem, avail);
-            const mask: u8 = if (take == 8) 0xFF else (@as(u8, 1) << @intCast(take)) - 1;
-            const chunk: u64 = (self.data[byte_idx] >> bit_off) & mask;
-            result |= chunk << shift;
-            self.bit_pos += take;
-            shift +%= @intCast(take);
-            rem -= take;
-        }
-        return result;
+        const ptr: [*c]u8 = if (self.data.len == 0) null else @constCast(self.data.ptr);
+        const r = dxil_h.dxil_core_h__dxil_bit_read(ptr, self.data.len, self.bit_pos, count);
+        if (r.status != 0) return error.UnexpectedEndOfBitstream;
+        self.bit_pos = r.next_bit_pos;
+        return r.value;
     }
 
     pub fn readBits32(self: *BitReader, count: u6) DxilError!u32 {
@@ -342,47 +329,26 @@ pub const BitReader = struct {
     }
 
     pub fn readVbr(self: *BitReader, width: u6) DxilError!u64 {
-        if (width < 2 or width > 32) return error.InvalidAbbrevEncoding;
-        const data_bits: u6 = width - 1;
-        const cont_mask: u64 = @as(u64, 1) << data_bits;
-        const val_mask: u64 = cont_mask - 1;
-        var result: u64 = 0;
-        var shift: u7 = 0;
-        while (true) {
-            const piece = try self.readBits(width);
-            if (shift < 64) {
-                result |= (piece & val_mask) << @intCast(shift);
-            }
-            if ((piece & cont_mask) == 0) return result;
-            shift += data_bits;
-            if (shift >= 70) return error.InvalidAbbrevEncoding;
-        }
+        const ptr: [*c]u8 = if (self.data.len == 0) null else @constCast(self.data.ptr);
+        const r = dxil_h.dxil_core_h__dxil_bit_read_vbr(ptr, self.data.len, self.bit_pos, width);
+        if (r.status == 3) return error.UnexpectedEndOfBitstream;
+        if (r.status != 0) return error.InvalidAbbrevEncoding;
+        self.bit_pos = r.next_bit_pos;
+        return r.value;
     }
 
     pub fn align32(self: *BitReader) DxilError!void {
-        const rem = self.bit_pos & 31;
-        if (rem != 0) {
-            const skip = 32 - rem;
-            if (self.remainingBits() < skip) return error.UnexpectedEndOfBitstream;
-            self.bit_pos += skip;
-        }
+        const r = dxil_h.dxil_core_h__dxil_bit_align32(self.data.len, self.bit_pos);
+        if (r.status != 0) return error.UnexpectedEndOfBitstream;
+        self.bit_pos = r.next_bit_pos;
     }
 
     pub fn decodeChar6(v: u64) u8 {
-        const c: u8 = @truncate(v & 0x3F);
-        if (c < 26) return 'a' + c;
-        if (c < 52) return 'A' + (c - 26);
-        if (c < 62) return '0' + (c - 52);
-        if (c == 62) return '.';
-        return '_';
+        return dxil_h.dxil_core_h__dxil_decode_char6(v);
     }
 
     pub fn decodeSignedVbr(v: u64) i64 {
-        if ((v & 1) == 0) {
-            return @bitCast(v >> 1);
-        }
-        const mag = v >> 1;
-        return -@as(i64, @bitCast(mag));
+        return dxil_h.dxil_core_h__dxil_decode_signed_vbr(v);
     }
 };
 
@@ -1691,32 +1657,19 @@ pub fn decodeDxil(allocator: std.mem.Allocator, bytes: []const u8) DxilError!Dxi
     const data = dxil_chunk.data;
     if (data.len < 24) return error.InvalidDxilHeader;
 
+    const hp = dxil_h.dxil_core_h__dxil_parse_program_header(if (data.len == 0) null else @constCast(data.ptr), data.len);
+    if (hp.status == 1) return error.InvalidDxilHeader;
+    if (hp.status != 0) return error.InvalidBitcodeMagic;
+
     const header = DxilProgramHeader{
-        .program_version = std.mem.readInt(u32, data[0..4], .little),
-        .size_in_uint32 = std.mem.readInt(u32, data[4..8], .little),
-        .dxil_magic = std.mem.readInt(u32, data[8..12], .little),
-        .dxil_version = std.mem.readInt(u32, data[12..16], .little),
-        .bitcode_offset = std.mem.readInt(u32, data[16..20], .little),
-        .bitcode_size = std.mem.readInt(u32, data[20..24], .little),
+        .program_version = hp.program_version,
+        .size_in_uint32 = hp.size_in_uint32,
+        .dxil_magic = hp.dxil_magic,
+        .dxil_version = hp.dxil_version,
+        .bitcode_offset = hp.bitcode_offset,
+        .bitcode_size = hp.bitcode_size,
     };
-    if (header.dxil_magic != DXIL_MAGIC) return error.InvalidDxilHeader;
-
-    // Bitcode offset in DXIL header is relative to byte 8 (start of DxilBitcodeHeader).
-    const bc_start: usize = 8 + @as(usize, header.bitcode_offset);
-    const bc_end: usize = bc_start + @as(usize, header.bitcode_size);
-    if (bc_end > data.len or header.bitcode_size < 4) return error.InvalidDxilHeader;
-
-    var bc_bytes = data[bc_start..bc_end];
-    // Unwrap LLVM bitcode wrapper (0x0B17C0DE) if present.
-    if (bc_bytes.len >= 20 and std.mem.readInt(u32, bc_bytes[0..4], .little) == BITCODE_WRAPPER_MAGIC) {
-        const inner_off = std.mem.readInt(u32, bc_bytes[8..12], .little);
-        const inner_size = std.mem.readInt(u32, bc_bytes[12..16], .little);
-        if (@as(usize, inner_off) + @as(usize, inner_size) > bc_bytes.len) return error.InvalidBitcodeMagic;
-        bc_bytes = bc_bytes[inner_off .. inner_off + inner_size];
-    }
-    if (bc_bytes.len < 4 or !std.mem.eql(u8, bc_bytes[0..4], &LLVM_IR_MAGIC)) {
-        return error.InvalidBitcodeMagic;
-    }
+    const bc_bytes = data[hp.bc_slice_offset .. hp.bc_slice_offset + hp.bc_slice_size];
 
     const inputs = if (container.inputSignatureChunk()) |ich|
         dxbc.parseSignatureChunk(allocator, ich) catch return error.InvalidDxilHeader

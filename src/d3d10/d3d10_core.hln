@@ -1,0 +1,175 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright (c) 2026 buntatoes
+#
+# Direct3D 10 / 10.1 -> Direct3D 11 state and resource descriptor translation
+# in freestanding H (no GC, no libc).
+
+@[repr(C)]
+struct D3d10BlendScalarDesc
+  alpha_to_coverage: I32
+  src_blend: U32
+  dest_blend: U32
+  blend_op: U32
+  src_blend_alpha: U32
+  dest_blend_alpha: U32
+  blend_op_alpha: U32
+end
+
+@[repr(C)]
+struct D3d11RtBlendRaw
+  blend_enable: I32
+  src_blend: U32
+  dest_blend: U32
+  blend_op: U32
+  src_blend_alpha: U32
+  dest_blend_alpha: U32
+  blend_op_alpha: U32
+  render_target_write_mask: U8
+  pad0: U8
+  pad1: U8
+  pad2: U8
+end
+
+@[repr(C)]
+struct D3d10BufferDescRaw
+  byte_width: U32
+  usage: U32
+  bind_flags: U32
+  cpu_access_flags: U32
+  misc_flags: U32
+end
+
+@[repr(C)]
+struct D3d11BufferDescRaw
+  byte_width: U32
+  usage: U32
+  bind_flags: U32
+  cpu_access_flags: U32
+  misc_flags: U32
+  structure_byte_stride: U32
+end
+
+@[repr(C)]
+struct D3d10Tex2dDescRaw
+  width: U32
+  height: U32
+  mip_levels: U32
+  array_size: U32
+  format: U32
+  sample_count: U32
+  sample_quality: U32
+  usage: U32
+  bind_flags: U32
+  cpu_access_flags: U32
+  misc_flags: U32
+end
+
+@[repr(C)]
+struct D3d11Tex2dDescRaw
+  width: U32
+  height: U32
+  mip_levels: U32
+  array_size: U32
+  format: U32
+  sample_count: U32
+  sample_quality: U32
+  usage: U32
+  bind_flags: U32
+  cpu_access_flags: U32
+  misc_flags: U32
+end
+
+# Determines whether a D3D10_BLEND_DESC requires IndependentBlendEnable = 1
+# when lowered to D3D11_BLEND_DESC.
+def d3d10_has_independent_blend(blend_enable: Ptr[I32], write_mask: Ptr[U8]) -> I32
+  be0: I32 = blend_enable[0]
+  wm0: U8 = write_mask[0]
+  i: Usize = 1
+  while i < 8.to_usize
+    if blend_enable[i] != be0 or write_mask[i] != wm0
+      return 1
+    end
+    i = i + 1
+  end
+  return 0
+end
+
+# Translates D3D10_BLEND_DESC into 8 D3D11_RENDER_TARGET_BLEND_DESC entries
+# and returns IndependentBlendEnable (0 or 1).
+def d3d10_translate_blend_desc(
+  scalars: D3d10BlendScalarDesc,
+  blend_enable: Ptr[I32],
+  write_mask: Ptr[U8],
+  out_rts: Ptr[D3d11RtBlendRaw]
+) -> I32
+  indep: I32 = d3d10_has_independent_blend(blend_enable, write_mask)
+  i: Usize = 0
+  while i < 8.to_usize
+    out_rts[i] = D3d11RtBlendRaw.new(
+      blend_enable[i],
+      scalars.src_blend,
+      scalars.dest_blend,
+      scalars.blend_op,
+      scalars.src_blend_alpha,
+      scalars.dest_blend_alpha,
+      scalars.blend_op_alpha,
+      write_mask[i],
+      0.to_u8,
+      0.to_u8,
+      0.to_u8
+    )
+    i = i + 1
+  end
+  return indep
+end
+
+# Translates 8 D3D10_RENDER_TARGET_BLEND_DESC1 entries into D3D11_RENDER_TARGET_BLEND_DESC.
+def d3d10_translate_blend_desc1_rts(src_rts: Ptr[D3d11RtBlendRaw], out_rts: Ptr[D3d11RtBlendRaw]) -> Void
+  i: Usize = 0
+  while i < 8.to_usize
+    r: D3d11RtBlendRaw = src_rts[i]
+    out_rts[i] = D3d11RtBlendRaw.new(
+      r.blend_enable,
+      r.src_blend,
+      r.dest_blend,
+      r.blend_op,
+      r.src_blend_alpha,
+      r.dest_blend_alpha,
+      r.blend_op_alpha,
+      r.render_target_write_mask,
+      0.to_u8,
+      0.to_u8,
+      0.to_u8
+    )
+    i = i + 1
+  end
+end
+
+# Translates D3D10_BUFFER_DESC into D3D11_BUFFER_DESC (StructureByteStride = 0).
+def d3d10_translate_buffer_desc(src: D3d10BufferDescRaw) -> D3d11BufferDescRaw
+  return D3d11BufferDescRaw.new(
+    src.byte_width,
+    src.usage,
+    src.bind_flags,
+    src.cpu_access_flags,
+    src.misc_flags,
+    0
+  )
+end
+
+# Translates D3D10_TEXTURE2D_DESC into D3D11_TEXTURE2D_DESC.
+def d3d10_translate_tex2d_desc(src: D3d10Tex2dDescRaw) -> D3d11Tex2dDescRaw
+  return D3d11Tex2dDescRaw.new(
+    src.width,
+    src.height,
+    src.mip_levels,
+    src.array_size,
+    src.format,
+    src.sample_count,
+    src.sample_quality,
+    src.usage,
+    src.bind_flags,
+    src.cpu_access_flags,
+    src.misc_flags
+  )
+end

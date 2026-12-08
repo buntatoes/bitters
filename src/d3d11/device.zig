@@ -16,6 +16,7 @@ const res = @import("resources.zig");
 const executor = @import("executor.zig");
 const trace = @import("trace.zig");
 const game_fixes = @import("../game_fixes.zig");
+const res_h = @import("resources_core_h");
 
 const win_cc = abi.win_cc;
 const HResult = abi.HResult;
@@ -1975,9 +1976,18 @@ pub const Context = extern struct {
         self.cs_uav_mask = 0;
         self.om_uav_mask = 0;
     }
-    fn flush(_: *anyopaque) callconv(win_cc) void {
-        // D3D11 ID3D11DeviceContext::Flush is an asynchronous submission hint, not a CPU-GPU fence stall.
-        // Batched commands are submitted asynchronously on Present (or on-demand before CPU readback).
+    fn flush(self_raw: *anyopaque) callconv(win_cc) void {
+        const self = fromOpaque(self_raw);
+        if (self.parent_device) |dev| {
+            if (dev.gpu_dev) |gp| {
+                const gpu: *executor.GpuDevice = @ptrCast(@alignCast(gp));
+                // Kick recorded occlusion query batches asynchronously so engines like UE4
+                // can retrieve query results without waiting for Present() or spinning on S_FALSE.
+                if (gpu.shouldFlushOcclusionBatch()) {
+                    gpu.submitFrameAsync();
+                }
+            }
+        }
     }
     fn noopVoid(_: *anyopaque) callconv(win_cc) void {}
     fn noopArgs1(_: *anyopaque, _: usize) callconv(win_cc) void {}
@@ -2028,11 +2038,11 @@ pub const Context = extern struct {
         const dst_ptr = data_raw orelse return HResult.S_OK;
         if (data_size == 0) return HResult.S_OK;
         const dst: [*]u8 = @ptrCast(dst_ptr);
-        @memset(dst[0..data_size], 0);
         const q_opt: ?*res.QueryObject = if (async_raw) |a| res.QueryObject.fromOpaque(a) else null;
         const query_type: u32 = if (q_opt) |q| q.desc.Query else 0;
         switch (query_type) {
             0 => { // D3D11_QUERY_EVENT -> TRUE
+                @memset(dst[0..data_size], 0);
                 if (data_size >= 4) std.mem.writeInt(u32, dst[0..4], 1, .little);
             },
             1, 5 => { // D3D11_QUERY_OCCLUSION / D3D11_QUERY_OCCLUSION_PREDICATE
@@ -2045,11 +2055,13 @@ pub const Context = extern struct {
                             if (gpu.getOcclusionQueryData(q, do_not_flush)) |val| {
                                 samples = val;
                             } else {
+                                // D3D11 spec: leave *pData untouched when returning S_FALSE.
                                 return HResult.S_FALSE;
                             }
                         }
                     }
                 }
+                @memset(dst[0..data_size], 0);
                 if (query_type == 1) {
                     if (data_size >= 8) std.mem.writeInt(u64, dst[0..8], samples, .little);
                 } else {
@@ -2057,14 +2069,18 @@ pub const Context = extern struct {
                 }
             },
             2 => { // D3D11_QUERY_TIMESTAMP -> monotonic tick counter
+                @memset(dst[0..data_size], 0);
                 const ts: u64 = @as(u64, g_query_ts_counter.fetchAdd(1, .monotonic)) * 1000;
                 if (data_size >= 8) std.mem.writeInt(u64, dst[0..8], ts, .little);
             },
             3 => { // D3D11_QUERY_TIMESTAMP_DISJOINT -> 1 GHz frequency, Disjoint = FALSE
+                @memset(dst[0..data_size], 0);
                 if (data_size >= 8) std.mem.writeInt(u64, dst[0..8], 1_000_000_000, .little);
                 if (data_size >= 12) std.mem.writeInt(u32, dst[8..12], 0, .little);
             },
-            else => {},
+            else => {
+                @memset(dst[0..data_size], 0);
+            },
         }
         return HResult.S_OK;
     }
@@ -3096,26 +3112,17 @@ pub const Device = extern struct {
         return HResult.E_NOTIMPL;
     }
     fn formatSupportMask(fmt: dxgi.DXGI_FORMAT) u32 {
-        if (dxgi.toVkFormat(fmt) == .undefined) return 0;
-        // Base D3D11_FORMAT_SUPPORT bits 0..24 (including BACK_BUFFER_CAST) plus SHADER_GATHER_COMPARISON (bit 26).
-        // Add TYPED_UNORDERED_ACCESS_VIEW (bit 25 = 0x0200_0000) only for D3D11 UAV-capable formats.
-        var mask: u32 = 0x05FF_FFFF;
-        if (dxgi.supportsTypedUav(fmt)) {
-            mask |= 0x0200_0000;
-        }
-        return mask;
+        return res_h.resources_core_h__d3d11_format_support_mask(dxgi.toVkFormat(fmt) != .undefined, dxgi.supportsTypedUav(fmt));
     }
     fn formatSupport2Mask(fmt: dxgi.DXGI_FORMAT) u32 {
-        if (dxgi.toVkFormat(fmt) == .undefined) return 0;
-        // D3D11_FORMAT_SUPPORT2: UAV atomic + typed load/store bits (0..7) apply only to UAV-capable formats.
-        return if (dxgi.supportsTypedUav(fmt)) 0x0000_07FF else 0x0000_0700;
+        return res_h.resources_core_h__d3d11_format_support2_mask(dxgi.toVkFormat(fmt) != .undefined, dxgi.supportsTypedUav(fmt));
     }
     fn checkFormatSupport(_: *anyopaque, fmt: dxgi.DXGI_FORMAT, out: *u32) callconv(win_cc) i32 {
         out.* = formatSupportMask(fmt);
         return HResult.S_OK;
     }
     fn checkMsaa(_: *anyopaque, _: dxgi.DXGI_FORMAT, sample_count: u32, out: *u32) callconv(win_cc) i32 {
-        out.* = if (sample_count == 1 or sample_count == 2 or sample_count == 4) 1 else 0;
+        out.* = res_h.resources_core_h__d3d11_msaa_quality_levels(sample_count);
         return HResult.S_OK;
     }
     fn checkCounterInfo(_: *anyopaque, _: ?*anyopaque) callconv(win_cc) void {}
@@ -3126,71 +3133,14 @@ pub const Device = extern struct {
         const ptr = data_raw orelse return HResult.E_INVALIDARG;
         if (data_size == 0) return HResult.E_INVALIDARG;
         const buf: [*]u8 = @ptrCast(ptr);
-
-        switch (feature) {
-            0 => { // D3D11_FEATURE_THREADING
-                if (data_size < 8) return HResult.E_INVALIDARG;
-                @memset(buf[0..data_size], 0);
-                std.mem.writeInt(u32, buf[0..4], 1, .little); // DriverConcurrentCreates = TRUE
-                std.mem.writeInt(u32, buf[4..8], 0, .little); // DriverCommandLists = FALSE
-                return HResult.S_OK;
-            },
-            2 => { // D3D11_FEATURE_FORMAT_SUPPORT (InFormat at 0, OutFormatSupport at 4)
-                if (data_size < 8) return HResult.E_INVALIDARG;
-                const in_fmt_raw = std.mem.readInt(u32, buf[0..4], .little);
-                const in_fmt: dxgi.DXGI_FORMAT = @enumFromInt(in_fmt_raw);
-                const sup: u32 = formatSupportMask(in_fmt);
-                std.mem.writeInt(u32, buf[4..8], sup, .little);
-                return HResult.S_OK;
-            },
-            3 => { // D3D11_FEATURE_FORMAT_SUPPORT2 (InFormat at 0, OutFormatSupport2 at 4)
-                if (data_size < 8) return HResult.E_INVALIDARG;
-                const in_fmt_raw = std.mem.readInt(u32, buf[0..4], .little);
-                const in_fmt: dxgi.DXGI_FORMAT = @enumFromInt(in_fmt_raw);
-                const sup2: u32 = formatSupport2Mask(in_fmt);
-                std.mem.writeInt(u32, buf[4..8], sup2, .little);
-                return HResult.S_OK;
-            },
-            4 => { // D3D11_FEATURE_D3D10_X_HARDWARE_OPTIONS
-                if (data_size < 4) return HResult.E_INVALIDARG;
-                @memset(buf[0..data_size], 0);
-                std.mem.writeInt(u32, buf[0..4], 1, .little); // ComputeShaders_Plus_RawAndStructuredBuffers_Via_Shader_4_x
-                return HResult.S_OK;
-            },
-            5 => { // D3D11_FEATURE_D3D11_OPTIONS (14 BOOLs = 56 bytes)
-                if (data_size < 56) return HResult.E_INVALIDARG;
-                @memset(buf[0..data_size], 0);
-                std.mem.writeInt(u32, buf[8..12], 1, .little); // DiscardAPIsSeenByDriver
-                std.mem.writeInt(u32, buf[12..16], 1, .little); // FlagsForUpdateAndCopySeenByDriver
-                std.mem.writeInt(u32, buf[16..20], 1, .little); // ClearView
-                std.mem.writeInt(u32, buf[20..24], 1, .little); // CopyWithOverlap
-                std.mem.writeInt(u32, buf[24..28], 1, .little); // ConstantBufferPartialUpdate
-                std.mem.writeInt(u32, buf[28..32], 1, .little); // ConstantBufferOffsetting
-                std.mem.writeInt(u32, buf[32..36], 1, .little); // MapNoOverwriteOnDynamicConstantBuffer
-                std.mem.writeInt(u32, buf[36..40], 1, .little); // MapNoOverwriteOnDynamicBufferSRV
-                return HResult.S_OK;
-            },
-            9 => { // D3D11_FEATURE_D3D9_SHADOW_SUPPORT
-                if (data_size < 4) return HResult.E_INVALIDARG;
-                @memset(buf[0..data_size], 0);
-                std.mem.writeInt(u32, buf[0..4], 1, .little);
-                return HResult.S_OK;
-            },
-            11 => { // D3D11_FEATURE_D3D9_SIMPLE_INSTANCING_SUPPORT
-                if (data_size < 4) return HResult.E_INVALIDARG;
-                @memset(buf[0..data_size], 0);
-                std.mem.writeInt(u32, buf[0..4], 1, .little);
-                return HResult.S_OK;
-            },
-            1, 6, 7, 8, 10, 12, 13, 14, 15, 16, 17, 18, 19 => {
-                @memset(buf[0..data_size], 0);
-                return HResult.S_OK;
-            },
-            else => {
-                @memset(buf[0..data_size], 0);
-                return HResult.E_INVALIDARG;
-            },
+        var fmt_sup: u32 = 0;
+        var fmt_sup2: u32 = 0;
+        if ((feature == 2 or feature == 3) and data_size >= 8) {
+            const in_fmt: dxgi.DXGI_FORMAT = @enumFromInt(std.mem.readInt(u32, buf[0..4], .little));
+            fmt_sup = formatSupportMask(in_fmt);
+            fmt_sup2 = formatSupport2Mask(in_fmt);
         }
+        return res_h.resources_core_h__d3d11_check_feature_support(feature, buf, data_size, fmt_sup, fmt_sup2);
     }
     fn getPriv(_: *anyopaque, _: *const abi.Guid, _: *u32, _: ?*anyopaque) callconv(win_cc) i32 {
         return HResult.DXGI_ERROR_NOT_FOUND;

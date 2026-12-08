@@ -30,17 +30,17 @@ pub fn parseFpsLimit(bitters_max_fps: ?[]const u8, pisco_fps_limit: ?[]const u8)
     const bl: usize = if (bitters_max_fps) |b| b.len else 0;
     const pp: [*c]u8 = if (pisco_fps_limit) |p| (if (p.len == 0) null else @constCast(p.ptr)) else null;
     const pl: usize = if (pisco_fps_limit) |p| p.len else 0;
-    return sc_h.F_swapchain_parse_fps_limit(bp, bl, pp, pl);
+    return sc_h.swapchain_core_h__swapchain_parse_fps_limit(bp, bl, pp, pl);
 }
 
 /// Returns the target frame interval in nanoseconds for `fps_limit` (0 when disabled).
 pub fn frameIntervalNs(fps_limit: u32) u64 {
-    return sc_h.F_swapchain_frame_interval_ns(fps_limit);
+    return sc_h.swapchain_core_h__swapchain_frame_interval_ns(fps_limit);
 }
 
 /// Computes how many nanoseconds the pacer should sleep via OS sleep before presenting.
 pub fn computeSleepDurationNs(last_present_ns: u64, now_ns: u64, fps_limit: u32) u64 {
-    return sc_h.F_swapchain_compute_sleep_ns(last_present_ns, now_ns, fps_limit);
+    return sc_h.swapchain_core_h__swapchain_compute_sleep_ns(last_present_ns, now_ns, fps_limit);
 }
 
 fn readSwapchainEnvVar(name: [*:0]const u8, buf: []u8) ?[]const u8 {
@@ -149,7 +149,7 @@ pub const ResolvedSwapchainConfig = struct {
 
 /// Selects a strictly spec-compliant VkCompositeAlphaFlagBitsKHR value via native H (`swapchain_core.hln`).
 pub fn chooseCompositeAlpha(supported_mask: u32) u32 {
-    return sc_h.F_swapchain_choose_composite_alpha(supported_mask);
+    return sc_h.swapchain_core_h__swapchain_choose_composite_alpha(supported_mask);
 }
 
 /// Resolves swapchain image count, format, color space, usage flags, compositeAlpha, extent, and present mode
@@ -168,7 +168,7 @@ pub fn resolveSwapchainConfig(
     sync_interval: u32,
     allow_tearing: bool,
 ) ResolvedSwapchainConfig {
-    const h_caps = sc_h.T_SwapchainSurfaceCaps{
+    const h_caps = sc_h.SwapchainSurfaceCaps{
         .min_image_count = caps.minImageCount,
         .max_image_count = caps.maxImageCount,
         .current_w = caps.currentExtent.width,
@@ -182,7 +182,7 @@ pub fn resolveSwapchainConfig(
     };
     const fmt_ptr: [*c]u32 = if (formats.len == 0) null else @ptrCast(@constCast(formats.ptr));
     const mode_ptr: [*c]u32 = if (present_modes.len == 0) null else @ptrCast(@constCast(present_modes.ptr));
-    const r = sc_h.F_swapchain_resolve_config(
+    const r = sc_h.swapchain_core_h__swapchain_resolve_config(
         h_caps,
         fmt_ptr,
         formats.len,

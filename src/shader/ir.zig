@@ -6,6 +6,7 @@
 
 const std = @import("std");
 const dxbc = @import("dxbc.zig");
+const ir_h = @import("ir_core_h");
 
 pub const ValueId = u32;
 pub const BlockId = u32;
@@ -87,6 +88,7 @@ pub const IoVar = struct {
     ty: Type,
     semantic_name: []const u8,
     semantic_index: u32,
+    mask: u4 = 0xF,
     interp: dxbc.InterpolationMode = .undefined,
 };
 
@@ -127,28 +129,11 @@ pub const BindingBase = struct {
     pub const geometry_offset: u32 = 512;
 
     pub fn stageOffset(stage: ShaderStage) u32 {
-        return switch (stage) {
-            .fragment => fragment_offset,
-            .geometry => geometry_offset,
-            else => 0,
-        };
+        return ir_h.ir_core_h__ir_binding_stage_offset(@intFromEnum(stage));
     }
 
     pub fn bindingFor(stage: ShaderStage, kind: DescriptorKind, slot: u32) u32 {
-        return stageOffset(stage) + switch (kind) {
-            .uniform_buffer => cbuffer + slot,
-            .sampled_image_2d,
-            .sampled_image_3d,
-            .sampled_image_cube,
-            .sampled_image_2d_array,
-            .sampled_image_cube_array,
-            .uniform_texel_buffer,
-            .storage_buffer_ro,
-            => srv + slot,
-            .sampler => sampler + slot,
-            .storage_buffer_rw, .storage_image_2d, .storage_image_2d_array, .storage_image_3d, .storage_texel_buffer => uav + slot,
-            .uav_counter => uav_counter + slot,
-        };
+        return ir_h.ir_core_h__ir_binding_for(@intFromEnum(stage), @intFromEnum(kind), slot);
     }
 };
 
@@ -459,59 +444,27 @@ pub const LowerError = error{
 };
 
 fn mapStage(pt: dxbc.ProgramType) LowerError!ShaderStage {
-    return switch (pt) {
-        .vertex => .vertex,
-        .geometry => .geometry,
-        .pixel => .fragment,
-        .compute => .compute,
-        else => error.UnsupportedStage,
-    };
+    const mapped = ir_h.ir_core_h__ir_map_stage(@intFromEnum(pt));
+    if (mapped < 0) return error.UnsupportedStage;
+    return @enumFromInt(@as(u32, @intCast(mapped)));
 }
 
 fn mapBuiltin(stage: ShaderStage, dir: IoDirection, sv: dxbc.SystemValueType, sem: []const u8) Builtin {
-    switch (sv) {
-        .position => {
-            if (stage == .fragment and dir == .input) return .frag_coord;
-            if ((stage == .vertex and dir == .output) or stage == .geometry) return .position;
-            return .none;
-        },
-        .target => return if (stage == .fragment and dir == .output) .frag_color else .none,
-        .depth => return if (stage == .fragment and dir == .output) .frag_depth else .none,
-        .is_front_face => return if (stage == .fragment and dir == .input) .front_facing else .none,
-        .vertex_id => return if (stage == .vertex and dir == .input) .vertex_id else .none,
-        .instance_id => return if (stage == .vertex and dir == .input) .instance_id else .none,
-        .primitive_id => return .primitive_id,
-        .render_target_array_index => return if ((stage == .vertex and dir == .output) or stage == .geometry or (stage == .fragment and dir == .input)) .layer else .none,
-        else => {},
-    }
-    if (std.ascii.eqlIgnoreCase(sem, "SV_Position")) {
-        if (stage == .fragment and dir == .input) return .frag_coord;
-        if ((stage == .vertex and dir == .output) or stage == .geometry) return .position;
-        return .none;
-    }
-    if (std.ascii.eqlIgnoreCase(sem, "SV_Target")) return if (stage == .fragment and dir == .output) .frag_color else .none;
-    if (std.ascii.eqlIgnoreCase(sem, "SV_Depth")) return if (stage == .fragment and dir == .output) .frag_depth else .none;
-    if (std.ascii.eqlIgnoreCase(sem, "SV_IsFrontFace")) return if (stage == .fragment and dir == .input) .front_facing else .none;
-    if (std.ascii.eqlIgnoreCase(sem, "SV_VertexID")) return if (stage == .vertex and dir == .input) .vertex_id else .none;
-    if (std.ascii.eqlIgnoreCase(sem, "SV_InstanceID")) return if (stage == .vertex and dir == .input) .instance_id else .none;
-    if (std.ascii.eqlIgnoreCase(sem, "SV_PrimitiveID")) return .primitive_id;
-    if (std.ascii.eqlIgnoreCase(sem, "SV_RenderTargetArrayIndex")) return if ((stage == .vertex and dir == .output) or stage == .geometry or (stage == .fragment and dir == .input)) .layer else .none;
-    if (std.ascii.eqlIgnoreCase(sem, "SV_GSInstanceID")) return if (stage == .geometry and dir == .input) .gs_invocation_id else .none;
-    return .none;
+    const sp: [*c]u8 = if (sem.len == 0) null else @constCast(sem.ptr);
+    const b = ir_h.ir_core_h__ir_map_builtin(@intFromEnum(stage), @intFromEnum(dir), @intFromEnum(sv), sp, sem.len);
+    return @enumFromInt(b);
 }
 
 fn mapIoType(comp: dxbc.RegisterComponentType, builtin: Builtin) Type {
-    return switch (builtin) {
-        .vertex_id, .instance_id, .local_invocation_index, .primitive_id, .sample_mask => Type.u32_ty,
-        .layer, .gs_invocation_id => Type.i32_ty,
-        .front_facing => Type.bool_ty,
-        .frag_depth => Type.f32_ty,
-        .global_invocation_id, .workgroup_id, .local_invocation_id => Type.vec3u,
-        else => switch (comp) {
-            .uint32 => Type.vec4u,
-            .sint32 => Type.vec4i,
-            else => Type.vec4f,
-        },
+    return switch (ir_h.ir_core_h__ir_map_io_type_tag(@intFromEnum(comp), @intFromEnum(builtin))) {
+        0 => Type.u32_ty,
+        1 => Type.i32_ty,
+        2 => Type.bool_ty,
+        3 => Type.f32_ty,
+        4 => Type.vec3u,
+        5 => Type.vec4u,
+        6 => Type.vec4i,
+        else => Type.vec4f,
     };
 }
 
@@ -836,58 +789,95 @@ const LowerCtx = struct {
         });
     }
 
+    fn loadInputIoAsVec4(self: *LowerCtx, io_idx: u32, is_gs_2d: bool, op: dxbc.Operand) LowerError!ValueId {
+        const io_ty = self.ir.io_vars.items[io_idx].ty;
+        const loaded = if (is_gs_2d) blk_gs: {
+            const vtx_idx = try self.readRelIndexU32(op.indices[0], op.rel_indices[0]);
+            break :blk_gs try self.ir.emit(self.allocator, self.cur_block, io_ty, .{
+                .load_gs_input = .{ .io_index = io_idx, .vertex_index = vtx_idx },
+            });
+        } else try self.ir.emit(self.allocator, self.cur_block, io_ty, .{
+            .load_input = .{ .io_index = io_idx },
+        });
+        if (io_ty.eql(Type.vec4u)) {
+            return try self.ir.emit(self.allocator, self.cur_block, Type.vec4f, .{
+                .bitcast_vec4u_to_vec4f = loaded,
+            });
+        } else if (io_ty.eql(Type.vec4i)) {
+            return try self.ir.emit(self.allocator, self.cur_block, Type.vec4f, .{
+                .bitcast_vec4i_to_vec4f = loaded,
+            });
+        } else if (io_ty.eql(Type.u32_ty)) {
+            const as_f = try self.ir.emit(self.allocator, self.cur_block, Type.f32_ty, .{
+                .bitcast_u32_to_f32 = loaded,
+            });
+            return try self.ir.emit(self.allocator, self.cur_block, Type.vec4f, .{
+                .splat_f32_to_vec4 = as_f,
+            });
+        } else if (io_ty.eql(Type.i32_ty)) {
+            const as_u = try self.ir.emit(self.allocator, self.cur_block, Type.u32_ty, .{
+                .bitcast_i32_to_u32 = loaded,
+            });
+            const as_f = try self.ir.emit(self.allocator, self.cur_block, Type.f32_ty, .{
+                .bitcast_u32_to_f32 = as_u,
+            });
+            return try self.ir.emit(self.allocator, self.cur_block, Type.vec4f, .{
+                .splat_f32_to_vec4 = as_f,
+            });
+        } else if (io_ty.eql(Type.bool_ty)) {
+            return try self.ir.emit(self.allocator, self.cur_block, Type.vec4f, .{
+                .bool_to_vec4f_mask = loaded,
+            });
+        } else if (io_ty.eql(Type.f32_ty)) {
+            return try self.ir.emit(self.allocator, self.cur_block, Type.vec4f, .{
+                .splat_f32_to_vec4 = loaded,
+            });
+        }
+        return loaded;
+    }
+
     fn readSourceVec4Raw(self: *LowerCtx, op: dxbc.Operand) LowerError!ValueId {
         var base: ValueId = switch (op.operand_type) {
             .temp => try self.readTemp(op.indices[0]),
             .input => blk: {
                 const is_gs_2d = (self.ir.stage == .geometry and op.index_dim >= 2);
                 const reg_num: u32 = if (is_gs_2d) op.indices[1] else op.indices[0];
-                const io_idx = try self.findOrCreateIo(.input, reg_num);
-                const io_ty = self.ir.io_vars.items[io_idx].ty;
-                const loaded = if (is_gs_2d) blk_gs: {
-                    const vtx_idx = try self.readRelIndexU32(op.indices[0], op.rel_indices[0]);
-                    break :blk_gs try self.ir.emit(self.allocator, self.cur_block, io_ty, .{
-                        .load_gs_input = .{ .io_index = io_idx, .vertex_index = vtx_idx },
-                    });
-                } else try self.ir.emit(self.allocator, self.cur_block, io_ty, .{
-                    .load_input = .{ .io_index = io_idx },
-                });
-                if (io_ty.eql(Type.vec4u)) {
-                    break :blk try self.ir.emit(self.allocator, self.cur_block, Type.vec4f, .{
-                        .bitcast_vec4u_to_vec4f = loaded,
-                    });
-                } else if (io_ty.eql(Type.vec4i)) {
-                    break :blk try self.ir.emit(self.allocator, self.cur_block, Type.vec4f, .{
-                        .bitcast_vec4i_to_vec4f = loaded,
-                    });
-                } else if (io_ty.eql(Type.u32_ty)) {
-                    // Scalar u32 built-ins (SV_VertexID, SV_InstanceID) -> bitcast to f32 and splat to vec4f.
-                    const as_f = try self.ir.emit(self.allocator, self.cur_block, Type.f32_ty, .{
-                        .bitcast_u32_to_f32 = loaded,
-                    });
-                    break :blk try self.ir.emit(self.allocator, self.cur_block, Type.vec4f, .{
-                        .splat_f32_to_vec4 = as_f,
-                    });
-                } else if (io_ty.eql(Type.i32_ty)) {
-                    const as_u = try self.ir.emit(self.allocator, self.cur_block, Type.u32_ty, .{
-                        .bitcast_i32_to_u32 = loaded,
-                    });
-                    const as_f = try self.ir.emit(self.allocator, self.cur_block, Type.f32_ty, .{
-                        .bitcast_u32_to_f32 = as_u,
-                    });
-                    break :blk try self.ir.emit(self.allocator, self.cur_block, Type.vec4f, .{
-                        .splat_f32_to_vec4 = as_f,
-                    });
-                } else if (io_ty.eql(Type.bool_ty)) {
-                    break :blk try self.ir.emit(self.allocator, self.cur_block, Type.vec4f, .{
-                        .bool_to_vec4f_mask = loaded,
-                    });
-                } else if (io_ty.eql(Type.f32_ty)) {
-                    break :blk try self.ir.emit(self.allocator, self.cur_block, Type.vec4f, .{
-                        .splat_f32_to_vec4 = loaded,
-                    });
+                var matches: [4]u32 = undefined;
+                var match_count: usize = 0;
+                for (self.ir.io_vars.items, 0..) |io, idx| {
+                    if (io.direction == .input and io.register == reg_num) {
+                        if (match_count < matches.len) {
+                            matches[match_count] = @intCast(idx);
+                            match_count += 1;
+                        }
+                    }
                 }
-                break :blk loaded;
+                if (match_count == 0) {
+                    const io_idx = try self.findOrCreateIo(.input, reg_num);
+                    break :blk try self.loadInputIoAsVec4(io_idx, is_gs_2d, op);
+                }
+                if (match_count == 1) {
+                    break :blk try self.loadInputIoAsVec4(matches[0], is_gs_2d, op);
+                }
+                // Multiple packed IoVars share this register (e.g. semantic in .xyz + SV_IsFrontFace in .w).
+                const op_mask: u4 = @truncate(ir_h.ir_core_h__ir_operand_read_mask(op.swizzle[0], op.swizzle[1], op.swizzle[2], op.swizzle[3]));
+                var acc: ValueId = INVALID_VALUE;
+                for (matches[0..match_count]) |io_idx| {
+                    const io_mask = self.ir.io_vars.items[io_idx].mask;
+                    if ((io_mask & op_mask) == 0) continue;
+                    const loaded_v4 = try self.loadInputIoAsVec4(io_idx, is_gs_2d, op);
+                    if (acc == INVALID_VALUE) {
+                        acc = loaded_v4;
+                    } else {
+                        acc = try self.ir.emit(self.allocator, self.cur_block, Type.vec4f, .{
+                            .write_mask_merge = .{ .dst = acc, .src = loaded_v4, .mask = io_mask },
+                        });
+                    }
+                }
+                if (acc == INVALID_VALUE) {
+                    acc = try self.loadInputIoAsVec4(matches[0], is_gs_2d, op);
+                }
+                break :blk acc;
             },
             .input_thread_id => blk: {
                 const io_idx = try self.ensureThreadIdIo();
@@ -1168,68 +1158,86 @@ const LowerCtx = struct {
             },
             .output => {
                 const reg = dst.indices[0];
-                const io_idx = try self.findOrCreateIo(.output, reg);
-                if (self.has_control_flow) {
-                    const shadow = try self.ensureOutShadowTemp(io_idx);
-                    if (dst.write_mask != 0xF) {
-                        const prev = try self.readTemp(shadow);
-                        val = try self.ir.emit(self.allocator, self.cur_block, Type.vec4f, .{
-                            .write_mask_merge = .{ .dst = prev, .src = val, .mask = dst.write_mask },
-                        });
+                var target_ios: [4]u32 = undefined;
+                var target_count: usize = 0;
+                for (self.ir.io_vars.items, 0..) |io, idx| {
+                    if (io.direction == .output and io.register == reg and (io.mask & dst.write_mask) != 0) {
+                        if (target_count < target_ios.len) {
+                            target_ios[target_count] = @intCast(idx);
+                            target_count += 1;
+                        }
                     }
-                    self.ssa_regs.items[shadow] = val;
-                    self.reg_dirty.items[shadow] = true;
-                } else {
-                    while (self.out_regs.items.len <= io_idx) {
-                        try self.out_regs.append(self.allocator, INVALID_VALUE);
-                    }
-                    if (dst.write_mask != 0xF) {
-                        const prev = if (self.out_regs.items[io_idx] != INVALID_VALUE)
-                            self.out_regs.items[io_idx]
-                        else
-                            try self.ir.emit(self.allocator, self.cur_block, Type.vec4f, .{
-                                .const_vec4f = .{ 0.0, 0.0, 0.0, 0.0 },
-                            });
-                        val = try self.ir.emit(self.allocator, self.cur_block, Type.vec4f, .{
-                            .write_mask_merge = .{ .dst = prev, .src = val, .mask = dst.write_mask },
-                        });
-                    }
-                    self.out_regs.items[io_idx] = val;
                 }
-                const io_ty = self.ir.io_vars.items[io_idx].ty;
-                const store_val: ValueId = if (io_ty.eql(Type.vec4u))
-                    try self.ir.emit(self.allocator, self.cur_block, Type.vec4u, .{
-                        .bitcast_vec4f_to_vec4u = val,
-                    })
-                else if (io_ty.eql(Type.vec4i))
-                    try self.ir.emit(self.allocator, self.cur_block, Type.vec4i, .{
-                        .bitcast_vec4f_to_vec4i = val,
-                    })
-                else if (io_ty.eql(Type.f32_ty))
-                    try self.ir.emit(self.allocator, self.cur_block, Type.f32_ty, .{
-                        .extract = .{ .src = val, .index = 0 },
-                    })
-                else if (io_ty.eql(Type.u32_ty)) blk_u: {
-                    const lane0 = try self.ir.emit(self.allocator, self.cur_block, Type.f32_ty, .{
-                        .extract = .{ .src = val, .index = 0 },
+                if (target_count == 0) {
+                    target_ios[0] = try self.findOrCreateIo(.output, reg);
+                    target_count = 1;
+                }
+                for (target_ios[0..target_count]) |io_idx| {
+                    var io_val = val;
+                    if (self.has_control_flow) {
+                        const shadow = try self.ensureOutShadowTemp(io_idx);
+                        if (dst.write_mask != 0xF) {
+                            const prev = try self.readTemp(shadow);
+                            io_val = try self.ir.emit(self.allocator, self.cur_block, Type.vec4f, .{
+                                .write_mask_merge = .{ .dst = prev, .src = io_val, .mask = dst.write_mask },
+                            });
+                        }
+                        self.ssa_regs.items[shadow] = io_val;
+                        self.reg_dirty.items[shadow] = true;
+                    } else {
+                        while (self.out_regs.items.len <= io_idx) {
+                            try self.out_regs.append(self.allocator, INVALID_VALUE);
+                        }
+                        if (dst.write_mask != 0xF) {
+                            const prev = if (self.out_regs.items[io_idx] != INVALID_VALUE)
+                                self.out_regs.items[io_idx]
+                            else
+                                try self.ir.emit(self.allocator, self.cur_block, Type.vec4f, .{
+                                    .const_vec4f = .{ 0.0, 0.0, 0.0, 0.0 },
+                                });
+                            io_val = try self.ir.emit(self.allocator, self.cur_block, Type.vec4f, .{
+                                .write_mask_merge = .{ .dst = prev, .src = io_val, .mask = dst.write_mask },
+                            });
+                        }
+                        self.out_regs.items[io_idx] = io_val;
+                    }
+                    const io_var = self.ir.io_vars.items[io_idx];
+                    const io_ty = io_var.ty;
+                    const scalar_lane: u8 = ir_h.ir_core_h__ir_io_first_lane(io_var.mask);
+                    const store_val: ValueId = if (io_ty.eql(Type.vec4u))
+                        try self.ir.emit(self.allocator, self.cur_block, Type.vec4u, .{
+                            .bitcast_vec4f_to_vec4u = io_val,
+                        })
+                    else if (io_ty.eql(Type.vec4i))
+                        try self.ir.emit(self.allocator, self.cur_block, Type.vec4i, .{
+                            .bitcast_vec4f_to_vec4i = io_val,
+                        })
+                    else if (io_ty.eql(Type.f32_ty))
+                        try self.ir.emit(self.allocator, self.cur_block, Type.f32_ty, .{
+                            .extract = .{ .src = io_val, .index = scalar_lane },
+                        })
+                    else if (io_ty.eql(Type.u32_ty)) blk_u: {
+                        const lane_v = try self.ir.emit(self.allocator, self.cur_block, Type.f32_ty, .{
+                            .extract = .{ .src = io_val, .index = scalar_lane },
+                        });
+                        break :blk_u try self.ir.emit(self.allocator, self.cur_block, Type.u32_ty, .{
+                            .bitcast_f32_to_u32 = lane_v,
+                        });
+                    } else if (io_ty.eql(Type.i32_ty)) blk_i: {
+                        const lane_v = try self.ir.emit(self.allocator, self.cur_block, Type.f32_ty, .{
+                            .extract = .{ .src = io_val, .index = scalar_lane },
+                        });
+                        const as_u = try self.ir.emit(self.allocator, self.cur_block, Type.u32_ty, .{
+                            .bitcast_f32_to_u32 = lane_v,
+                        });
+                        break :blk_i try self.ir.emit(self.allocator, self.cur_block, Type.i32_ty, .{
+                            .bitcast_u32_to_i32 = as_u,
+                        });
+                    } else io_val;
+                    _ = try self.ir.emit(self.allocator, self.cur_block, Type.void_ty, .{
+                        .store_output = .{ .io_index = io_idx, .value = store_val },
                     });
-                    break :blk_u try self.ir.emit(self.allocator, self.cur_block, Type.u32_ty, .{
-                        .bitcast_f32_to_u32 = lane0,
-                    });
-                } else if (io_ty.eql(Type.i32_ty)) blk_i: {
-                    const lane0 = try self.ir.emit(self.allocator, self.cur_block, Type.f32_ty, .{
-                        .extract = .{ .src = val, .index = 0 },
-                    });
-                    const as_u = try self.ir.emit(self.allocator, self.cur_block, Type.u32_ty, .{
-                        .bitcast_f32_to_u32 = lane0,
-                    });
-                    break :blk_i try self.ir.emit(self.allocator, self.cur_block, Type.i32_ty, .{
-                        .bitcast_u32_to_i32 = as_u,
-                    });
-                } else val;
-                _ = try self.ir.emit(self.allocator, self.cur_block, Type.void_ty, .{
-                    .store_output = .{ .io_index = io_idx, .value = store_val },
-                });
+                }
             },
             .indexable_temp => {
                 const arr_idx = try self.findOrCreateIndexableTemp(dst.indices[0], safeMinCount(dst.indices[1]));
@@ -1371,10 +1379,12 @@ pub fn lowerDxbcToIr(allocator: std.mem.Allocator, mod: *const dxbc.DxbcModule) 
     // locations so VS outputs <-> PS inputs and InputLayout ISGN registers always match 1:1.
     for (mod.inputs) |el| {
         const builtin = mapBuiltin(stage, .input, el.system_value_type, el.semantic_name);
+        const el_mask: u4 = @truncate(ir_h.ir_core_h__ir_normalize_sig_mask(el.mask));
         // Deduplicate packed semantics sharing the same input register (e.g. v1.xy + v1.zw).
         var exists = false;
-        for (ir.io_vars.items) |existing| {
+        for (ir.io_vars.items) |*existing| {
             if (existing.direction == .input and existing.register == el.register and existing.builtin == builtin) {
+                existing.mask |= el_mask;
                 exists = true;
                 break;
             }
@@ -1389,14 +1399,17 @@ pub fn lowerDxbcToIr(allocator: std.mem.Allocator, mod: *const dxbc.DxbcModule) 
             .ty = mapIoType(el.component_type, builtin),
             .semantic_name = el.semantic_name,
             .semantic_index = el.semantic_index,
+            .mask = el_mask,
         });
     }
 
     for (mod.outputs) |el| {
         const builtin = mapBuiltin(stage, .output, el.system_value_type, el.semantic_name);
+        const el_mask: u4 = @truncate(ir_h.ir_core_h__ir_normalize_sig_mask(el.mask));
         var exists = false;
-        for (ir.io_vars.items) |existing| {
+        for (ir.io_vars.items) |*existing| {
             if (existing.direction == .output and existing.register == el.register and existing.builtin == builtin) {
+                existing.mask |= el_mask;
                 exists = true;
                 break;
             }
@@ -1416,6 +1429,7 @@ pub fn lowerDxbcToIr(allocator: std.mem.Allocator, mod: *const dxbc.DxbcModule) 
             .ty = mapIoType(el.component_type, builtin),
             .semantic_name = el.semantic_name,
             .semantic_index = el.semantic_index,
+            .mask = el_mask,
         });
     }
 

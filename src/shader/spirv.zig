@@ -5,6 +5,7 @@
 
 const std = @import("std");
 const ir = @import("ir.zig");
+const spv_h = @import("spirv_core_h");
 
 // SPIR-V 1.6 magic header: four sacred bytes proving we summoned Khronos's ancient binary eldritch shit-goblin instead of feeding the driver raw potato salad.
 pub const SPIRV_MAGIC: u32 = 0x0723_0203;
@@ -358,27 +359,20 @@ const Emitter = struct {
 
     fn emitInst(self: *Emitter, buf: *std.ArrayList(u32), op: SpvOp, operands: []const u32) !void {
         const wc: u32 = @intCast(1 + operands.len);
-        try buf.append(self.allocator, (wc << 16) | @intFromEnum(op));
+        try buf.append(self.allocator, spv_h.spirv_core_h__spv_encode_op_word(wc, @intFromEnum(op)));
         try buf.appendSlice(self.allocator, operands);
     }
 
     fn stringWordCount(s: []const u8) usize {
-        return (s.len + 1 + 3) / 4;
+        return spv_h.spirv_core_h__spv_string_word_count(s.len);
     }
 
     fn appendStringWords(self: *Emitter, buf: *std.ArrayList(u32), s: []const u8) !void {
         const words = stringWordCount(s);
-        var w_idx: usize = 0;
-        while (w_idx < words) : (w_idx += 1) {
-            var word: u32 = 0;
-            var b: usize = 0;
-            while (b < 4) : (b += 1) {
-                const pos = w_idx * 4 + b;
-                const ch: u32 = if (pos < s.len) s[pos] else 0;
-                word |= ch << @intCast(b * 8);
-            }
-            try buf.append(self.allocator, word);
-        }
+        const start = buf.items.len;
+        try buf.resize(self.allocator, start + words);
+        const src_ptr: [*c]u8 = if (s.len == 0) null else @constCast(s.ptr);
+        _ = spv_h.spirv_core_h__spv_encode_string_words(src_ptr, s.len, buf.items[start..].ptr);
     }
 
     fn emitExtInstImport(self: *Emitter, name: []const u8) !u32 {
@@ -507,18 +501,17 @@ const Emitter = struct {
                 .sint => self.ty_i32,
                 .float => self.ty_f32,
             };
-            switch (kind) {
-                .sampled_image_3d => try self.emitInst(&self.sec_types_globals, .type_image, &.{ id, scalar_ty, 2, 2, 0, 0, 1, 0 }),
-                .sampled_image_cube => try self.emitInst(&self.sec_types_globals, .type_image, &.{ id, scalar_ty, 3, 2, 0, 0, 1, 0 }),
-                .sampled_image_2d_array => try self.emitInst(&self.sec_types_globals, .type_image, &.{ id, scalar_ty, 1, 2, 1, 0, 1, 0 }),
-                .sampled_image_cube_array => try self.emitInst(&self.sec_types_globals, .type_image, &.{ id, scalar_ty, 3, 2, 1, 0, 1, 0 }),
-                .uniform_texel_buffer => try self.emitInst(&self.sec_types_globals, .type_image, &.{ id, scalar_ty, 5, 0, 0, 0, 1, 0 }),
-                .storage_texel_buffer => try self.emitInst(&self.sec_types_globals, .type_image, &.{ id, scalar_ty, 5, 0, 0, 0, 2, 0 }),
-                .storage_image_2d => try self.emitInst(&self.sec_types_globals, .type_image, &.{ id, scalar_ty, 1, 0, 0, 0, 2, 0 }),
-                .storage_image_2d_array => try self.emitInst(&self.sec_types_globals, .type_image, &.{ id, scalar_ty, 1, 0, 1, 0, 2, 0 }),
-                .storage_image_3d => try self.emitInst(&self.sec_types_globals, .type_image, &.{ id, scalar_ty, 2, 0, 0, 0, 2, 0 }),
-                else => try self.emitInst(&self.sec_types_globals, .type_image, &.{ id, scalar_ty, 1, 2, 0, 0, 1, 0 }),
-            }
+            const spec = spv_h.spirv_core_h__spv_image_type_spec(ki);
+            try self.emitInst(&self.sec_types_globals, .type_image, &.{
+                id,
+                scalar_ty,
+                spec.dim,
+                spec.depth,
+                spec.arrayed,
+                spec.ms,
+                spec.sampled,
+                spec.image_format,
+            });
             self.img_kind_types[ki][ri] = id;
             if (kind == .sampled_image_2d and ret_type == .float) self.ty_img_2d = id;
         }
@@ -739,22 +732,8 @@ pub const EmitOptions = struct {
 
 /// Returns true if a SPIR-V word stream declares `Capability DemoteToHelperInvocation`.
 pub fn spirvUsesDemoteCapability(words: []const u32) bool {
-    if (words.len < 5 or words[0] != SPIRV_MAGIC) return false;
-    var i: usize = 5;
-    while (i < words.len) {
-        const w = words[i];
-        const wc: usize = w >> 16;
-        const op: u16 = @truncate(w);
-        if (wc == 0 or i + wc > words.len) break;
-        if (op == @intFromEnum(SpvOp.capability) and wc >= 2) {
-            if (words[i + 1] == Capability.demote_to_helper_invocation) return true;
-        } else if (op != @intFromEnum(SpvOp.capability)) {
-            // Capabilities always appear at the start of the SPIR-V module.
-            break;
-        }
-        i += wc;
-    }
-    return false;
+    const wp: [*c]u32 = if (words.len == 0) null else @constCast(words.ptr);
+    return spv_h.spirv_core_h__spv_uses_demote_capability(wp, words.len);
 }
 
 /// Emits a spec-compliant SPIR-V 1.6 binary word stream from `ir_mod` using default options.
@@ -913,71 +892,35 @@ pub fn emitSpirvWithOptions(allocator: std.mem.Allocator, ir_mod: *const ir.IrMo
         io_var_ids[idx] = var_id;
         try interface_vars.append(allocator, var_id);
 
-        switch (io.builtin) {
-            .position => {
-                try em.emitDecorate(var_id, Decoration.built_in, &.{BuiltIn.position});
-                // Mark vertex/geometry BuiltIn Position invariant so depth prepass and base pass
-                // shaders produce bit-identical clip-space Z for D3D11_COMPARISON_EQUAL depth tests.
-                if (io.direction == .output and (ir_mod.stage == .vertex or ir_mod.stage == .geometry)) {
-                    try em.emitDecorate(var_id, Decoration.invariant, &.{});
-                }
-            },
-            .frag_coord => try em.emitDecorate(var_id, Decoration.built_in, &.{BuiltIn.frag_coord}),
-            .frag_depth => {
-                try em.emitDecorate(var_id, Decoration.built_in, &.{BuiltIn.frag_depth});
+        const builtin_id = spv_h.spirv_core_h__spv_builtin_id(@intFromEnum(io.builtin), @intFromEnum(ir_mod.stage));
+        if (builtin_id >= 0) {
+            try em.emitDecorate(var_id, Decoration.built_in, &.{@as(u32, @intCast(builtin_id))});
+            if (io.builtin == .position and io.direction == .output and (ir_mod.stage == .vertex or ir_mod.stage == .geometry)) {
+                try em.emitDecorate(var_id, Decoration.invariant, &.{});
+            }
+            if (io.builtin == .frag_depth) {
                 has_frag_depth = true;
-            },
-            .front_facing => try em.emitDecorate(var_id, Decoration.built_in, &.{BuiltIn.front_facing}),
-            .vertex_id => try em.emitDecorate(var_id, Decoration.built_in, &.{BuiltIn.vertex_index}),
-            .instance_id => try em.emitDecorate(var_id, Decoration.built_in, &.{BuiltIn.instance_index}),
-            .global_invocation_id => try em.emitDecorate(var_id, Decoration.built_in, &.{BuiltIn.global_invocation_id}),
-            .workgroup_id => try em.emitDecorate(var_id, Decoration.built_in, &.{BuiltIn.workgroup_id}),
-            .local_invocation_id => try em.emitDecorate(var_id, Decoration.built_in, &.{BuiltIn.local_invocation_id}),
-            .local_invocation_index => try em.emitDecorate(var_id, Decoration.built_in, &.{BuiltIn.local_invocation_index}),
-            .layer => {
-                try em.emitDecorate(var_id, Decoration.built_in, &.{BuiltIn.layer});
-                if (ir_mod.stage == .fragment and io.direction == .input) {
+            }
+            if (io.builtin == .layer and ir_mod.stage == .fragment and io.direction == .input) {
+                try em.emitDecorate(var_id, Decoration.flat, &.{});
+            }
+        } else {
+            try em.emitDecorate(var_id, Decoration.location, &.{io.location});
+            if (ir_mod.stage == .fragment and io.direction == .input) {
+                if (io.builtin == .primitive_id) {
                     try em.emitDecorate(var_id, Decoration.flat, &.{});
-                }
-            },
-            .gs_invocation_id => try em.emitDecorate(var_id, Decoration.built_in, &.{BuiltIn.invocation_id}),
-            .primitive_id => {
-                if (ir_mod.stage == .geometry) {
-                    try em.emitDecorate(var_id, Decoration.built_in, &.{BuiltIn.primitive_id});
                 } else {
-                    try em.emitDecorate(var_id, Decoration.location, &.{io.location});
-                    if (ir_mod.stage == .fragment and io.direction == .input) {
-                        try em.emitDecorate(var_id, Decoration.flat, &.{});
-                    }
-                }
-            },
-            .sample_mask, .frag_color, .none => {
-                try em.emitDecorate(var_id, Decoration.location, &.{io.location});
-                if (ir_mod.stage == .fragment and io.direction == .input) {
                     const is_int = switch (io.ty) {
                         .scalar => |s| s == .i32 or s == .u32,
                         .vector => |v| v.elem == .i32 or v.elem == .u32,
                     };
-                    if (is_int or io.interp == .constant) {
-                        try em.emitDecorate(var_id, Decoration.flat, &.{});
-                    } else {
-                        switch (io.interp) {
-                            .linear_centroid => try em.emitDecorate(var_id, Decoration.centroid, &.{}),
-                            .linear_noperspective => try em.emitDecorate(var_id, Decoration.no_perspective, &.{}),
-                            .linear_noperspective_centroid => {
-                                try em.emitDecorate(var_id, Decoration.no_perspective, &.{});
-                                try em.emitDecorate(var_id, Decoration.centroid, &.{});
-                            },
-                            .linear_sample => try em.emitDecorate(var_id, Decoration.sample, &.{}),
-                            .linear_noperspective_sample => {
-                                try em.emitDecorate(var_id, Decoration.no_perspective, &.{});
-                                try em.emitDecorate(var_id, Decoration.sample, &.{});
-                            },
-                            else => {},
-                        }
-                    }
+                    const dec_mask = spv_h.spirv_core_h__spv_interp_decorations(@intFromEnum(io.interp), is_int);
+                    if ((dec_mask & 1) != 0) try em.emitDecorate(var_id, Decoration.flat, &.{});
+                    if ((dec_mask & 4) != 0) try em.emitDecorate(var_id, Decoration.no_perspective, &.{});
+                    if ((dec_mask & 2) != 0) try em.emitDecorate(var_id, Decoration.centroid, &.{});
+                    if ((dec_mask & 8) != 0) try em.emitDecorate(var_id, Decoration.sample, &.{});
                 }
-            },
+            }
         }
     }
 
@@ -1075,28 +1018,19 @@ pub fn emitSpirvWithOptions(allocator: std.mem.Allocator, ir_mod: *const ir.IrMo
     }
 
     // 7. EntryPoint + ExecutionModes
-    const exec_model: u32 = switch (ir_mod.stage) {
-        .vertex => ExecutionModel.vertex,
-        .geometry => ExecutionModel.geometry,
-        .fragment => ExecutionModel.fragment,
-        .compute => ExecutionModel.gl_compute,
+    const stage_id: u32 = switch (ir_mod.stage) {
+        .vertex => 0,
+        .fragment => 1,
+        .geometry => 2,
+        .compute => 3,
     };
+    const exec_model: u32 = spv_h.spirv_core_h__spv_stage_to_exec_model(stage_id);
     try em.emitEntryPoint(exec_model, main_fn_id, "main", interface_vars.items);
 
     switch (ir_mod.stage) {
         .geometry => {
-            const in_mode: u32 = switch (ir_mod.gs_input_primitive) {
-                1 => ExecutionMode.input_points,
-                2 => ExecutionMode.input_lines,
-                6 => ExecutionMode.input_lines_adjacency,
-                7 => ExecutionMode.input_triangles_adjacency,
-                else => ExecutionMode.triangles,
-            };
-            const out_mode: u32 = switch (ir_mod.gs_output_topology) {
-                1 => ExecutionMode.output_points,
-                3 => ExecutionMode.output_line_strip,
-                else => ExecutionMode.output_triangle_strip,
-            };
+            const in_mode: u32 = spv_h.spirv_core_h__spv_gs_input_exec_mode(ir_mod.gs_input_primitive);
+            const out_mode: u32 = spv_h.spirv_core_h__spv_gs_output_exec_mode(ir_mod.gs_output_topology);
             try em.emitInst(&em.sec_modes, .execution_mode, &.{ main_fn_id, in_mode });
             try em.emitInst(&em.sec_modes, .execution_mode, &.{ main_fn_id, ExecutionMode.invocations, @max(ir_mod.gs_invocations, 1) });
             try em.emitInst(&em.sec_modes, .execution_mode, &.{ main_fn_id, out_mode });
@@ -1935,7 +1869,8 @@ pub fn emitSpirvWithOptions(allocator: std.mem.Allocator, ir_mod: *const ir.IrMo
                 },
                 .store_tgsm_structured => |ss| {
                     const tg_var = tgsm_var_ids[ss.tgsm_index];
-                    const stride_words = @max(ir_mod.tgsm_decls.items[ss.tgsm_index].stride_bytes / 4, 1);
+                    const stride_bytes = ir_mod.tgsm_decls.items[ss.tgsm_index].stride_bytes;
+                    const stride_words = spv_h.spirv_core_h__spv_structured_stride_words(stride_bytes);
                     const c_shift2 = try em.getConstU32(2);
                     const c_stride = try em.getConstU32(stride_words);
                     const ptr_wg_u32 = try em.getPtrType(.workgroup, em.ty_u32);
@@ -1946,9 +1881,10 @@ pub fn emitSpirvWithOptions(allocator: std.mem.Allocator, ir_mod: *const ir.IrMo
                     const base_word = em.allocId();
                     try em.emitInst(&em.sec_func, .i_add, &.{ em.ty_u32, base_word, base_elem, word_off });
                     var out_offset: u32 = 0;
-                    for (0..4) |lane_i| {
-                        const lane: u32 = @intCast(lane_i);
-                        if ((ss.write_mask & (@as(u4, 1) << @intCast(lane))) == 0) continue;
+                    while (out_offset < 4) : (out_offset += 1) {
+                        const lane_s = spv_h.spirv_core_h__spv_structured_store_lane_at(ss.write_mask, stride_bytes, out_offset);
+                        if (lane_s < 0) break;
+                        const lane: u32 = @intCast(lane_s);
                         const word_idx = if (out_offset == 0) base_word else blk_idx: {
                             const c_off = try em.getConstU32(out_offset);
                             const id = em.allocId();
@@ -1962,7 +1898,6 @@ pub fn emitSpirvWithOptions(allocator: std.mem.Allocator, ir_mod: *const ir.IrMo
                         const ptr = em.allocId();
                         try em.emitInst(&em.sec_func, .access_chain, &.{ ptr_wg_u32, ptr, tg_var, word_idx });
                         try em.emitInst(&em.sec_func, .store, &.{ ptr, u_val });
-                        out_offset += 1;
                     }
                 },
                 .sync_barrier => |flags| {
@@ -2123,7 +2058,7 @@ pub fn emitSpirvWithOptions(allocator: std.mem.Allocator, ir_mod: *const ir.IrMo
                 },
                 .store_structured => |ss| {
                     const br = binding_res[ss.binding_index];
-                    const stride_words = @max(br.stride_bytes / 4, 1);
+                    const stride_words = spv_h.spirv_core_h__spv_structured_stride_words(br.stride_bytes);
                     const c0 = try em.getConstU32(0);
                     const c_shift2 = try em.getConstU32(2);
                     const c_stride = try em.getConstU32(stride_words);
@@ -2138,10 +2073,11 @@ pub fn emitSpirvWithOptions(allocator: std.mem.Allocator, ir_mod: *const ir.IrMo
                     const base_word = em.allocId();
                     try em.emitInst(&em.sec_func, .i_add, &.{ em.ty_u32, base_word, base_elem, word_off });
 
-                    var lane: u32 = 0;
                     var out_offset: u32 = 0;
-                    while (lane < 4) : (lane += 1) {
-                        if ((ss.write_mask & (@as(u4, 1) << @intCast(lane))) == 0) continue;
+                    while (out_offset < 4) : (out_offset += 1) {
+                        const lane_s = spv_h.spirv_core_h__spv_structured_store_lane_at(ss.write_mask, br.stride_bytes, out_offset);
+                        if (lane_s < 0) break;
+                        const lane: u32 = @intCast(lane_s);
                         const word_idx = if (out_offset == 0) base_word else blk_idx: {
                             const c_off = try em.getConstU32(out_offset);
                             const id = em.allocId();
@@ -2155,7 +2091,6 @@ pub fn emitSpirvWithOptions(allocator: std.mem.Allocator, ir_mod: *const ir.IrMo
                         const ptr = em.allocId();
                         try em.emitInst(&em.sec_func, .access_chain, &.{ ptr_ssbo_u32, ptr, br.var_id, c0, word_idx });
                         try em.emitInst(&em.sec_func, .store, &.{ ptr, u_val });
-                        out_offset += 1;
                     }
                 },
                 .load_raw => |lr| {

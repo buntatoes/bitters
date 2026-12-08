@@ -7,6 +7,7 @@
 const std = @import("std");
 const abi = @import("../com/abi.zig");
 const d3d9 = @import("../d3d9/types.zig");
+const d3d9_h = @import("d3d9_core_h");
 
 pub const D3D8_SDK_VERSION: u32 = 220;
 
@@ -104,13 +105,12 @@ pub const D3DSURFACE_DESC8 = extern struct {
     Height: u32 = 0,
 
     pub fn fromD3D9(src: d3d9.D3DSURFACE_DESC) D3DSURFACE_DESC8 {
-        const bpp = d3d9.formatBytesPerPixel(src.Format);
         return .{
             .Format = src.Format,
             .Type = src.Type,
             .Usage = src.Usage,
             .Pool = src.Pool,
-            .Size = src.Width * src.Height * bpp,
+            .Size = d3d9_h.d3d9_core_h__d3d8_surface_byte_size(src.Width, src.Height, @intFromEnum(src.Format)),
             .MultiSampleType = src.MultiSampleType,
             .Width = src.Width,
             .Height = src.Height,
@@ -177,8 +177,8 @@ pub const D3DCAPS8 = extern struct {
         return .{
             .DeviceType = src.DeviceType,
             .AdapterOrdinal = src.AdapterOrdinal,
-            .MaxTextureWidth = @min(src.MaxTextureWidth, 4096),
-            .MaxTextureHeight = @min(src.MaxTextureHeight, 4096),
+            .MaxTextureWidth = d3d9_h.d3d9_core_h__d3d8_clamp_max_tex_dim(src.MaxTextureWidth),
+            .MaxTextureHeight = d3d9_h.d3d9_core_h__d3d8_clamp_max_tex_dim(src.MaxTextureHeight),
             .MaxAnisotropy = src.MaxAnisotropy,
             .MaxStreams = src.MaxStreams,
         };

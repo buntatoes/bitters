@@ -250,15 +250,15 @@ pub const DxsoError = error{
 /// Returns true if `bytes` begins with a valid DXSO SM 1.x..3.0 version token via native H (`dxso_core.hln`).
 pub fn isDxsoBytecode(bytes: []const u8) bool {
     const ptr: [*c]u8 = if (bytes.len > 0) @constCast(bytes.ptr) else null;
-    return dxso_h.F_dxso_is_bytecode(ptr, bytes.len);
+    return dxso_h.dxso_core_h__dxso_is_bytecode(ptr, bytes.len);
 }
 
 pub fn decodeRegType(tok: u32) DxsoRegType {
-    return @enumFromInt(dxso_h.F_dxso_decode_reg_type(tok));
+    return @enumFromInt(dxso_h.dxso_core_h__dxso_decode_reg_type(tok));
 }
 
 pub fn decodeDstToken(tok: u32) DxsoDstOperand {
-    const d = dxso_h.F_dxso_decode_dst_token(tok);
+    const d = dxso_h.dxso_core_h__dxso_decode_dst_token(tok);
     return .{
         .reg_type = @enumFromInt(d.reg_type),
         .reg_num = d.reg_num,
@@ -272,7 +272,7 @@ pub fn decodeDstToken(tok: u32) DxsoDstOperand {
 }
 
 pub fn decodeSrcToken(tok: u32) DxsoSrcOperand {
-    const s = dxso_h.F_dxso_decode_src_token(tok);
+    const s = dxso_h.dxso_core_h__dxso_decode_src_token(tok);
     return .{
         .reg_type = @enumFromInt(s.reg_type),
         .reg_num = s.reg_num,
@@ -293,7 +293,7 @@ const OpArity = struct {
 };
 
 fn defaultOpcodeArity(op: DxsoOpcode, ver: DxsoVersion) OpArity {
-    const a = dxso_h.F_dxso_default_opcode_arity(@intFromEnum(op), ver.major, ver.minor);
+    const a = dxso_h.dxso_core_h__dxso_default_opcode_arity(@intFromEnum(op), ver.major, ver.minor);
     return .{ .has_dst = a.has_dst, .src_count = a.src_count };
 }
 

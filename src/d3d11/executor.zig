@@ -23,6 +23,7 @@ const trace = @import("trace.zig");
 const game_fixes = @import("../game_fixes.zig");
 const fmt_h = @import("format_core_h");
 const state_h = @import("state_core_h");
+const view_h = @import("view_core_h");
 
 pub const MAX_BOUND_VBS = 16;
 pub const MAX_BOUND_CBS = 14;
@@ -187,47 +188,47 @@ pub const DispatchState = struct {
 };
 
 pub fn d3dTopologyToVk(topo: d3d.D3D_PRIMITIVE_TOPOLOGY) u32 {
-    return state_h.F_d3d_topology_to_vk(@intFromEnum(topo));
+    return state_h.state_core_h__d3d_topology_to_vk(@intFromEnum(topo));
 }
 
 pub fn d3dCullModeToVk(cull: u32) u32 {
-    return state_h.F_d3d_cull_mode_to_vk(cull);
+    return state_h.state_core_h__d3d_cull_mode_to_vk(cull);
 }
 
 pub fn d3dCompareFuncToVk(func: u32) u32 {
-    return state_h.F_d3d_compare_func_to_vk(func);
+    return state_h.state_core_h__d3d_compare_func_to_vk(func);
 }
 
 pub fn d3dBlendFactorToVk(factor: u32) u32 {
-    return state_h.F_d3d_blend_factor_to_vk(factor);
+    return state_h.state_core_h__d3d_blend_factor_to_vk(factor);
 }
 
 pub fn isSrgbVkFormat(fmt: vk.Format) bool {
-    return fmt_h.F_vk_is_srgb_format(@intFromEnum(fmt));
+    return fmt_h.format_core_h__vk_is_srgb_format(@intFromEnum(fmt));
 }
 
 /// Normalizes sRGB/signed-block format variants into their canonical copy-compatible Vulkan format.
 pub fn canonicalCopyVkFormat(fmt: vk.Format) vk.Format {
-    return @enumFromInt(fmt_h.F_vk_canonical_copy_format(@intFromEnum(fmt)));
+    return @enumFromInt(fmt_h.format_core_h__vk_canonical_copy_format(@intFromEnum(fmt)));
 }
 
 /// Returns true when `vkCmdCopyImage` can copy texels/blocks directly between `a` and `b`
 /// without channel swizzling (identical formats, typeless/typed views, or sRGB/linear pairs).
 pub fn vkFormatsCopyCompatible(a: vk.Format, b: vk.Format) bool {
-    return fmt_h.F_vk_formats_copy_compatible(@intFromEnum(a), @intFromEnum(b));
+    return fmt_h.format_core_h__vk_formats_copy_compatible(@intFromEnum(a), @intFromEnum(b));
 }
 
 pub fn d3dBlendOpToVk(op: u32) u32 {
-    return state_h.F_d3d_blend_op_to_vk(op);
+    return state_h.state_core_h__d3d_blend_op_to_vk(op);
 }
 
 pub fn d3dAddressModeToVk(mode: u32) u32 {
-    return state_h.F_d3d_address_mode_to_vk(mode);
+    return state_h.state_core_h__d3d_address_mode_to_vk(mode);
 }
 
 /// Maps a D3D11 RGBA float sampler border color to the closest standard Vulkan VkBorderColor.
 pub fn d3dBorderColorToVk(color: [4]f32) u32 {
-    return state_h.F_d3d_border_color_to_vk(color[0], color[1], color[2], color[3]);
+    return state_h.state_core_h__d3d_border_color_to_vk(color[0], color[1], color[2], color[3]);
 }
 
 pub const VkFilterSpec = struct {
@@ -237,7 +238,7 @@ pub const VkFilterSpec = struct {
 };
 
 pub fn d3dFilterToVk(filter: u32) VkFilterSpec {
-    const f = state_h.F_d3d_filter_to_vk(filter);
+    const f = state_h.state_core_h__d3d_filter_to_vk(filter);
     return .{ .min = f.min, .mag = f.mag, .mip = f.mip };
 }
 
@@ -252,6 +253,7 @@ pub const NegotiatedDeviceFeatures = struct {
     depth_bias_clamp: bool = false,
     texture_compression_bc: bool = false,
     sampler_anisotropy: bool = false,
+    occlusion_query_precise: bool = false,
     independent_blend: bool = false,
     depth_clamp: bool = false,
     fill_mode_non_solid: bool = false,
@@ -305,6 +307,7 @@ pub fn negotiateDeviceFeatures(
         .depthBiasClamp = if (supported_f10.depthBiasClamp != 0) vk.TRUE else vk.FALSE,
         .fillModeNonSolid = if (supported_f10.fillModeNonSolid != 0) vk.TRUE else vk.FALSE,
         .samplerAnisotropy = if (supported_f10.samplerAnisotropy != 0) vk.TRUE else vk.FALSE,
+        .occlusionQueryPrecise = if (supported_f10.occlusionQueryPrecise != 0) vk.TRUE else vk.FALSE,
         .textureCompressionBC = if (supported_f10.textureCompressionBC != 0) vk.TRUE else vk.FALSE,
         .vertexPipelineStoresAndAtomics = if (supported_f10.vertexPipelineStoresAndAtomics != 0) vk.TRUE else vk.FALSE,
         .fragmentStoresAndAtomics = if (supported_f10.fragmentStoresAndAtomics != 0) vk.TRUE else vk.FALSE,
@@ -332,6 +335,7 @@ pub fn negotiateDeviceFeatures(
     out.depth_bias_clamp = out.core_features.depthBiasClamp != 0;
     out.texture_compression_bc = out.core_features.textureCompressionBC != 0;
     out.sampler_anisotropy = out.core_features.samplerAnisotropy != 0;
+    out.occlusion_query_precise = out.core_features.occlusionQueryPrecise != 0;
     out.independent_blend = out.core_features.independentBlend != 0;
     out.depth_clamp = out.core_features.depthClamp != 0;
     out.fill_mode_non_solid = out.core_features.fillModeNonSolid != 0;
@@ -349,17 +353,20 @@ pub fn negotiateDeviceFeatures(
     out.depth_clip_enable = hasExtInList(available_exts, "VK_EXT_depth_clip_enable");
     out.image_view_min_lod = hasExtInList(available_exts, "VK_EXT_image_view_min_lod");
 
-    out.max_sampler_anisotropy = if (out.sampler_anisotropy and limits.maxSamplerAnisotropy >= 1.0)
-        limits.maxSamplerAnisotropy
-    else
-        1.0;
-
-    const ubo_a = @max(limits.minUniformBufferOffsetAlignment, 1);
-    const ssbo_a = @max(limits.minStorageBufferOffsetAlignment, 1);
-    const copy_a = @max(limits.optimalBufferCopyOffsetAlignment, 1);
-    out.dynamic_ring_align = @max(DYNAMIC_RING_ALIGN, @max(ubo_a, @max(ssbo_a, copy_a)));
-    out.buffer_image_granularity = @max(limits.bufferImageGranularity, 1);
-    out.non_coherent_atom_size = @max(limits.nonCoherentAtomSize, 1);
+    const fl = view_h.view_core_h__d3d11_resolve_feature_limits(
+        out.sampler_anisotropy,
+        limits.maxSamplerAnisotropy,
+        limits.minUniformBufferOffsetAlignment,
+        limits.minStorageBufferOffsetAlignment,
+        limits.optimalBufferCopyOffsetAlignment,
+        limits.bufferImageGranularity,
+        limits.nonCoherentAtomSize,
+        DYNAMIC_RING_ALIGN,
+    );
+    out.max_sampler_anisotropy = fl.max_sampler_anisotropy;
+    out.dynamic_ring_align = fl.dynamic_ring_align;
+    out.buffer_image_granularity = fl.buffer_image_granularity;
+    out.non_coherent_atom_size = fl.non_coherent_atom_size;
     return out;
 }
 
@@ -371,7 +378,7 @@ pub fn resolveDepthFormat(
     d32s8_optimal_features: u32,
     want_stencil: bool,
 ) vk.Format {
-    return @enumFromInt(fmt_h.F_vk_resolve_depth_format(
+    return @enumFromInt(fmt_h.format_core_h__vk_resolve_depth_format(
         @intFromEnum(requested),
         d24s8_optimal_features,
         d32s8_optimal_features,
@@ -772,11 +779,11 @@ inline fn mixHash(h: u64, v: u64) u64 {
 }
 
 pub fn d3dStencilOpToVk(op: u32) u32 {
-    return state_h.F_d3d_stencil_op_to_vk(op);
+    return state_h.state_core_h__d3d_stencil_op_to_vk(op);
 }
 
 pub fn isStencilFormat(fmt: dxgi.DXGI_FORMAT) bool {
-    return fmt_h.F_dxgi_is_stencil_format(@intFromEnum(fmt));
+    return fmt_h.format_core_h__dxgi_is_stencil_format(@intFromEnum(fmt));
 }
 
 pub fn computePipelineKey(
@@ -791,31 +798,40 @@ pub fn computePipelineKey(
     static_stencil_ref: ?u32,
     uav_mask: u32,
 ) u64 {
-    var h: u64 = 0xCBF2_9CE4_8422_2325;
-    h = mixHash(h, std.mem.readInt(u64, state.vs.blake3_key[0..8], .little));
-    h = mixHash(h, if (state.gs) |gs| std.mem.readInt(u64, gs.blake3_key[0..8], .little) else 0x3333_CCCC);
-    h = mixHash(h, if (state.ps) |ps| std.mem.readInt(u64, ps.blake3_key[0..8], .little) else 0x5555_AAAA);
-    h = mixHash(h, if (state.il) |il| il.state_hash else 0);
-    h = mixHash(h, if (state.rasterizer) |r| r.state_hash else 0x1111);
-    h = mixHash(h, if (state.depth_stencil) |d| d.state_hash else 0x2222);
-    h = mixHash(h, if (state.blend) |b| b.state_hash else 0x3333);
-    h = mixHash(h, @intFromEnum(state.topology));
-    h = mixHash(h, rt_fmts.len);
-    for (rt_fmts) |rf| h = mixHash(h, @intFromEnum(rf));
-    h = mixHash(h, @intFromEnum(depth_fmt));
-    h = mixHash(h, if (has_stencil) 1 else 0);
-    h = mixHash(h, cb_mask);
-    h = mixHash(h, (@as(u64, srv_mask) << 32) | samp_mask);
-    h = mixHash(h, (@as(u64, ssbo_mask) << 32) | uav_mask);
-    if (static_stencil_ref) |sr| h = mixHash(h, sr);
+    var vb_pairs: [32]u64 = undefined;
+    var vb_n: usize = 0;
     if (state.il) |il| {
-        const n = @min(il.element_count, 32);
-        for (0..n) |i| {
+        vb_n = @min(il.element_count, 32);
+        for (0..vb_n) |i| {
             const slot = @min(il.input_elements[i].input_slot, MAX_BOUND_VBS - 1);
-            h = mixHash(h, (@as(u64, slot) << 32) | state.vb_strides[slot]);
+            vb_pairs[i] = (@as(u64, slot) << 32) | state.vb_strides[slot];
         }
     }
-    return h;
+    const rt_ptr: [*c]u32 = if (rt_fmts.len == 0) null else @ptrCast(@constCast(rt_fmts.ptr));
+    const vb_ptr: [*c]u64 = if (vb_n == 0) null else &vb_pairs[0];
+    return view_h.view_core_h__d3d11_compute_pipeline_key(
+        std.mem.readInt(u64, state.vs.blake3_key[0..8], .little),
+        if (state.gs) |gs| std.mem.readInt(u64, gs.blake3_key[0..8], .little) else 0x3333_CCCC,
+        if (state.ps) |ps| std.mem.readInt(u64, ps.blake3_key[0..8], .little) else 0x5555_AAAA,
+        if (state.il) |il| il.state_hash else 0,
+        if (state.rasterizer) |r| r.state_hash else 0x1111,
+        if (state.depth_stencil) |d| d.state_hash else 0x2222,
+        if (state.blend) |b| b.state_hash else 0x3333,
+        @intFromEnum(state.topology),
+        rt_ptr,
+        rt_fmts.len,
+        @intFromEnum(depth_fmt),
+        has_stencil,
+        cb_mask,
+        srv_mask,
+        ssbo_mask,
+        samp_mask,
+        static_stencil_ref != null,
+        static_stencil_ref orelse 0,
+        uav_mask,
+        vb_ptr,
+        vb_n,
+    );
 }
 
 pub const GpuDevice = struct {
@@ -1825,6 +1841,14 @@ pub const GpuDevice = struct {
         return null;
     }
 
+    pub fn shouldFlushOcclusionBatch(self: *const GpuDevice) bool {
+        return view_h.view_core_h__d3d11_should_flush_occlusion_batch(
+            self.frame_active,
+            self.active_occ_query != null,
+            self.slots[self.cur_slot].occ_used,
+        );
+    }
+
     pub fn destroy(self: *GpuDevice) void {
         unregisterGpuDevice(self.gpu_id);
         self.gpu_id = 0;
@@ -2808,179 +2832,77 @@ pub const GpuDevice = struct {
         base_fmt: vk.Format,
         allow_cube_array: bool,
     ) ViewImageParams {
-        const tex_mips: u32 = @max(tex.vk_mip_levels, 1);
-        const tex_layers: u32 = @max(tex.vk_array_layers, 1);
-        const is_cube_img = (tex.desc.MiscFlags & 0x4) != 0 and tex_layers >= 6 and tex.desc.Width == tex.desc.Height;
-        const is_depth_tex = (base_fmt == .d32_sfloat or base_fmt == .d32_sfloat_s8_uint or base_fmt == .d24_unorm_s8_uint or base_fmt == .d16_unorm);
-
-        var out = ViewImageParams{ .format = base_fmt };
-        var view_dxgi: dxgi.DXGI_FORMAT = .UNKNOWN;
-
-        switch (v.kind) {
-            .srv => {
-                view_dxgi = v.srv_desc.Format;
-                const dim = v.srv_desc.ViewDimension;
-                const req_base = @min(v.srv_desc.u0, tex_mips - 1);
-                const rem_mips = tex_mips - req_base;
-                const req_levels = if (v.srv_desc.u1 == 0 or v.srv_desc.u1 == 0xFFFF_FFFF) rem_mips else @min(v.srv_desc.u1, rem_mips);
-                out.base_mip = req_base;
-                out.level_count = @max(req_levels, 1);
-                if (tex.min_lod > 0.0 and out.level_count > 1) {
-                    const max_rel: f32 = @floatFromInt(out.level_count - 1);
-                    out.min_lod_clamp = std.math.clamp(tex.min_lod - @as(f32, @floatFromInt(out.base_mip)), 0.0, max_rel);
-                }
-
-                switch (dim) {
-                    0 => { // UNKNOWN (default SRV created with pDesc == NULL): infer from resource desc
-                        if (is_cube_img and tex_layers > 6 and allow_cube_array) {
-                            out.view_type = 6; // CUBE_ARRAY
-                            out.base_layer = 0;
-                            out.layer_count = (tex_layers / 6) * 6;
-                        } else if (is_cube_img) {
-                            out.view_type = 3; // CUBE
-                            out.base_layer = 0;
-                            out.layer_count = 6;
-                        } else if (tex_layers > 1) {
-                            out.view_type = 5; // 2D_ARRAY
-                            out.base_layer = 0;
-                            out.layer_count = tex_layers;
-                        } else {
-                            out.view_type = 1;
-                            out.base_layer = 0;
-                            out.layer_count = 1;
-                        }
-                    },
-                    3, 5 => { // TEXTURE1DARRAY / TEXTURE2DARRAY
-                        out.view_type = 5;
-                        out.base_layer = @min(v.srv_desc.u2, tex_layers - 1);
-                        const rem = tex_layers - out.base_layer;
-                        out.layer_count = if (v.srv_desc.u3 == 0 or v.srv_desc.u3 == 0xFFFF_FFFF) rem else @max(@min(v.srv_desc.u3, rem), 1);
-                    },
-                    7 => { // TEXTURE2DMSARRAY
-                        out.view_type = 5;
-                        out.base_mip = 0;
-                        out.level_count = 1;
-                        out.base_layer = @min(v.srv_desc.u0, tex_layers - 1);
-                        const rem = tex_layers - out.base_layer;
-                        out.layer_count = if (v.srv_desc.u1 == 0 or v.srv_desc.u1 == 0xFFFF_FFFF) rem else @max(@min(v.srv_desc.u1, rem), 1);
-                    },
-                    9 => { // TEXTURECUBE
-                        if (is_cube_img) {
-                            out.view_type = 3; // CUBE
-                            out.base_layer = 0;
-                            out.layer_count = 6;
-                        } else {
-                            out.view_type = 1;
-                            out.base_layer = 0;
-                            out.layer_count = 1;
-                        }
-                    },
-                    10 => { // TEXTURECUBEARRAY
-                        if (is_cube_img and allow_cube_array) {
-                            out.view_type = 6; // CUBE_ARRAY
-                            out.base_layer = @min(v.srv_desc.u2, tex_layers - 6);
-                            const rem = tex_layers - out.base_layer;
-                            const req_faces = if (v.srv_desc.u3 == 0 or v.srv_desc.u3 == 0xFFFF_FFFF)
-                                (rem / 6) * 6
-                            else
-                                @min(v.srv_desc.u3 *| 6, (rem / 6) * 6);
-                            out.layer_count = @max(req_faces, 6);
-                        } else if (is_cube_img) {
-                            out.view_type = 3;
-                            out.base_layer = 0;
-                            out.layer_count = 6;
-                        } else {
-                            out.view_type = 1;
-                            out.base_layer = 0;
-                            out.layer_count = 1;
-                        }
-                    },
-                    else => { // TEXTURE2D / TEXTURE2DMS / UNKNOWN
-                        out.view_type = 1;
-                        out.base_layer = 0;
-                        out.layer_count = 1;
-                    },
-                }
-
-                if (is_depth_tex) {
-                    out.format = base_fmt;
-                    out.aspect_mask = if (view_dxgi == .X24_TYPELESS_G8_UINT or view_dxgi == .X32_TYPELESS_G8X24_UINT)
-                        vk.ImageAspectFlags.STENCIL
-                    else
-                        vk.ImageAspectFlags.DEPTH;
-                    return out;
-                }
-            },
-            .rtv => {
-                view_dxgi = v.rtv_desc.Format;
-                const dim = v.rtv_desc.ViewDimension;
-                out.base_mip = @min(v.rtv_desc.u0, tex_mips - 1);
-                out.level_count = 1;
-                if (dim == 3 or dim == 5) { // TEXTURE1DARRAY / TEXTURE2DARRAY
-                    out.base_layer = @min(v.rtv_desc.u1, tex_layers - 1);
-                    const rem = tex_layers - out.base_layer;
-                    out.layer_count = if (v.rtv_desc.u2 == 0 or v.rtv_desc.u2 == 0xFFFF_FFFF) rem else @max(@min(v.rtv_desc.u2, rem), 1);
-                    out.view_type = if (out.layer_count > 1 or out.base_layer > 0) 5 else 1;
-                } else if (dim == 7) { // TEXTURE2DMSARRAY
-                    out.base_mip = 0;
-                    out.base_layer = @min(v.rtv_desc.u0, tex_layers - 1);
-                    const rem = tex_layers - out.base_layer;
-                    out.layer_count = if (v.rtv_desc.u1 == 0 or v.rtv_desc.u1 == 0xFFFF_FFFF) rem else @max(@min(v.rtv_desc.u1, rem), 1);
-                    out.view_type = if (out.layer_count > 1 or out.base_layer > 0) 5 else 1;
-                } else {
-                    out.view_type = 1;
-                    out.base_layer = 0;
-                    out.layer_count = 1;
-                }
-            },
-            .uav => {
-                view_dxgi = v.uav_desc.Format;
-                const dim = v.uav_desc.ViewDimension;
-                out.base_mip = @min(v.uav_desc.u0, tex_mips - 1);
-                out.level_count = 1;
-                if (dim == 3 or dim == 5) { // TEXTURE1DARRAY / TEXTURE2DARRAY
-                    out.view_type = 5;
-                    out.base_layer = @min(v.uav_desc.u1, tex_layers - 1);
-                    const rem = tex_layers - out.base_layer;
-                    out.layer_count = if (v.uav_desc.u2 == 0 or v.uav_desc.u2 == 0xFFFF_FFFF) rem else @max(@min(v.uav_desc.u2, rem), 1);
-                } else {
-                    out.view_type = 1;
-                    out.base_layer = 0;
-                    out.layer_count = 1;
-                }
-            },
-            .dsv => {
-                view_dxgi = v.dsv_desc.Format;
-                const dim = v.dsv_desc.ViewDimension;
-                out.base_mip = @min(v.dsv_desc.u0, tex_mips - 1);
-                out.level_count = 1;
-                if (dim == 2 or dim == 4) { // TEXTURE1DARRAY / TEXTURE2DARRAY
-                    out.base_layer = @min(v.dsv_desc.u1, tex_layers - 1);
-                    const rem = tex_layers - out.base_layer;
-                    out.layer_count = if (v.dsv_desc.u2 == 0 or v.dsv_desc.u2 == 0xFFFF_FFFF) rem else @max(@min(v.dsv_desc.u2, rem), 1);
-                    out.view_type = if (out.layer_count > 1 or out.base_layer > 0) 5 else 1;
-                } else if (dim == 6) { // TEXTURE2DMSARRAY
-                    out.base_mip = 0;
-                    out.base_layer = @min(v.dsv_desc.u0, tex_layers - 1);
-                    const rem = tex_layers - out.base_layer;
-                    out.layer_count = if (v.dsv_desc.u1 == 0 or v.dsv_desc.u1 == 0xFFFF_FFFF) rem else @max(@min(v.dsv_desc.u1, rem), 1);
-                    out.view_type = if (out.layer_count > 1 or out.base_layer > 0) 5 else 1;
-                } else {
-                    out.view_type = 1;
-                    out.base_layer = 0;
-                    out.layer_count = 1;
-                }
-                out.format = base_fmt;
-                out.aspect_mask = if (tex.has_stencil) (vk.ImageAspectFlags.DEPTH | vk.ImageAspectFlags.STENCIL) else vk.ImageAspectFlags.DEPTH;
-                return out;
-            },
-        }
-
-        const desired_raw = dxgi.toVkFormat(view_dxgi);
-        out.format = if (desired_raw == .undefined) base_fmt else desired_raw;
-        out.aspect_mask = vk.ImageAspectFlags.COLOR;
-        out.is_a8 = (view_dxgi == .A8_UNORM or tex.desc.Format == .A8_UNORM);
-        return out;
+        const kind_id: u32 = switch (v.kind) {
+            .srv => 0,
+            .rtv => 1,
+            .dsv => 2,
+            .uav => 3,
+        };
+        const view_dxgi: dxgi.DXGI_FORMAT = switch (v.kind) {
+            .srv => v.srv_desc.Format,
+            .rtv => v.rtv_desc.Format,
+            .dsv => v.dsv_desc.Format,
+            .uav => v.uav_desc.Format,
+        };
+        const view_dim: u32 = switch (v.kind) {
+            .srv => v.srv_desc.ViewDimension,
+            .rtv => v.rtv_desc.ViewDimension,
+            .dsv => v.dsv_desc.ViewDimension,
+            .uav => v.uav_desc.ViewDimension,
+        };
+        const d_u0: u32 = switch (v.kind) {
+            .srv => v.srv_desc.u0,
+            .rtv => v.rtv_desc.u0,
+            .dsv => v.dsv_desc.u0,
+            .uav => v.uav_desc.u0,
+        };
+        const d_u1: u32 = switch (v.kind) {
+            .srv => v.srv_desc.u1,
+            .rtv => v.rtv_desc.u1,
+            .dsv => v.dsv_desc.u1,
+            .uav => v.uav_desc.u1,
+        };
+        const d_u2: u32 = switch (v.kind) {
+            .srv => v.srv_desc.u2,
+            .rtv => v.rtv_desc.u2,
+            .dsv => v.dsv_desc.u2,
+            .uav => v.uav_desc.u2,
+        };
+        const d_u3: u32 = switch (v.kind) {
+            .srv => v.srv_desc.u3,
+            else => 0,
+        };
+        const r = view_h.view_core_h__d3d11_resolve_tex2d_view(.{
+            .kind = kind_id,
+            .view_dim = view_dim,
+            .view_dxgi_fmt = @intFromEnum(view_dxgi),
+            .view_vk_fmt = @intFromEnum(dxgi.toVkFormat(view_dxgi)),
+            .u0 = d_u0,
+            .u1 = d_u1,
+            .u2 = d_u2,
+            .u3 = d_u3,
+            .tex_mips = tex.vk_mip_levels,
+            .tex_layers = tex.vk_array_layers,
+            .tex_misc_flags = tex.desc.MiscFlags,
+            .tex_width = tex.desc.Width,
+            .tex_height = tex.desc.Height,
+            .tex_dxgi_fmt = @intFromEnum(tex.desc.Format),
+            .base_vk_fmt = @intFromEnum(base_fmt),
+            .tex_has_stencil = tex.has_stencil,
+            .allow_cube_array = allow_cube_array,
+            .tex_min_lod = tex.min_lod,
+        });
+        return .{
+            .view_type = r.view_type,
+            .base_mip = r.base_mip,
+            .level_count = r.level_count,
+            .base_layer = r.base_layer,
+            .layer_count = r.layer_count,
+            .aspect_mask = r.aspect_mask,
+            .format = @enumFromInt(r.format),
+            .is_a8 = r.is_a8,
+            .min_lod_clamp = r.min_lod_clamp,
+        };
     }
 
     fn ensureViewImageView(
@@ -3015,10 +2937,8 @@ pub const GpuDevice = struct {
         }
 
         const create_iv = self.loader.vkCreateImageView orelse return .{ .view = tex.vk_view, .fmt = base_fmt, .base_mip = params.base_mip, .layer_count = params.layer_count, .view_type = 1 };
-        const comps: vk.ComponentMapping = if (params.is_a8)
-            .{ .r = 1, .g = 1, .b = 1, .a = 3 }
-        else
-            .{};
+        const sw = view_h.view_core_h__d3d11_resolve_view_swizzle(@intFromEnum(v.kind), params.is_a8, params.aspect_mask);
+        const comps = vk.ComponentMapping{ .r = sw.r, .g = sw.g, .b = sw.b, .a = sw.a };
         // Strip VK_IMAGE_USAGE_STORAGE_BIT for sRGB views on STORAGE-capable images
         // (Vulkan VUID-VkImageViewCreateInfo-image-01762) so sRGB RTV/SRV creation succeeds.
         const need_usage_override = isSrgbVkFormat(params.format) and (tex.vk_usage & vk.ImageUsageFlags.STORAGE) != 0;
@@ -3133,7 +3053,8 @@ pub const GpuDevice = struct {
             return v.vk_view_alt;
         }
         const create_iv = self.loader.vkCreateImageView orelse return null;
-        const comps: vk.ComponentMapping = if (params.is_a8) .{ .r = 1, .g = 1, .b = 1, .a = 3 } else .{};
+        const sw = view_h.view_core_h__d3d11_resolve_view_swizzle(@intFromEnum(v.kind), params.is_a8, params.aspect_mask);
+        const comps = vk.ComponentMapping{ .r = sw.r, .g = sw.g, .b = sw.b, .a = sw.a };
         const need_usage_override = isSrgbVkFormat(params.format) and (tex.vk_usage & vk.ImageUsageFlags.STORAGE) != 0;
         var next_ptr: ?*const anyopaque = null;
         var view_usage_ci = vk.ImageViewUsageCreateInfo{
@@ -4037,12 +3958,14 @@ pub const GpuDevice = struct {
                                     } else if (tex.gpu_dirty and tex.has_contents) {
                                         try self.uploadTextureData(tex);
                                     }
-                                    _ = try self.frame_tracker.transitionImage(tex.vk_image, vk.ImageAspectFlags.COLOR, .{
+                                    if (try self.frame_tracker.transitionImage(tex.vk_image, vk.ImageAspectFlags.COLOR, .{
                                         .layout = .general,
                                         .stage = stage2,
                                         .access = vk.AccessFlags2.SHADER_STORAGE_READ | vk.AccessFlags2.SHADER_STORAGE_WRITE,
                                         .is_write = true,
-                                    });
+                                    })) {
+                                        self.endActiveRendering();
+                                    }
                                     tex.vk_layout = .general;
                                     tex.cpu_stale = true;
                                     tex.has_contents = true;
@@ -4081,12 +4004,14 @@ pub const GpuDevice = struct {
                                     }
                                     try self.ensurePersistentTexture3D(t3);
                                     if (t3.gpu_dirty and t3.has_contents) try self.uploadTexture3DData(t3);
-                                    _ = try self.frame_tracker.transitionImage(t3.vk_image, vk.ImageAspectFlags.COLOR, .{
+                                    if (try self.frame_tracker.transitionImage(t3.vk_image, vk.ImageAspectFlags.COLOR, .{
                                         .layout = .general,
                                         .stage = stage2,
                                         .access = vk.AccessFlags2.SHADER_STORAGE_READ | vk.AccessFlags2.SHADER_STORAGE_WRITE,
                                         .is_write = true,
-                                    });
+                                    })) {
+                                        self.endActiveRendering();
+                                    }
                                     t3.vk_layout = .general;
                                     t3.cpu_stale = true;
                                     t3.has_contents = true;
@@ -6236,13 +6161,13 @@ pub const GpuDevice = struct {
     };
 
     inline fn decodePixelRgb8(data: []const u8, off: usize, fmt_class: PixelFormatClass) [3]u8 {
-        const fc: state_h.E_main__PixelFormatClass = @enumFromInt(@intFromEnum(fmt_class));
-        const rgb = state_h.F_decode_pixel_rgb8(@constCast(data.ptr), off, fc);
+        const fc: state_h.E_main__PixelFormatClass = @intFromEnum(fmt_class);
+        const rgb = state_h.state_core_h__decode_pixel_rgb8(@constCast(data.ptr), off, fc);
         return .{ rgb.r, rgb.g, rgb.b };
     }
 
     pub fn classifyBackbufferFormat(fmt: dxgi.DXGI_FORMAT) PixelFormatClass {
-        return @enumFromInt(@intFromEnum(state_h.F_classify_backbuffer_format(@intFromEnum(fmt))));
+        return @enumFromInt(state_h.state_core_h__classify_backbuffer_format(@intFromEnum(fmt)));
     }
 
     /// Computes luminance, non-black coverage, and quantized RGB bucket diversity from an RGBA8/BGRA8/R10G10B10A2 buffer via native H.
@@ -6254,8 +6179,8 @@ pub const GpuDevice = struct {
         fmt_class: PixelFormatClass,
     ) BackbufferProbeStats {
         const ptr: [*c]u8 = if (data.len > 0) @constCast(data.ptr) else null;
-        const fc: state_h.E_main__PixelFormatClass = @enumFromInt(@intFromEnum(fmt_class));
-        const r = state_h.F_analyze_backbuffer_pixels(ptr, data.len, width, height, row_pitch, fc);
+        const fc: state_h.E_main__PixelFormatClass = @intFromEnum(fmt_class);
+        const r = state_h.state_core_h__analyze_backbuffer_pixels(ptr, data.len, width, height, row_pitch, fc);
         return .{
             .width = r.width,
             .height = r.height,
@@ -7547,7 +7472,8 @@ pub const GpuDevice = struct {
                         q.occ_started = true;
                         _ = q.refs.addRef();
                         slot.occ_owners.?[q_idx] = q;
-                        begin_q(self.frame_cmd, slot.occ_pool, q_idx, 0);
+                        const q_flags: u32 = view_h.view_core_h__d3d11_occlusion_query_begin_flags(q.desc.Query, self.features.occlusion_query_precise);
+                        begin_q(self.frame_cmd, slot.occ_pool, q_idx, q_flags);
                     }
                 } else {
                     q.occ_overflow = true;

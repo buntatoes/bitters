@@ -1,0 +1,421 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright (c) 2026 buntatoes
+#
+# Direct3D 11 Texture2D view parameter resolver, Vulkan feature negotiation math,
+# and graphics pipeline cache key hasher in freestanding H (no GC, no libc).
+
+const vk_aspect_color: U32 = 1
+const vk_aspect_depth: U32 = 2
+const vk_aspect_stencil: U32 = 4
+
+const vk_fmt_undefined: U32 = 0
+const vk_fmt_d16_unorm: U32 = 124
+const vk_fmt_d32_sfloat: U32 = 126
+const vk_fmt_d24_unorm_s8_uint: U32 = 129
+const vk_fmt_d32_sfloat_s8_uint: U32 = 130
+
+const dxgi_x32_typeless_g8x24_uint: U32 = 22
+const dxgi_x24_typeless_g8_uint: U32 = 47
+const dxgi_a8_unorm: U32 = 65
+
+# ViewKind: 0 = srv, 1 = rtv, 2 = dsv, 3 = uav
+@[repr(C)]
+struct ViewResolveInput
+  kind: U32
+  view_dim: U32
+  view_dxgi_fmt: U32
+  view_vk_fmt: U32
+  u0: U32
+  u1: U32
+  u2: U32
+  u3: U32
+  tex_mips: U32
+  tex_layers: U32
+  tex_misc_flags: U32
+  tex_width: U32
+  tex_height: U32
+  tex_dxgi_fmt: U32
+  base_vk_fmt: U32
+  tex_has_stencil: Bool
+  allow_cube_array: Bool
+  tex_min_lod: F32
+end
+
+@[repr(C)]
+struct ViewResolveOutput
+  view_type: U32
+  base_mip: U32
+  level_count: U32
+  base_layer: U32
+  layer_count: U32
+  aspect_mask: U32
+  format: U32
+  is_a8: Bool
+  min_lod_clamp: F32
+end
+
+def min_u32(a: U32, b: U32) -> U32
+  if a < b
+    return a
+  end
+  return b
+end
+
+def max_u32(a: U32, b: U32) -> U32
+  if a > b
+    return a
+  end
+  return b
+end
+
+def max_u64(a: U64, b: U64) -> U64
+  if a > b
+    return a
+  end
+  return b
+end
+
+def sat_mul_u32(a: U32, b: U32) -> U32
+  prod: U64 = a.to_u64 * b.to_u64
+  if prod > 0xFFFFFFFF.to_u64
+    return 0xFFFFFFFF
+  end
+  return prod.to_u32
+end
+
+def is_vk_depth_fmt(f: U32) -> Bool
+  return f == vk_fmt_d32_sfloat or f == vk_fmt_d32_sfloat_s8_uint or f == vk_fmt_d24_unorm_s8_uint or f == vk_fmt_d16_unorm
+end
+
+def d3d11_resolve_tex2d_view(inp: ViewResolveInput) -> ViewResolveOutput
+  tex_mips: U32 = max_u32(inp.tex_mips, 1)
+  tex_layers: U32 = max_u32(inp.tex_layers, 1)
+  is_cube_img: Bool = (inp.tex_misc_flags & 0x4) != 0 and tex_layers >= 6 and inp.tex_width == inp.tex_height
+  is_depth_tex: Bool = is_vk_depth_fmt(inp.base_vk_fmt)
+
+  view_type: U32 = 1
+  base_mip: U32 = 0
+  level_count: U32 = 1
+  base_layer: U32 = 0
+  layer_count: U32 = 1
+  aspect_mask: U32 = vk_aspect_color
+  out_fmt: U32 = inp.base_vk_fmt
+  is_a8: Bool = false
+  min_lod_clamp: F32 = 0.0.to_f32
+
+  if inp.kind == 0
+    # SRV
+    req_base: U32 = min_u32(inp.u0, tex_mips - 1)
+    rem_mips: U32 = tex_mips - req_base
+    req_levels: U32 = rem_mips
+    if inp.u1 != 0 and inp.u1 != 0xFFFFFFFF
+      req_levels = min_u32(inp.u1, rem_mips)
+    end
+    base_mip = req_base
+    level_count = max_u32(req_levels, 1)
+    if inp.tex_min_lod > 0.0.to_f32 and level_count > 1
+      max_rel: F32 = (level_count - 1).to_f32
+      rel: F32 = inp.tex_min_lod - base_mip.to_f32
+      if rel < 0.0.to_f32
+        rel = 0.0.to_f32
+      end
+      if rel > max_rel
+        rel = max_rel
+      end
+      min_lod_clamp = rel
+    end
+
+    if inp.view_dim == 0
+      if is_cube_img and tex_layers > 6 and inp.allow_cube_array
+        view_type = 6
+        base_layer = 0
+        layer_count = (tex_layers / 6) * 6
+      elsif is_cube_img
+        view_type = 3
+        base_layer = 0
+        layer_count = 6
+      elsif tex_layers > 1
+        view_type = 5
+        base_layer = 0
+        layer_count = tex_layers
+      else
+        view_type = 1
+        base_layer = 0
+        layer_count = 1
+      end
+    elsif inp.view_dim == 3 or inp.view_dim == 5
+      view_type = 5
+      base_layer = min_u32(inp.u2, tex_layers - 1)
+      rem: U32 = tex_layers - base_layer
+      if inp.u3 == 0 or inp.u3 == 0xFFFFFFFF
+        layer_count = rem
+      else
+        layer_count = max_u32(min_u32(inp.u3, rem), 1)
+      end
+    elsif inp.view_dim == 7
+      view_type = 5
+      base_mip = 0
+      level_count = 1
+      base_layer = min_u32(inp.u0, tex_layers - 1)
+      rem: U32 = tex_layers - base_layer
+      if inp.u1 == 0 or inp.u1 == 0xFFFFFFFF
+        layer_count = rem
+      else
+        layer_count = max_u32(min_u32(inp.u1, rem), 1)
+      end
+    elsif inp.view_dim == 9
+      if is_cube_img
+        view_type = 3
+        base_layer = 0
+        layer_count = 6
+      else
+        view_type = 1
+        base_layer = 0
+        layer_count = 1
+      end
+    elsif inp.view_dim == 10
+      if is_cube_img and inp.allow_cube_array
+        view_type = 6
+        base_layer = min_u32(inp.u2, tex_layers - 6)
+        rem: U32 = tex_layers - base_layer
+        max_faces: U32 = (rem / 6) * 6
+        req_faces: U32 = max_faces
+        if inp.u3 != 0 and inp.u3 != 0xFFFFFFFF
+          req_faces = min_u32(sat_mul_u32(inp.u3, 6), max_faces)
+        end
+        layer_count = max_u32(req_faces, 6)
+      elsif is_cube_img
+        view_type = 3
+        base_layer = 0
+        layer_count = 6
+      else
+        view_type = 1
+        base_layer = 0
+        layer_count = 1
+      end
+    else
+      view_type = 1
+      base_layer = 0
+      layer_count = 1
+    end
+
+    if is_depth_tex
+      out_fmt = inp.base_vk_fmt
+      if inp.view_dxgi_fmt == dxgi_x24_typeless_g8_uint or inp.view_dxgi_fmt == dxgi_x32_typeless_g8x24_uint
+        aspect_mask = vk_aspect_stencil
+      else
+        aspect_mask = vk_aspect_depth
+      end
+      return ViewResolveOutput.new(view_type, base_mip, level_count, base_layer, layer_count, aspect_mask, out_fmt, false, min_lod_clamp)
+    end
+  elsif inp.kind == 1
+    # RTV
+    base_mip = min_u32(inp.u0, tex_mips - 1)
+    level_count = 1
+    if inp.view_dim == 3 or inp.view_dim == 5
+      base_layer = min_u32(inp.u1, tex_layers - 1)
+      rem: U32 = tex_layers - base_layer
+      if inp.u2 == 0 or inp.u2 == 0xFFFFFFFF
+        layer_count = rem
+      else
+        layer_count = max_u32(min_u32(inp.u2, rem), 1)
+      end
+      if layer_count > 1 or base_layer > 0
+        view_type = 5
+      else
+        view_type = 1
+      end
+    elsif inp.view_dim == 7
+      base_mip = 0
+      base_layer = min_u32(inp.u0, tex_layers - 1)
+      rem: U32 = tex_layers - base_layer
+      if inp.u1 == 0 or inp.u1 == 0xFFFFFFFF
+        layer_count = rem
+      else
+        layer_count = max_u32(min_u32(inp.u1, rem), 1)
+      end
+      if layer_count > 1 or base_layer > 0
+        view_type = 5
+      else
+        view_type = 1
+      end
+    else
+      view_type = 1
+      base_layer = 0
+      layer_count = 1
+    end
+  elsif inp.kind == 3
+    # UAV
+    base_mip = min_u32(inp.u0, tex_mips - 1)
+    level_count = 1
+    if inp.view_dim == 3 or inp.view_dim == 5
+      view_type = 5
+      base_layer = min_u32(inp.u1, tex_layers - 1)
+      rem: U32 = tex_layers - base_layer
+      if inp.u2 == 0 or inp.u2 == 0xFFFFFFFF
+        layer_count = rem
+      else
+        layer_count = max_u32(min_u32(inp.u2, rem), 1)
+      end
+    else
+      view_type = 1
+      base_layer = 0
+      layer_count = 1
+    end
+  else
+    # DSV (kind == 2)
+    base_mip = min_u32(inp.u0, tex_mips - 1)
+    level_count = 1
+    if inp.view_dim == 2 or inp.view_dim == 4
+      base_layer = min_u32(inp.u1, tex_layers - 1)
+      rem: U32 = tex_layers - base_layer
+      if inp.u2 == 0 or inp.u2 == 0xFFFFFFFF
+        layer_count = rem
+      else
+        layer_count = max_u32(min_u32(inp.u2, rem), 1)
+      end
+      if layer_count > 1 or base_layer > 0
+        view_type = 5
+      else
+        view_type = 1
+      end
+    elsif inp.view_dim == 6
+      base_mip = 0
+      base_layer = min_u32(inp.u0, tex_layers - 1)
+      rem: U32 = tex_layers - base_layer
+      if inp.u1 == 0 or inp.u1 == 0xFFFFFFFF
+        layer_count = rem
+      else
+        layer_count = max_u32(min_u32(inp.u1, rem), 1)
+      end
+      if layer_count > 1 or base_layer > 0
+        view_type = 5
+      else
+        view_type = 1
+      end
+    else
+      view_type = 1
+      base_layer = 0
+      layer_count = 1
+    end
+    out_fmt = inp.base_vk_fmt
+    if inp.tex_has_stencil
+      aspect_mask = vk_aspect_depth | vk_aspect_stencil
+    else
+      aspect_mask = vk_aspect_depth
+    end
+    return ViewResolveOutput.new(view_type, base_mip, level_count, base_layer, layer_count, aspect_mask, out_fmt, false, 0.0.to_f32)
+  end
+
+  if inp.view_vk_fmt != vk_fmt_undefined
+    out_fmt = inp.view_vk_fmt
+  else
+    out_fmt = inp.base_vk_fmt
+  end
+  aspect_mask = vk_aspect_color
+  is_a8 = inp.view_dxgi_fmt == dxgi_a8_unorm or inp.tex_dxgi_fmt == dxgi_a8_unorm
+  return ViewResolveOutput.new(view_type, base_mip, level_count, base_layer, layer_count, aspect_mask, out_fmt, is_a8, min_lod_clamp)
+end
+
+@[repr(C)]
+struct FeatureLimitsResolved
+  max_sampler_anisotropy: F32
+  dynamic_ring_align: U64
+  buffer_image_granularity: U64
+  non_coherent_atom_size: U64
+end
+
+def d3d11_resolve_feature_limits(sampler_anisotropy: Bool, max_aniso: F32, min_ubo_align: U64, min_ssbo_align: U64, opt_copy_align: U64, buf_img_gran: U64, non_coh_atom: U64, base_ring_align: U64) -> FeatureLimitsResolved
+  eff_aniso: F32 = 1.0.to_f32
+  if sampler_anisotropy and max_aniso >= 1.0.to_f32
+    eff_aniso = max_aniso
+  end
+  ubo_a: U64 = max_u64(min_ubo_align, 1)
+  ssbo_a: U64 = max_u64(min_ssbo_align, 1)
+  copy_a: U64 = max_u64(opt_copy_align, 1)
+  ring_a: U64 = max_u64(base_ring_align, max_u64(ubo_a, max_u64(ssbo_a, copy_a)))
+  return FeatureLimitsResolved.new(
+    eff_aniso,
+    ring_a,
+    max_u64(buf_img_gran, 1),
+    max_u64(non_coh_atom, 1),
+  )
+end
+
+def mix_hash(h: U64, v: U64) -> U64
+  x: U64 = (h ^ v) * 0x9E3779B97F4A7C15
+  return x ^ (x >> 32)
+end
+
+def d3d11_compute_pipeline_key(vs_key: U64, gs_key: U64, ps_key: U64, il_hash: U64, rast_hash: U64, ds_hash: U64, blend_hash: U64, topology: U32, rt_fmts: Ptr[U32], rt_count: Usize, depth_fmt: U32, has_stencil: Bool, cb_mask: U32, srv_mask: U32, ssbo_mask: U32, samp_mask: U32, has_static_stencil: Bool, static_stencil_ref: U32, uav_mask: U32, vb_slot_strides: Ptr[U64], vb_elem_count: Usize) -> U64
+  h: U64 = 0xCBF29CE484222325
+  h = mix_hash(h, vs_key)
+  h = mix_hash(h, gs_key)
+  h = mix_hash(h, ps_key)
+  h = mix_hash(h, il_hash)
+  h = mix_hash(h, rast_hash)
+  h = mix_hash(h, ds_hash)
+  h = mix_hash(h, blend_hash)
+  h = mix_hash(h, topology.to_u64)
+  h = mix_hash(h, rt_count.to_u64)
+  i: Usize = 0
+  while i < rt_count
+    h = mix_hash(h, rt_fmts[i].to_u64)
+    i = i + 1
+  end
+  h = mix_hash(h, depth_fmt.to_u64)
+  st_bit: U64 = 0
+  if has_stencil
+    st_bit = 1
+  end
+  h = mix_hash(h, st_bit)
+  h = mix_hash(h, cb_mask.to_u64)
+  h = mix_hash(h, (srv_mask.to_u64 << 32) | samp_mask.to_u64)
+  h = mix_hash(h, (ssbo_mask.to_u64 << 32) | uav_mask.to_u64)
+  if has_static_stencil
+    h = mix_hash(h, static_stencil_ref.to_u64)
+  end
+  j: Usize = 0
+  while j < vb_elem_count
+    h = mix_hash(h, vb_slot_strides[j])
+    j = j + 1
+  end
+  return h
+end
+
+# VkComponentSwizzle values: 0=IDENTITY, 1=ZERO, 2=ONE, 3=R, 4=G, 5=B, 6=A.
+@[repr(C)]
+struct ViewComponentSwizzle
+  r: U32
+  g: U32
+  b: U32
+  a: U32
+end
+
+# Resolves VkComponentMapping for D3D11 views:
+# - A8_UNORM SRVs map R -> A (0, 0, 0, R)
+# - Stencil SRVs (X24_TYPELESS_G8_UINT / X32_TYPELESS_G8X24_UINT) map R -> G (0, R, 0, 0)
+def d3d11_resolve_view_swizzle(kind: U32, is_a8: Bool, aspect_mask: U32) -> ViewComponentSwizzle
+  if is_a8
+    return ViewComponentSwizzle.new(1, 1, 1, 3)
+  end
+  if kind == 0 and aspect_mask == vk_aspect_stencil
+    return ViewComponentSwizzle.new(1, 3, 1, 1)
+  end
+  return ViewComponentSwizzle.new(0, 0, 0, 0)
+end
+
+# Returns VkQueryControlFlags for vkCmdBeginQuery (VK_QUERY_CONTROL_PRECISE_BIT = 0x1
+# for D3D11_QUERY_OCCLUSION when occlusionQueryPrecise is enabled).
+def d3d11_occlusion_query_begin_flags(query_type: U32, precise_supported: Bool) -> U32
+  if query_type == 1 and precise_supported
+    return 1
+  end
+  return 0
+end
+
+# Returns true when ID3D11DeviceContext::Flush should kick an asynchronous submission
+# for recorded occlusion query batches without interrupting an open query.
+def d3d11_should_flush_occlusion_batch(frame_active: Bool, has_active_query: Bool, occ_used: U32) -> Bool
+  return frame_active and !has_active_query and occ_used > 0
+end

@@ -60,6 +60,14 @@ const h_modules = [_]HModuleSpec{
     .{ .import_name = "swapchain_core_h", .src_path = "src/dxgi/swapchain_core.hln" },
     .{ .import_name = "d3d9_core_h", .src_path = "src/d3d9/d3d9_core.hln" },
     .{ .import_name = "dxbc_token_h", .src_path = "src/shader/dxbc_token.hln" },
+    .{ .import_name = "dxil_core_h", .src_path = "src/shader/dxil_core.hln" },
+    .{ .import_name = "d3d12_core_h", .src_path = "src/d3d12/d3d12_core.hln" },
+    .{ .import_name = "view_core_h", .src_path = "src/d3d11/view_core.hln" },
+    .{ .import_name = "adapter_core_h", .src_path = "src/dxgi/adapter_core.hln" },
+    .{ .import_name = "spirv_core_h", .src_path = "src/shader/spirv_core.hln" },
+    .{ .import_name = "d3d10_core_h", .src_path = "src/d3d10/d3d10_core.hln" },
+    .{ .import_name = "resources_core_h", .src_path = "src/d3d11/resources_core.hln" },
+    .{ .import_name = "ir_core_h", .src_path = "src/shader/ir_core.hln" },
 };
 
 pub fn build(b: *std.Build) void {
@@ -75,16 +83,11 @@ pub fn build(b: *std.Build) void {
     const with_pe_dlls = b.option(bool, "pe-dlls", "Build multi-arch Windows PE DLLs (default: true)") orelse true;
     const pe_archs = b.option([]const u8, "pe-archs", "Comma-separated Windows PE architectures: x86_64,i386,aarch64 (default: all)") orelse "all";
 
-    // Emit zero-std Zig modules on the fly from H (.hln) sources via `hlc --no-gc --freestanding --emit-zig`.
-    var emitted_h_paths: [h_modules.len]std.Build.LazyPath = undefined;
+    // Compile H (.hln) core modules directly to native LLVM object files (.o / .obj)
+    // alongside standard C11 headers (`--emit-c-header`) imported via translate-c.
     var host_h_mods: [h_modules.len]*std.Build.Module = undefined;
     for (h_modules, 0..) |spec, idx| {
-        emitted_h_paths[idx] = emitHZigFile(b, spec.import_name, spec.src_path);
-        host_h_mods[idx] = b.createModule(.{
-            .root_source_file = emitted_h_paths[idx],
-            .target = target,
-            .optimize = optimize,
-        });
+        host_h_mods[idx] = compileNativeHModule(b, spec.import_name, spec.src_path, target, optimize);
     }
 
     // Host core static library & unit tests.
@@ -173,13 +176,8 @@ pub fn build(b: *std.Build) void {
                 .optimize = optimize,
                 .link_libc = false,
             });
-            for (h_modules, 0..) |spec, idx| {
-                const win_h_mod = b.createModule(.{
-                    .root_source_file = emitted_h_paths[idx],
-                    .target = win_target,
-                    .optimize = optimize,
-                    .link_libc = false,
-                });
+            for (h_modules) |spec| {
+                const win_h_mod = compileNativeHModule(b, spec.import_name, spec.src_path, win_target, optimize);
                 core_mod.addImport(spec.import_name, win_h_mod);
             }
 
@@ -213,9 +211,55 @@ pub fn build(b: *std.Build) void {
     }
 }
 
-fn emitHZigFile(b: *std.Build, name: []const u8, h_src: []const u8) std.Build.LazyPath {
-    const cmd = b.addSystemCommand(&.{ "hlc", "--no-gc", "--freestanding", "--emit-zig" });
+fn hlcTargetTriple(t: std.Target) ?[]const u8 {
+    if (t.os.tag == .windows) {
+        return switch (t.cpu.arch) {
+            .x86_64 => "x86_64-w64-windows-gnu",
+            .x86 => "i686-w64-windows-gnu",
+            .aarch64 => "aarch64-w64-windows-gnu",
+            else => null,
+        };
+    }
+    return null;
+}
+
+fn compileNativeHModule(
+    b: *std.Build,
+    name: []const u8,
+    h_src: []const u8,
+    target: std.Build.ResolvedTarget,
+    optimize: std.builtin.OptimizeMode,
+) *std.Build.Module {
+    const cmd = b.addSystemCommand(&.{ "hlc", "-c", "--no-gc", "--freestanding" });
+    switch (optimize) {
+        .Debug => cmd.addArg("-O0"),
+        .ReleaseSafe, .ReleaseSmall => cmd.addArg("-O2"),
+        .ReleaseFast => cmd.addArg("-O3"),
+    }
+    if (hlcTargetTriple(target.result)) |triple| {
+        cmd.addArgs(&.{ "--target", triple });
+    }
+    if (target.result.cpu.arch == .x86_64) {
+        cmd.addArgs(&.{ "--cpu", "x86-64-v2" });
+    }
+    if (target.result.os.tag != .windows) {
+        cmd.addArg("--pic");
+    }
+    cmd.addArgs(&.{ "--symbol-prefix", b.fmt("{s}__", .{name}) });
+    cmd.addArg("--emit-c-header");
+    const hdr_h = cmd.addOutputFileArg(b.fmt("{s}.h", .{name}));
     cmd.addFileArg(b.path(h_src));
     cmd.addArg("-o");
-    return cmd.addOutputFileArg(b.fmt("{s}.zig", .{name}));
+    const obj_ext = if (target.result.os.tag == .windows) "obj" else "o";
+    const obj_file = cmd.addOutputFileArg(b.fmt("{s}.{s}", .{ name, obj_ext }));
+
+    const tc = b.addTranslateC(.{
+        .root_source_file = hdr_h,
+        .target = target,
+        .optimize = optimize,
+        .link_libc = false,
+    });
+    const mod = tc.createModule();
+    mod.addObjectFile(obj_file);
+    return mod;
 }

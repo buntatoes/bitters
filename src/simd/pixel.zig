@@ -78,7 +78,7 @@ fn swizzleBgraRgbaAvx2Chunks(dst: [*]u8, src: [*]const u8, chunk_count: usize, f
 pub fn swizzleBgraRgbaPortable(dst: []u8, src: []const u8) void {
     std.debug.assert(dst.len >= src.len);
     if (src.len < 4) return;
-    simd_h.F_swizzle_bgra_rgba_bytes(dst.ptr, @constCast(src.ptr), src.len);
+    simd_h.simd_core_h__swizzle_bgra_rgba_bytes(dst.ptr, @constCast(src.ptr), src.len);
 }
 
 /// Swizzles BGRA8 <-> RGBA8 pixels (4 bytes per pixel), dispatching to a runtime-verified
@@ -106,7 +106,7 @@ pub fn swizzleBgraRgba(dst: []u8, src: []const u8) void {
 pub fn swizzleBgrxToRgbaOpaquePortable(dst: []u8, src: []const u8) void {
     std.debug.assert(dst.len >= src.len);
     if (src.len < 4) return;
-    simd_h.F_swizzle_bgrx_to_rgba_opaque_bytes(dst.ptr, @constCast(src.ptr), src.len);
+    simd_h.simd_core_h__swizzle_bgrx_to_rgba_opaque_bytes(dst.ptr, @constCast(src.ptr), src.len);
 }
 
 /// Converts BGRX8 -> RGBA8 while forcing the alpha channel to 0xFF, with runtime AVX2 dispatch.
@@ -133,21 +133,21 @@ pub fn expandBgr24ToRgba32(dst: []u8, src: []const u8) void {
     const count = src.len / 3;
     std.debug.assert(dst.len >= count * 4);
     if (count == 0) return;
-    simd_h.F_expand_bgr24_to_rgba32_bytes(dst.ptr, @constCast(src.ptr), src.len);
+    simd_h.simd_core_h__expand_bgr24_to_rgba32_bytes(dst.ptr, @constCast(src.ptr), src.len);
 }
 
 /// Expands 16-bit R5G6B5 pixels into 32-bit R8G8B8A8 via native H.
 pub fn expandRgb565ToRgba32(dst: []u8, src: []const u16) void {
     std.debug.assert(dst.len >= src.len * 4);
     if (src.len == 0) return;
-    simd_h.F_expand_rgb565_to_rgba32_u16(dst.ptr, @constCast(src.ptr), src.len);
+    simd_h.simd_core_h__expand_rgb565_to_rgba32_u16(dst.ptr, @constCast(src.ptr), src.len);
 }
 
 /// Expands 16-bit A1R5G5B5 pixels into 32-bit R8G8B8A8 via native H.
 pub fn expandArgb1555ToRgba32(dst: []u8, src: []const u16) void {
     std.debug.assert(dst.len >= src.len * 4);
     if (src.len == 0) return;
-    simd_h.F_expand_argb1555_to_rgba32_u16(dst.ptr, @constCast(src.ptr), src.len);
+    simd_h.simd_core_h__expand_argb1555_to_rgba32_u16(dst.ptr, @constCast(src.ptr), src.len);
 }
 
 /// 2x2 box-filter mipmap downsampler for RGBA8 images via native H.
@@ -162,7 +162,7 @@ pub fn downsampleBox2x2Rgba8(
     std.debug.assert(src.len >= src_width * src_height * 4);
     std.debug.assert(dst.len >= dst_w * dst_h * 4);
     if (src_width == 0 or src_height == 0) return;
-    simd_h.F_downsample_box_2x2_rgba8_bytes(dst.ptr, @constCast(src.ptr), src_width, src_height);
+    simd_h.simd_core_h__downsample_box_2x2_rgba8_bytes(dst.ptr, @constCast(src.ptr), src_width, src_height);
 }
 
 test "SIMD pixel swizzle BGRA <-> RGBA matches scalar reference on odd counts" {

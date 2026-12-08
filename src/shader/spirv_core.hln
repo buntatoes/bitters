@@ -1,0 +1,231 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright (c) 2026 buntatoes
+#
+# Khronos SPIR-V 1.6 instruction word header encoding, string literal packing,
+# and stage/execution-model helpers in freestanding H (no GC, no libc).
+
+const spv_exec_vertex: U32 = 0
+const spv_exec_geometry: U32 = 3
+const spv_exec_fragment: U32 = 4
+const spv_exec_gl_compute: U32 = 5
+
+def spv_encode_op_word(word_count: U32, opcode: U16) -> U32
+  return (word_count << 16) | opcode.to_u32
+end
+
+def spv_string_word_count(str_len: Usize) -> Usize
+  return (str_len + 4) / 4
+end
+
+def spv_encode_string_words(src: Ptr[U8], str_len: Usize, out_words: Ptr[U32]) -> Usize
+  words: Usize = spv_string_word_count(str_len)
+  w_idx: Usize = 0
+  while w_idx < words
+    word: U32 = 0
+    b: Usize = 0
+    while b < 4.to_usize
+      pos: Usize = w_idx * 4 + b
+      ch: U32 = 0
+      if pos < str_len
+        ch = src[pos].to_u32
+      end
+      word = word | (ch << (b * 8).to_u32)
+      b = b + 1
+    end
+    out_words[w_idx] = word
+    w_idx = w_idx + 1
+  end
+  return words
+end
+
+# Maps IR ShaderStage (0=vertex, 1=pixel/fragment, 2=geometry, 3=compute) to SPIR-V ExecutionModel.
+def spv_stage_to_exec_model(stage: U32) -> U32
+  if stage == 0
+    return spv_exec_vertex
+  elsif stage == 2
+    return spv_exec_geometry
+  elsif stage == 3
+    return spv_exec_gl_compute
+  end
+  return spv_exec_fragment
+end
+
+const spv_magic: U32 = 0x07230203
+const spv_op_capability: U32 = 17
+const spv_cap_demote_to_helper: U32 = 5379
+
+# Scans the leading OpCapability section of a SPIR-V word stream for DemoteToHelperInvocation.
+def spv_uses_demote_capability(words: Ptr[U32], word_count: Usize) -> Bool
+  if word_count < 5
+    return false
+  end
+  if words[0] != spv_magic
+    return false
+  end
+  i: Usize = 5
+  while i < word_count
+    w: U32 = words[i]
+    wc: Usize = (w >> 16).to_usize
+    op: U32 = w & 0xFFFF
+    if wc == 0 or i + wc > word_count
+      return false
+    end
+    if op == spv_op_capability and wc >= 2
+      if words[i + 1] == spv_cap_demote_to_helper
+        return true
+      end
+    elsif op != spv_op_capability
+      return false
+    end
+    i = i + wc
+  end
+  return false
+end
+
+@[repr(C)]
+struct SpvImageTypeSpec
+  dim: U32
+  depth: U32
+  arrayed: U32
+  ms: U32
+  sampled: U32
+  image_format: U32
+end
+
+# Maps IR DescriptorKind enum ordinal to SPIR-V OpTypeImage operands.
+# DescriptorKind: 1=img2d, 2=img3d, 3=cube, 4=img2d_array, 5=cube_array,
+# 6=uniform_texel_buf, 10=storage_img2d, 11=storage_img2d_array,
+# 12=storage_img3d, 13=storage_texel_buf.
+def spv_image_type_spec(kind: U32) -> SpvImageTypeSpec
+  if kind == 2
+    return SpvImageTypeSpec.new(2, 2, 0, 0, 1, 0)
+  elsif kind == 3
+    return SpvImageTypeSpec.new(3, 2, 0, 0, 1, 0)
+  elsif kind == 4
+    return SpvImageTypeSpec.new(1, 2, 1, 0, 1, 0)
+  elsif kind == 5
+    return SpvImageTypeSpec.new(3, 2, 1, 0, 1, 0)
+  elsif kind == 6
+    return SpvImageTypeSpec.new(5, 0, 0, 0, 1, 0)
+  elsif kind == 13
+    return SpvImageTypeSpec.new(5, 0, 0, 0, 2, 0)
+  elsif kind == 10
+    return SpvImageTypeSpec.new(1, 0, 0, 0, 2, 0)
+  elsif kind == 11
+    return SpvImageTypeSpec.new(1, 0, 1, 0, 2, 0)
+  elsif kind == 12
+    return SpvImageTypeSpec.new(2, 0, 0, 0, 2, 0)
+  end
+  return SpvImageTypeSpec.new(1, 2, 0, 0, 1, 0)
+end
+
+# Maps DXBC GS input primitive enum value to SPIR-V ExecutionMode.
+def spv_gs_input_exec_mode(gs_input_prim: U32) -> U32
+  if gs_input_prim == 1
+    return 19 # InputPoints
+  elsif gs_input_prim == 2
+    return 20 # InputLines
+  elsif gs_input_prim == 6
+    return 21 # InputLinesAdjacency
+  elsif gs_input_prim == 7
+    return 23 # InputTrianglesAdjacency
+  end
+  return 22 # Triangles
+end
+
+# Maps DXBC GS output topology enum value to SPIR-V ExecutionMode.
+def spv_gs_output_exec_mode(gs_output_topo: U32) -> U32
+  if gs_output_topo == 1
+    return 27 # OutputPoints
+  elsif gs_output_topo == 3
+    return 28 # OutputLineStrip
+  end
+  return 29 # OutputTriangleStrip
+end
+
+# Maps IR Builtin ordinal (0..15) and IR ShaderStage (0=vs, 1=gs, 2=fs, 3=cs)
+# to SPIR-V BuiltIn decoration literal, or -1 if decorated with Location instead.
+def spv_builtin_id(ir_builtin: U32, ir_stage: U32) -> I32
+  if ir_builtin == 1
+    return 0  # Position
+  elsif ir_builtin == 2
+    return 15 # FragCoord
+  elsif ir_builtin == 4
+    return 22 # FragDepth
+  elsif ir_builtin == 5
+    return 17 # FrontFacing
+  elsif ir_builtin == 6
+    return 42 # VertexIndex
+  elsif ir_builtin == 7
+    return 43 # InstanceIndex
+  elsif ir_builtin == 8
+    return 28 # GlobalInvocationId
+  elsif ir_builtin == 9
+    return 26 # WorkgroupId
+  elsif ir_builtin == 10
+    return 27 # LocalInvocationId
+  elsif ir_builtin == 11
+    return 29 # LocalInvocationIndex
+  elsif ir_builtin == 12
+    if ir_stage == 1
+      return 7 # PrimitiveId (Geometry stage)
+    end
+    return -1
+  elsif ir_builtin == 14
+    return 9  # Layer
+  elsif ir_builtin == 15
+    return 8  # InvocationId
+  end
+  return -1
+end
+
+# Returns a bitmask of SPIR-V fragment input interpolation decorations:
+# bit 0 = Flat, bit 1 = Centroid, bit 2 = NoPerspective, bit 3 = Sample.
+def spv_interp_decorations(interp_mode: U32, is_int: Bool) -> U32
+  if is_int or interp_mode == 1
+    return 1
+  end
+  if interp_mode == 3
+    return 2
+  elsif interp_mode == 4
+    return 4
+  elsif interp_mode == 5
+    return 6
+  elsif interp_mode == 6
+    return 8
+  elsif interp_mode == 7
+    return 12
+  end
+  return 0
+end
+
+# Returns the number of 32-bit words per element for a structured/typed buffer stride.
+def spv_structured_stride_words(stride_bytes: U32) -> U32
+  w: U32 = stride_bytes / 4
+  if w == 0
+    return 1
+  end
+  return w
+end
+
+# Returns the source vec4 lane (0..3) for the Nth sequential dword store (`out_offset`)
+# under `write_mask`, clamped strictly to `stride_bytes / 4` words (-1 when done).
+def spv_structured_store_lane_at(write_mask: U8, stride_bytes: U32, out_offset: U32) -> I32
+  stride_words: U32 = spv_structured_stride_words(stride_bytes)
+  if out_offset >= stride_words
+    return -1
+  end
+  seen: U32 = 0
+  lane: U32 = 0
+  while lane < 4
+    bit: U8 = 1.to_u8 << lane.to_u8
+    if (write_mask & bit) != 0.to_u8
+      if seen == out_offset
+        return lane.to_i32
+      end
+      seen = seen + 1
+    end
+    lane = lane + 1
+  end
+  return -1
+end

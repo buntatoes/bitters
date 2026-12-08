@@ -7,6 +7,7 @@ const std = @import("std");
 const vk = @import("../vk/types.zig");
 const fmt_h = @import("format_core_h");
 const sc_h = @import("swapchain_core_h");
+const adapter_h = @import("adapter_core_h");
 
 pub const LUID = extern struct {
     LowPart: u32 = 0,
@@ -188,7 +189,7 @@ pub const DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020: u32 = 12;
 
 /// Maps DXGI_COLOR_SPACE_TYPE to the corresponding Vulkan VkColorSpaceKHR via native H (`swapchain_core.hln`).
 pub fn dxgiColorSpaceToVk(cs: u32) ?vk.ColorSpaceKHR {
-    const raw = sc_h.F_dxgi_color_space_to_vk(cs);
+    const raw = sc_h.swapchain_core_h__dxgi_color_space_to_vk(cs);
     if (raw == 0xFFFF_FFFF) return null;
     return @enumFromInt(raw);
 }
@@ -293,22 +294,18 @@ pub const DXGI_PRESENT_PARAMETERS = extern struct {
 
 /// Maps DXGI_FORMAT to the corresponding Vulkan VkFormat via native H (`format_core.hln`).
 pub fn toVkFormat(fmt: DXGI_FORMAT) vk.Format {
-    return @enumFromInt(fmt_h.F_dxgi_to_vk_format(@intFromEnum(fmt)));
+    return @enumFromInt(fmt_h.format_core_h__dxgi_to_vk_format(@intFromEnum(fmt)));
 }
 
 /// Returns true when the DXGI format supports typed Unordered Access Views (D3D11_FORMAT_SUPPORT_TYPED_UNORDERED_ACCESS_VIEW).
 pub fn supportsTypedUav(fmt: DXGI_FORMAT) bool {
-    return fmt_h.F_dxgi_supports_typed_uav(@intFromEnum(fmt));
+    return fmt_h.format_core_h__dxgi_supports_typed_uav(@intFromEnum(fmt));
 }
 
-/// Copies an ASCII/UTF-8 string into a UTF-16LE fixed Windows descriptor buffer.
+/// Copies an ASCII/UTF-8 string into a UTF-16LE fixed Windows descriptor buffer via native H (`adapter_core.hln`).
 pub fn copyAsciiToUtf16(comptime N: usize, dst: *[N]u16, src: []const u8) void {
-    @memset(dst, 0);
-    const len = @min(src.len, N - 1);
-    for (0..len) |i| {
-        if (src[i] == 0) break;
-        dst[i] = src[i];
-    }
+    const src_ptr: [*c]u8 = if (src.len == 0) null else @constCast(src.ptr);
+    adapter_h.adapter_core_h__dxgi_copy_ascii_to_utf16(dst, N, src_ptr, src.len);
 }
 
 test "DXGI format mapping and UTF-16 descriptor helper" {

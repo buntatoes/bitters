@@ -1,0 +1,228 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright (c) 2026 buntatoes
+#
+# DXGI display mode enumeration, closest mode matching, adapter vendor filter,
+# and UTF-16LE descriptor string helper in freestanding H (no GC, no libc).
+
+const dxgi_fmt_unknown: U32 = 0
+const dxgi_fmt_b8g8r8a8_unorm: U32 = 87
+
+const vendor_amd: U32 = 0x1002
+const vendor_nvidia: U32 = 0x10DE
+
+# Matches DXGI_MODE_DESC ABI layout exactly (28 bytes, 7 x u32).
+@[repr(C)]
+struct DxgiModeDescRaw
+  width: U32
+  height: U32
+  refresh_num: U32
+  refresh_den: U32
+  format: U32
+  scanline_ordering: U32
+  scaling: U32
+end
+
+def std_res_w(idx: U32) -> U32
+  if idx == 0 or idx == 1
+    return 1280
+  elsif idx == 2
+    return 1600
+  elsif idx == 3 or idx == 4
+    return 1920
+  elsif idx == 5 or idx == 6 or idx == 7
+    return 2560
+  elsif idx == 8
+    return 3440
+  elsif idx == 9
+    return 3840
+  end
+  return 5120
+end
+
+def std_res_h(idx: U32) -> U32
+  if idx == 0
+    return 720
+  elsif idx == 1
+    return 800
+  elsif idx == 2
+    return 900
+  elsif idx == 3 or idx == 5
+    return 1080
+  elsif idx == 4
+    return 1200
+  elsif idx == 6 or idx == 8 or idx == 10
+    return 1440
+  elsif idx == 7
+    return 1600
+  end
+  return 2160
+end
+
+def std_hz(idx: U32) -> U32
+  if idx == 0
+    return 30
+  elsif idx == 1
+    return 60
+  elsif idx == 2
+    return 75
+  elsif idx == 3
+    return 90
+  elsif idx == 4
+    return 120
+  elsif idx == 5
+    return 144
+  elsif idx == 6
+    return 165
+  elsif idx == 7
+    return 240
+  elsif idx == 8
+    return 300
+  elsif idx == 9
+    return 360
+  end
+  return 480
+end
+
+def dxgi_generate_display_modes(host_w: U32, host_h: U32, host_hz: U32, req_fmt: U32, out_modes: Ptr[DxgiModeDescRaw], has_out: Bool, cap: U32) -> U32
+  eff_fmt: U32 = req_fmt
+  if eff_fmt == dxgi_fmt_unknown
+    eff_fmt = dxgi_fmt_b8g8r8a8_unorm
+  end
+
+  has_custom_hz: Bool = true
+  hi: U32 = 0
+  while hi < 11
+    if std_hz(hi) == host_hz
+      has_custom_hz = false
+      break
+    end
+    hi = hi + 1
+  end
+
+  has_custom_res: Bool = true
+  ri: U32 = 0
+  while ri < 12
+    if std_res_w(ri) == host_w and std_res_h(ri) == host_h
+      has_custom_res = false
+      break
+    end
+    ri = ri + 1
+  end
+
+  max_w: U32 = host_w
+  if max_w == 0
+    max_w = 1920
+  end
+  max_h: U32 = host_h
+  if max_h == 0
+    max_h = 1080
+  end
+
+  avail: U32 = 0
+  written: U32 = 0
+
+  ri = 0
+  while ri < 12
+    rw: U32 = std_res_w(ri)
+    rh: U32 = std_res_h(ri)
+    if rw <= max_w and rh <= max_h
+      hi = 0
+      while hi < 11
+        if has_out and written < cap
+          out_modes[written.to_usize] = DxgiModeDescRaw.new(rw, rh, std_hz(hi), 1, eff_fmt, 1, 0)
+          written = written + 1
+        end
+        avail = avail + 1
+        hi = hi + 1
+      end
+      if has_custom_hz
+        if has_out and written < cap
+          out_modes[written.to_usize] = DxgiModeDescRaw.new(rw, rh, host_hz, 1, eff_fmt, 1, 0)
+          written = written + 1
+        end
+        avail = avail + 1
+      end
+    end
+    ri = ri + 1
+  end
+
+  if has_custom_res
+    hi = 0
+    while hi < 11
+      if has_out and written < cap
+        out_modes[written.to_usize] = DxgiModeDescRaw.new(host_w, host_h, std_hz(hi), 1, eff_fmt, 1, 0)
+        written = written + 1
+      end
+      avail = avail + 1
+      hi = hi + 1
+    end
+    if has_custom_hz
+      if has_out and written < cap
+        out_modes[written.to_usize] = DxgiModeDescRaw.new(host_w, host_h, host_hz, 1, eff_fmt, 1, 0)
+        written = written + 1
+      end
+      avail = avail + 1
+    end
+  end
+
+  if has_out
+    return written
+  end
+  return avail
+end
+
+def dxgi_find_closest_mode(req: DxgiModeDescRaw, host_w: U32, host_h: U32, host_hz: U32) -> DxgiModeDescRaw
+  w: U32 = req.width
+  if w == 0
+    w = host_w
+  end
+  h: U32 = req.height
+  if h == 0
+    h = host_h
+  end
+  rn: U32 = req.refresh_num
+  rd: U32 = req.refresh_den
+  if rn == 0
+    rn = host_hz
+    rd = 1
+  end
+  fmt: U32 = req.format
+  if fmt == dxgi_fmt_unknown
+    fmt = dxgi_fmt_b8g8r8a8_unorm
+  end
+  return DxgiModeDescRaw.new(w, h, rn, rd, fmt, req.scanline_ordering, req.scaling)
+end
+
+def dxgi_should_hide_vendor(vendor_id: U32, hide_nvidia: Bool, hide_amd: Bool) -> Bool
+  if hide_nvidia and vendor_id == vendor_nvidia
+    return true
+  end
+  if hide_amd and vendor_id == vendor_amd
+    return true
+  end
+  return false
+end
+
+def dxgi_copy_ascii_to_utf16(dst: Ptr[U16], dst_cap: Usize, src: Ptr[U8], src_len: Usize) -> Void
+  i: Usize = 0
+  while i < dst_cap
+    dst[i] = 0.to_u16
+    i = i + 1
+  end
+  if dst_cap == 0.to_usize
+    return
+  end
+  limit: Usize = src_len
+  if dst_cap - 1 < limit
+    limit = dst_cap - 1
+  end
+  i = 0
+  while i < limit
+    ch: U8 = src[i]
+    if ch == 0.to_u8
+      break
+    end
+    dst[i] = ch.to_u16
+    i = i + 1
+  end
+end
