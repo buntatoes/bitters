@@ -5,7 +5,7 @@
 <h1 align="center">Bitters</h1>
 
 <p align="center">
-  <strong>Direct3D 8–12 &amp; DXGI to Vulkan 1.4 translation layer built from scratch in Zig and H for <a href="https://github.com/buntatoes/pisco">Pisco</a> and <a href="https://github.com/buntatoes/vodka">Vodka</a>.</strong>
+  <strong>Direct3D 8–12 &amp; DXGI to Vulkan 1.4 translation layer built from scratch in Zig and H for <a href="https://github.com/buntatoes/pisco">Pisco</a> and <a href="https://github.com/buntatoes/vodka">Vodka</a> (currently aimed exclusively at FreeBSD).</strong>
 </p>
 
 <p align="center">
@@ -31,7 +31,7 @@ Designed as the graphics translation layer for the **[Pisco](https://github.com/
 - **Built-In Shader Compilers:** Translates **DXIL** (SM 6.x), **DXBC** (SM 4.0–5.1), and **DXSO** (SM 1.1–3.0) directly into validated **SPIR-V 1.6** with zero external LLVM or shader-compiler runtime dependencies.
 - **Inlined Subsystems:** Houses **Soju** (`src/soju/root.zig` + `include/vulkan/` for Vulkan 1.4 & SPIR-V 1.6) and **Schnapps** (reserved GLSL frontend) — see [docs/INLINED_SUBSYSTEMS.md](docs/INLINED_SUBSYSTEMS.md).
 - **3-Tier Compatibility & `GameHooks` Architecture:** Pure spec behavior lives in Tier 1 core subsystems (`CorePolicy`), reusable engine policies and hooks live in Tier 2 `src/engines/`, and isolated per-title overrides live in Tier 3 `src/games/g<appid>_<slug>.zig` — see [docs/GAME_HOOKS.md](docs/GAME_HOOKS.md).
-- **Hardware Support:** Targets distro-agnostic Linux `x86_64` (`glibc 2.31`, portable `x86_64_v2` baseline with runtime CPUID/`XGETBV(0)` AVX2/FMA SIMD dispatch). Primary live verification runs on AMD Mesa RADV, with built-in experimental vendor profiles (`src/vk/vendor.zig`) for NVIDIA (proprietary and Mesa NVK) and Intel (Mesa ANV).
+- **Hardware Support:** Currently aimed exclusively at FreeBSD `x86_64` (portable `x86_64_v2` baseline with runtime CPUID/`XGETBV(0)` AVX2/FMA SIMD dispatch; Linux targeting is paused for now). Primary live verification runs on AMD Mesa RADV, with built-in experimental vendor profiles (`src/vk/vendor.zig`) for NVIDIA (proprietary and Mesa NVK) and Intel (Mesa ANV).
 
 ## Branches
 
