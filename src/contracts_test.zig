@@ -634,7 +634,7 @@ test "contract: strict swapchain caps clamping, HDR10 ST2084, fifo_latest_ready_
     try std.testing.expectEqual(@as(u32, 2560), cfg.extent_w);
     try std.testing.expectEqual(@as(u32, 1440), cfg.extent_h);
 
-    // VODKA_HIDE_NVIDIA_GPU / VODKA_HIDE_AMD_GPU filtering
+    // SHOCHU_HIDE_NVIDIA_GPU / SHOCHU_HIDE_AMD_GPU filtering
     try std.testing.expect(factory_mod.shouldHideAdapterVendor(vk_vendor.NVIDIA, true, false));
     try std.testing.expect(!factory_mod.shouldHideAdapterVendor(vk_vendor.AMD, true, false));
     try std.testing.expect(factory_mod.shouldHideAdapterVendor(vk_vendor.AMD, false, true));

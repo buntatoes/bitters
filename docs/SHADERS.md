@@ -86,4 +86,4 @@ Bitters maps Direct3D shader resource slots onto a predictable Vulkan descriptor
 Every compiler stage is covered by deterministic Zig unit tests (`zig build test`) verifying:
 - DXIL, DXBC, and DXSO container parsing on malformed and valid streams.
 - Exact SPIR-V binary structural validity (magic, section ordering, SSA ID bounds, and `spirv-val` conformance checks when available on the host).
-- End-to-end GPU execution under Vodka against real Vulkan 1.3/1.4 hardware (triangle, textured quad, compute buffer, depth-tested 3D mesh, and commercial game shaders).
+- End-to-end GPU execution under Shochu against real Vulkan 1.3/1.4 hardware (triangle, textured quad, compute buffer, depth-tested 3D mesh, and commercial game shaders).

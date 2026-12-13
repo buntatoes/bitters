@@ -5,7 +5,7 @@
 <h1 align="center">Bitters</h1>
 
 <p align="center">
-  <strong>Direct3D 8–12 &amp; DXGI to Vulkan 1.4 translation layer built from scratch in Zig and H for <a href="https://github.com/buntatoes/pisco">Pisco</a> and <a href="https://github.com/buntatoes/vodka">Vodka</a> (currently aimed exclusively at FreeBSD).</strong>
+  <strong>Direct3D 8–12 &amp; DXGI to Vulkan 1.4 translation layer built from scratch in Zig and H for <a href="https://github.com/buntatoes/pisco">Pisco</a> and <a href="https://github.com/buntatoes/shochu">Shochu</a> (currently aimed exclusively at FreeBSD).</strong>
 </p>
 
 <p align="center">
@@ -22,7 +22,7 @@
 
 **Bitters** is an early-alpha, from-scratch implementation of **DXGI**, **Direct3D 12** (`d3d12.dll` + `d3d12core.dll`), **Direct3D 11 / 11.1** (`d3d11.dll`), **Direct3D 10 / 10.1** (`d3d10core.dll`), **Direct3D 9 / 9Ex** (`d3d9.dll`), and **Direct3D 8** (`d3d8.dll`) on top of **Vulkan 1.3/1.4** (`VK_KHR_dynamic_rendering`, `VK_KHR_synchronization2`, `VK_EXT_graphics_pipeline_library`, and timeline semaphores).
 
-Designed as the graphics translation layer for the **[Pisco](https://github.com/buntatoes/pisco)** compatibility stack alongside **[Vodka](https://github.com/buntatoes/vodka)** and **[Tonic](https://github.com/buntatoes/tonic)**, Bitters is written in **Zig**, **H**, and assembly under the **BSD 3-Clause License**, with zero third-party translation source copied from upstream projects.
+Designed as the graphics translation layer for the **[Pisco](https://github.com/buntatoes/pisco)** compatibility stack alongside **[Shochu](https://github.com/buntatoes/shochu)** and **[Tonic](https://github.com/buntatoes/tonic)**, Bitters is written in **Zig**, **H**, and assembly under the **BSD 3-Clause License**, with zero third-party translation source copied from upstream projects.
 
 ## Key Capabilities
 
@@ -60,7 +60,7 @@ Useful `build.zig` options:
 
 ## Documentation
 
-- [Architecture Overview](docs/ARCHITECTURE.md) — Layer stack, COM ABI layout, Vulkan 1.4 backend, memory allocator, and Vodka WSI integration.
+- [Architecture Overview](docs/ARCHITECTURE.md) — Layer stack, COM ABI layout, Vulkan 1.4 backend, memory allocator, and Shochu WSI integration.
 - [3-Tier Compatibility & Game Hooks](docs/GAME_HOOKS.md) — Tier 1 Core, Tier 2 Engine Modules, Tier 3 Per-Game Modules, and `GameHooks` seams.
 - [Shader Compiler Design](docs/SHADERS.md) — From-scratch DXIL, DXBC, and DXSO to SPIR-V 1.6 compiler pipeline.
 - [Engineering Roadmap](docs/ROADMAP.md) — Milestones and planned work across DXGI and Direct3D 8–12.
@@ -72,9 +72,9 @@ Useful `build.zig` options:
 Bitters is the Direct3D/DXGI graphics layer of the BSD-3-Clause Pisco compatibility stack:
 
 - **[Pisco](https://github.com/buntatoes/pisco)** — Steam Play compatibility tool, native H launcher & regression gate (`pisco`, `pisco-regress`), V cleanup CLI (`pisco-clean`), native Zig prefix/PE tooling, and inlined **Campari** / **Cask** / **Decant**.
-- **[Vodka](https://github.com/buntatoes/vodka)** — Standalone Windows compatibility runtime built from scratch in Zig, inline assembly, and H.
+- **[Shochu](https://github.com/buntatoes/shochu)** — Standalone Windows compatibility runtime built from scratch in Zig, inline assembly, and H.
 - **[Tonic](https://github.com/buntatoes/tonic)** — From-scratch SAPI 5 (`sapi.dll`) speech synthesis (Klatt formant TTS, optional host `libspeechd` bridge) & finite-grammar MFCC/DTW ASR engine in H.
-- **[Coupe](https://github.com/buntatoes/coupe)**, **[Potato](https://github.com/buntatoes/potato)**, & **[Tumbler](https://github.com/buntatoes/tumbler)** — Companion geometry/math (`libgraphene-1.0` in H, `BSD-3-Clause`), OpenXR 1.1 loader/bridge (`libopenxr_loader.so` + `vodkaopenxr` in Zig, `BSD-3-Clause`), and AV1 decoder (`libdav1d` C-ABI in Zig/Assembly, `BSD-3-Clause`) libraries.
+- **[Coupe](https://github.com/buntatoes/coupe)**, **[Potato](https://github.com/buntatoes/potato)**, & **[Tumbler](https://github.com/buntatoes/tumbler)** — Companion geometry/math (`libgraphene-1.0` in H, `BSD-3-Clause`), OpenXR 1.1 loader/bridge (`libopenxr_loader.so` + `shochuopenxr` in Zig, `BSD-3-Clause`), and AV1 decoder (`libdav1d` C-ABI in Zig/Assembly, `BSD-3-Clause`) libraries.
 
 ## Licensing & Attribution
 

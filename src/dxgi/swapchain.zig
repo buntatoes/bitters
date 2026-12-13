@@ -2,7 +2,7 @@
 // Copyright (c) 2026 buntatoes
 //
 // IDXGISwapChain / IDXGISwapChain1 COM implementation backed by VK_KHR_win32_surface
-// and VK_KHR_swapchain (bridging into Vodka's Wayland WSI or offscreen GPU presentation).
+// and VK_KHR_swapchain (bridging into Shochu's Wayland WSI or offscreen GPU presentation).
 
 const std = @import("std");
 const builtin = @import("builtin");
@@ -719,7 +719,7 @@ pub const SwapChain = extern struct {
             }
         }
 
-        // 2. Create VK_KHR_win32_surface (mapped to Vodka Wayland WSI under Vodka).
+        // 2. Create VK_KHR_win32_surface (mapped to Shochu Wayland WSI under Shochu).
         if (self.vk_surface == vk.NULL_HANDLE and self.hwnd != null) {
             if (loader.vkCreateWin32SurfaceKHR) |create_surf| {
                 const sci = vk.Win32SurfaceCreateInfoKHR{
