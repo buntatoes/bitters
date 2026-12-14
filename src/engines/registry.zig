@@ -10,6 +10,7 @@ const unity = @import("unity.zig");
 const ue4 = @import("ue4.zig");
 const ue5 = @import("ue5.zig");
 const sdl_love = @import("sdl_love.zig");
+const source = @import("source.zig");
 
 pub fn resolve(kind: types.EngineKind) types.EngineProfile {
     return switch (kind) {
@@ -17,7 +18,8 @@ pub fn resolve(kind: types.EngineKind) types.EngineProfile {
         .ue4 => ue4.profile,
         .ue5 => ue5.profile,
         .sdl_love => sdl_love.profile,
-        .generic, .source, .custom => generic.profile,
+        .source => source.profile,
+        .generic, .custom => generic.profile,
     };
 }
 
