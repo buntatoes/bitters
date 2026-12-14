@@ -18,7 +18,7 @@
 ---
 
 > [!NOTE]
-> Bitters is early-alpha software under active development. Things break often.
+> **Developer's Note:** Bitters is early-alpha software under active development. Things break often. AI was used throughout this project for coding/development.
 
 Bitters implements DXGI and Direct3D 8–12 on top of Vulkan 1.3 and 1.4. It is written from scratch in Zig, H, and assembly under the BSD 3-Clause License, with no translation code copied from other projects.
 
