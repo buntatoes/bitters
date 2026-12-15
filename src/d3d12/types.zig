@@ -57,7 +57,7 @@ pub const IID = struct {
     pub const ID3D12Device4 = Guid.from(0xE865DF17, 0xA9EE, 0x46F9, 0xA4, 0x63, 0x30, 0x98, 0x31, 0x5A, 0xA2, 0xE5);
     pub const ID3D12Device5 = Guid.from(0x8B4F173B, 0x2FEA, 0x4B80, 0x8F, 0x58, 0x43, 0x07, 0x19, 0x1A, 0xB9, 0x5D);
     pub const ID3D12Device6 = Guid.from(0xC70B221B, 0x40E4, 0x4A17, 0x89, 0xAF, 0x02, 0x5A, 0x07, 0x27, 0xA6, 0xDC);
-    pub const ID3D12Device7 = Guid.from(0x5C014B53, 0x68A1, 0x4B9B, 0x8B, 0x1D, 0x62, 0x83, 0x4E, 0x69, 0x7C, 0xD4);
+    pub const ID3D12Device7 = Guid.from(0x5C014B53, 0x68A1, 0x4B9B, 0x8B, 0xD1, 0xDD, 0x60, 0x46, 0xB9, 0x35, 0x8B);
     pub const ID3D12Device8 = Guid.from(0x9218E6BB, 0xF944, 0x4F7E, 0xA7, 0x5C, 0xB1, 0xB2, 0xC7, 0xB7, 0x01, 0xF3);
     pub const ID3D12Device9 = Guid.from(0x4C80E962, 0xF032, 0x4F60, 0xBC, 0x9E, 0xEB, 0xC2, 0xCF, 0xA1, 0xD8, 0x3C);
     pub const ID3D12Device10 = Guid.from(0x517F8718, 0xAA66, 0x49F9, 0xB0, 0x2B, 0xA7, 0xAB, 0x89, 0xC0, 0x60, 0x31);
@@ -795,6 +795,73 @@ pub const D3D12_FEATURE_DATA_D3D12_OPTIONS1 = extern struct {
     Int64ShaderOps: i32 = 1,
 };
 
+pub const D3D12_MIP_REGION = extern struct {
+    Width: u32 = 0,
+    Height: u32 = 0,
+    Depth: u32 = 0,
+};
+
+pub const D3D12_RESOURCE_DESC1 = extern struct {
+    Dimension: D3D12_RESOURCE_DIMENSION = .BUFFER,
+    Alignment: u64 = 0,
+    Width: u64 = 0,
+    Height: u32 = 1,
+    DepthOrArraySize: u16 = 1,
+    MipLevels: u16 = 1,
+    Format: dxgi.DXGI_FORMAT = .UNKNOWN,
+    SampleDesc: dxgi.DXGI_SAMPLE_DESC = .{ .Count = 1, .Quality = 0 },
+    Layout: D3D12_TEXTURE_LAYOUT = .UNKNOWN,
+    Flags: u32 = 0,
+    SamplerFeedbackMipRegion: D3D12_MIP_REGION = .{},
+};
+
+pub const D3D12_INDIRECT_ARGUMENT_TYPE = enum(u32) {
+    DRAW = 0,
+    DRAW_INDEXED = 1,
+    DISPATCH = 2,
+    VERTEX_BUFFER_VIEW = 3,
+    INDEX_BUFFER_VIEW = 4,
+    CONSTANT = 5,
+    CONSTANT_BUFFER_VIEW = 6,
+    SHADER_RESOURCE_VIEW = 7,
+    UNORDERED_ACCESS_VIEW = 8,
+    DISPATCH_RAYS = 9,
+    DISPATCH_MESH = 10,
+    _,
+};
+
+pub const D3D12_INDIRECT_ARGUMENT_DESC = extern struct {
+    Type: D3D12_INDIRECT_ARGUMENT_TYPE = .DRAW,
+    u: extern union {
+        VertexBuffer: extern struct { Slot: u32 },
+        Constant: extern struct {
+            RootParameterIndex: u32,
+            DestOffsetIn32BitValues: u32,
+            Num32BitValuesToSet: u32,
+        },
+        ConstantBufferView: extern struct { RootParameterIndex: u32 },
+        ShaderResourceView: extern struct { RootParameterIndex: u32 },
+        UnorderedAccessView: extern struct { RootParameterIndex: u32 },
+    } = .{ .Constant = .{ .RootParameterIndex = 0, .DestOffsetIn32BitValues = 0, .Num32BitValuesToSet = 0 } },
+};
+
+pub const D3D12_COMMAND_SIGNATURE_DESC = extern struct {
+    ByteStride: u32 = 0,
+    NumArgumentDescs: u32 = 0,
+    pArgumentDescs: ?[*]const D3D12_INDIRECT_ARGUMENT_DESC = null,
+    NodeMask: u32 = 0,
+};
+
+pub const D3D12_PIPELINE_STATE_STREAM_DESC = extern struct {
+    SizeInBytes: usize = 0,
+    pPipelineStateSubobjectStream: ?*const anyopaque = null,
+};
+
+pub const D3D12_RT_FORMAT_ARRAY = extern struct {
+    RTFormats: [8]dxgi.DXGI_FORMAT = @splat(.UNKNOWN),
+    NumRenderTargets: u32 = 0,
+};
+
 /// Returns bytes per pixel (or block bytes for BC formats) for footprint calculations.
 pub fn bytesPerPixel(fmt: dxgi.DXGI_FORMAT) u32 {
     return d3d12_h.d3d12_core_h__d3d12_bytes_per_pixel(@intFromEnum(fmt));
@@ -814,6 +881,8 @@ test "D3D12 ABI IID uniqueness and struct layout invariants" {
     try std.testing.expectEqual(@as(usize, 16), @sizeOf(D3D12_INDEX_BUFFER_VIEW));
     try std.testing.expectEqual(@as(usize, 52), @sizeOf(D3D12_STATIC_SAMPLER_DESC));
     try std.testing.expectEqual(@as(usize, 8), @sizeOf(D3D12_GPU_DESCRIPTOR_HANDLE));
+    try std.testing.expectEqual(@as(usize, 16), @sizeOf(D3D12_INDIRECT_ARGUMENT_DESC));
+    try std.testing.expectEqual(@as(usize, 36), @sizeOf(D3D12_RT_FORMAT_ARRAY));
     try std.testing.expectEqual(@as(u32, 4), bytesPerPixel(.R8G8B8A8_UNORM));
     try std.testing.expectEqual(@as(u32, 16), bytesPerPixel(.R32G32B32A32_FLOAT));
 }

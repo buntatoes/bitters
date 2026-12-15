@@ -15,6 +15,7 @@ const vk_loader = @import("../vk/loader.zig");
 const vk_vendor = @import("../vk/vendor.zig");
 const vk_alloc = @import("../vk/allocator.zig");
 const d3d11_exec = @import("../d3d11/executor.zig");
+const trace = @import("../d3d11/trace.zig");
 const dxgi = @import("../dxgi/types.zig");
 const dxbc = @import("../shader/dxbc.zig");
 const dxil = @import("../shader/dxil.zig");
@@ -555,6 +556,17 @@ pub const ID3D12RootSignatureVtbl = extern struct {
     GetDevice: *const fn (*anyopaque, *const abi.Guid, *?*anyopaque) callconv(win_cc) i32,
 };
 
+pub const ID3D12CommandSignatureVtbl = extern struct {
+    QueryInterface: *const fn (*anyopaque, *const abi.Guid, *?*anyopaque) callconv(win_cc) i32,
+    AddRef: *const fn (*anyopaque) callconv(win_cc) u32,
+    Release: *const fn (*anyopaque) callconv(win_cc) u32,
+    GetPrivateData: *const fn (*anyopaque, *const abi.Guid, *u32, ?*anyopaque) callconv(win_cc) i32,
+    SetPrivateData: *const fn (*anyopaque, *const abi.Guid, u32, ?*const anyopaque) callconv(win_cc) i32,
+    SetPrivateDataInterface: *const fn (*anyopaque, *const abi.Guid, ?*const anyopaque) callconv(win_cc) i32,
+    SetName: *const fn (*anyopaque, ?[*:0]const u16) callconv(win_cc) i32,
+    GetDevice: *const fn (*anyopaque, *const abi.Guid, *?*anyopaque) callconv(win_cc) i32,
+};
+
 pub const ID3D12PipelineStateVtbl = extern struct {
     QueryInterface: *const fn (*anyopaque, *const abi.Guid, *?*anyopaque) callconv(win_cc) i32,
     AddRef: *const fn (*anyopaque) callconv(win_cc) u32,
@@ -595,6 +607,10 @@ pub const ID3D12ResourceVtbl = extern struct {
     WriteToSubresource: *const fn (*anyopaque, u32, ?*const d3d.D3D12_BOX, *const anyopaque, u32, u32) callconv(win_cc) i32,
     ReadFromSubresource: *const fn (*anyopaque, *anyopaque, u32, u32, u32, ?*const d3d.D3D12_BOX) callconv(win_cc) i32,
     GetHeapProperties: *const fn (*anyopaque, ?*d3d.D3D12_HEAP_PROPERTIES, ?*u32) callconv(win_cc) i32,
+    // ID3D12Resource1 (15)
+    GetProtectedResourceSession: *const fn (*anyopaque, *const abi.Guid, ?*?*anyopaque) callconv(win_cc) i32,
+    // ID3D12Resource2 (16)
+    GetDesc1: *const fn (*anyopaque, *d3d.D3D12_RESOURCE_DESC1) callconv(win_cc) *d3d.D3D12_RESOURCE_DESC1,
 };
 
 pub const ID3D12DescriptorHeapVtbl = extern struct {
@@ -819,6 +835,34 @@ pub const ID3D12Device10Vtbl = extern struct {
     CreateHeap1: *const fn (*anyopaque, *const d3d.D3D12_HEAP_DESC, ?*anyopaque, *const abi.Guid, ?*?*anyopaque) callconv(win_cc) i32,
     CreateReservedResource1: *const fn (*anyopaque, *const d3d.D3D12_RESOURCE_DESC, u32, ?*const d3d.D3D12_CLEAR_VALUE, ?*anyopaque, *const abi.Guid, ?*?*anyopaque) callconv(win_cc) i32,
     GetResourceAllocationInfo1: *const fn (*anyopaque, *d3d.D3D12_RESOURCE_ALLOCATION_INFO, u32, u32, ?[*]const d3d.D3D12_RESOURCE_DESC, ?*anyopaque) callconv(win_cc) *d3d.D3D12_RESOURCE_ALLOCATION_INFO,
+    // ID3D12Device5 (57..64)
+    CreateLifetimeTracker: *const fn (*anyopaque, ?*anyopaque, *const abi.Guid, ?*?*anyopaque) callconv(win_cc) i32,
+    RemoveDevice: *const fn (*anyopaque) callconv(win_cc) void,
+    EnumerateMetaCommands: *const fn (*anyopaque, *u32, ?*anyopaque) callconv(win_cc) i32,
+    EnumerateMetaCommandParameters: *const fn (*anyopaque, *const abi.Guid, u32, ?*usize, ?*u32, ?*anyopaque) callconv(win_cc) i32,
+    CreateMetaCommand: *const fn (*anyopaque, *const abi.Guid, u32, ?*const anyopaque, usize, *const abi.Guid, ?*?*anyopaque) callconv(win_cc) i32,
+    CreateStateObject: *const fn (*anyopaque, ?*const anyopaque, *const abi.Guid, ?*?*anyopaque) callconv(win_cc) i32,
+    GetRaytracingAccelerationStructurePrebuildInfo: *const fn (*anyopaque, ?*const anyopaque, ?*anyopaque) callconv(win_cc) void,
+    CheckDriverMatchingIdentifier: *const fn (*anyopaque, u32, ?*const anyopaque) callconv(win_cc) u32,
+    // ID3D12Device6 (65)
+    SetBackgroundProcessingMode: *const fn (*anyopaque, u32, u32, ?*anyopaque, ?*i32) callconv(win_cc) i32,
+    // ID3D12Device7 (66..67)
+    AddToStateObject: *const fn (*anyopaque, ?*const anyopaque, ?*anyopaque, *const abi.Guid, ?*?*anyopaque) callconv(win_cc) i32,
+    CreateProtectedResourceSession1: *const fn (*anyopaque, ?*const anyopaque, *const abi.Guid, ?*?*anyopaque) callconv(win_cc) i32,
+    // ID3D12Device8 (68..72)
+    GetResourceAllocationInfo2: *const fn (*anyopaque, *d3d.D3D12_RESOURCE_ALLOCATION_INFO, u32, u32, ?[*]const d3d.D3D12_RESOURCE_DESC1, ?*anyopaque) callconv(win_cc) *d3d.D3D12_RESOURCE_ALLOCATION_INFO,
+    CreateCommittedResource2: *const fn (*anyopaque, *const d3d.D3D12_HEAP_PROPERTIES, u32, *const d3d.D3D12_RESOURCE_DESC1, u32, ?*const d3d.D3D12_CLEAR_VALUE, ?*anyopaque, *const abi.Guid, ?*?*anyopaque) callconv(win_cc) i32,
+    CreatePlacedResource1: *const fn (*anyopaque, ?*anyopaque, u64, *const d3d.D3D12_RESOURCE_DESC1, u32, ?*const d3d.D3D12_CLEAR_VALUE, *const abi.Guid, ?*?*anyopaque) callconv(win_cc) i32,
+    CreateSamplerFeedbackUnorderedAccessView: *const fn (*anyopaque, ?*anyopaque, ?*anyopaque, d3d.D3D12_CPU_DESCRIPTOR_HANDLE) callconv(win_cc) void,
+    GetCopyableFootprints1: *const fn (*anyopaque, *const d3d.D3D12_RESOURCE_DESC1, u32, u32, u64, ?[*]d3d.D3D12_PLACED_SUBRESOURCE_FOOTPRINT, ?[*]u32, ?[*]u64, ?*u64) callconv(win_cc) void,
+    // ID3D12Device9 (73..75)
+    CreateShaderCacheSession: *const fn (*anyopaque, ?*const anyopaque, *const abi.Guid, ?*?*anyopaque) callconv(win_cc) i32,
+    ShaderCacheControl: *const fn (*anyopaque, u32, u32) callconv(win_cc) i32,
+    CreateCommandQueue1: *const fn (*anyopaque, *const d3d.D3D12_COMMAND_QUEUE_DESC, *const abi.Guid, *const abi.Guid, *?*anyopaque) callconv(win_cc) i32,
+    // ID3D12Device10 (76..78)
+    CreateCommittedResource3: *const fn (*anyopaque, *const d3d.D3D12_HEAP_PROPERTIES, u32, *const d3d.D3D12_RESOURCE_DESC1, u32, ?*const d3d.D3D12_CLEAR_VALUE, ?*anyopaque, u32, ?[*]const dxgi.DXGI_FORMAT, *const abi.Guid, ?*?*anyopaque) callconv(win_cc) i32,
+    CreatePlacedResource2: *const fn (*anyopaque, ?*anyopaque, u64, *const d3d.D3D12_RESOURCE_DESC1, u32, ?*const d3d.D3D12_CLEAR_VALUE, u32, ?[*]const dxgi.DXGI_FORMAT, *const abi.Guid, ?*?*anyopaque) callconv(win_cc) i32,
+    CreateReservedResource2: *const fn (*anyopaque, *const d3d.D3D12_RESOURCE_DESC, u32, ?*const d3d.D3D12_CLEAR_VALUE, ?*anyopaque, u32, ?[*]const dxgi.DXGI_FORMAT, *const abi.Guid, ?*?*anyopaque) callconv(win_cc) i32,
 };
 
 pub const ID3D12Debug1Vtbl = extern struct {
@@ -839,12 +883,14 @@ pub const ID3D12SDKConfigurationVtbl = extern struct {
 
 comptime {
     abi.assertVtableCount(ID3D12RootSignatureVtbl, 8);
+    abi.assertVtableCount(ID3D12CommandSignatureVtbl, 8);
     abi.assertVtableCount(ID3D12PipelineStateVtbl, 9);
     abi.assertVtableCount(ID3D12HeapVtbl, 9);
-    abi.assertVtableCount(ID3D12ResourceVtbl, 15);
+    abi.assertVtableCount(ID3D12ResourceVtbl, 17);
     abi.assertVtableSlot(ID3D12ResourceVtbl, "Map", 8);
     abi.assertVtableSlot(ID3D12ResourceVtbl, "GetGPUVirtualAddress", 11);
     abi.assertVtableSlot(ID3D12ResourceVtbl, "GetHeapProperties", 14);
+    abi.assertVtableSlot(ID3D12ResourceVtbl, "GetDesc1", 16);
     abi.assertVtableCount(ID3D12DescriptorHeapVtbl, 11);
     abi.assertVtableSlot(ID3D12DescriptorHeapVtbl, "GetCPUDescriptorHandleForHeapStart", 9);
     abi.assertVtableSlot(ID3D12DescriptorHeapVtbl, "GetGPUDescriptorHandleForHeapStart", 10);
@@ -868,18 +914,28 @@ comptime {
     abi.assertVtableSlot(ID3D12GraphicsCommandList7Vtbl, "OMSetRenderTargets", 46);
     abi.assertVtableSlot(ID3D12GraphicsCommandList7Vtbl, "ClearRenderTargetView", 48);
     abi.assertVtableSlot(ID3D12GraphicsCommandList7Vtbl, "ExecuteIndirect", 59);
-    abi.assertVtableCount(ID3D12Device10Vtbl, 57);
+    abi.assertVtableCount(ID3D12Device10Vtbl, 79);
     abi.assertVtableSlot(ID3D12Device10Vtbl, "CreateCommandQueue", 8);
     abi.assertVtableSlot(ID3D12Device10Vtbl, "CheckFeatureSupport", 13);
     abi.assertVtableSlot(ID3D12Device10Vtbl, "CreateCommittedResource", 27);
     abi.assertVtableSlot(ID3D12Device10Vtbl, "CreateFence", 36);
     abi.assertVtableSlot(ID3D12Device10Vtbl, "GetAdapterLuid", 43);
     abi.assertVtableSlot(ID3D12Device10Vtbl, "CreateCommandList1", 51);
+    abi.assertVtableSlot(ID3D12Device10Vtbl, "CreateCommittedResource2", 69);
+    abi.assertVtableSlot(ID3D12Device10Vtbl, "CreateCommittedResource3", 76);
 }
 
 // ============================================================================
 // Common Object Helpers
 // ============================================================================
+
+fn logNoInterface(comptime name: []const u8, riid: *const abi.Guid) void {
+    trace.log("bitters-d3d12: " ++ name ++ ".QI E_NOINTERFACE {{{x:0>8}-{x:0>4}-{x:0>4}-{x:0>2}{x:0>2}-{x:0>2}{x:0>2}{x:0>2}{x:0>2}{x:0>2}{x:0>2}}}\n", .{
+        riid.data1, riid.data2, riid.data3,
+        riid.data4[0], riid.data4[1], riid.data4[2], riid.data4[3],
+        riid.data4[4], riid.data4[5], riid.data4[6], riid.data4[7],
+    });
+}
 
 fn stubGetPrivateData(_: *anyopaque, _: *const abi.Guid, _: *u32, _: ?*anyopaque) callconv(win_cc) i32 {
     return HResult.DXGI_ERROR_NOT_FOUND;
@@ -954,6 +1010,7 @@ pub const RootSignature12 = struct {
             ppv.* = raw;
             return HResult.S_OK;
         }
+        logNoInterface("RootSignature12", riid);
         ppv.* = null;
         return HResult.E_NOINTERFACE;
     }
@@ -989,6 +1046,118 @@ pub const RootSignature12 = struct {
     }
 
     const vtbl = ID3D12RootSignatureVtbl{
+        .QueryInterface = qi,
+        .AddRef = addRef,
+        .Release = release,
+        .GetPrivateData = stubGetPrivateData,
+        .SetPrivateData = stubSetPrivateData,
+        .SetPrivateDataInterface = stubSetPrivateDataInterface,
+        .SetName = stubSetName,
+        .GetDevice = getDevice,
+    };
+};
+
+pub const CommandSignature12 = struct {
+    lpVtbl: *const ID3D12CommandSignatureVtbl = &vtbl,
+    ref_count: abi.ComRefCount = .{},
+    device: *Device12,
+    byte_stride: u32 = 16,
+    exec_type: d3d.D3D12_INDIRECT_ARGUMENT_TYPE = .DRAW,
+    exec_offset: u32 = 0,
+
+    fn create(device: *Device12, desc: *const d3d.D3D12_COMMAND_SIGNATURE_DESC) !*CommandSignature12 {
+        const self = try std.heap.page_allocator.create(CommandSignature12);
+        var exec_type: d3d.D3D12_INDIRECT_ARGUMENT_TYPE = .DRAW;
+        var exec_offset: u32 = 0;
+        var cur_off: u32 = 0;
+        if (desc.pArgumentDescs) |args| {
+            for (0..desc.NumArgumentDescs) |i| {
+                const a = args[i];
+                switch (a.Type) {
+                    .DRAW => {
+                        exec_type = .DRAW;
+                        exec_offset = cur_off;
+                        cur_off += 16;
+                    },
+                    .DRAW_INDEXED => {
+                        exec_type = .DRAW_INDEXED;
+                        exec_offset = cur_off;
+                        cur_off += 20;
+                    },
+                    .DISPATCH => {
+                        exec_type = .DISPATCH;
+                        exec_offset = cur_off;
+                        cur_off += 12;
+                    },
+                    .VERTEX_BUFFER_VIEW => cur_off += 16,
+                    .INDEX_BUFFER_VIEW => cur_off += 16,
+                    .CONSTANT => cur_off += a.u.Constant.Num32BitValuesToSet * 4,
+                    .CONSTANT_BUFFER_VIEW, .SHADER_RESOURCE_VIEW, .UNORDERED_ACCESS_VIEW => cur_off += 8,
+                    .DISPATCH_RAYS => {
+                        exec_type = .DISPATCH_RAYS;
+                        exec_offset = cur_off;
+                        cur_off += 104;
+                    },
+                    .DISPATCH_MESH => {
+                        exec_type = .DISPATCH_MESH;
+                        exec_offset = cur_off;
+                        cur_off += 12;
+                    },
+                    _ => {},
+                }
+            }
+        }
+        const stride = if (desc.ByteStride != 0) desc.ByteStride else @max(cur_off, 16);
+        self.* = .{
+            .device = device,
+            .byte_stride = stride,
+            .exec_type = exec_type,
+            .exec_offset = exec_offset,
+        };
+        _ = device.ref_count.addRef();
+        return self;
+    }
+
+    fn qi(raw: *anyopaque, riid: *const abi.Guid, ppv: *?*anyopaque) callconv(win_cc) i32 {
+        if (riid.eql(abi.IID.IUnknown) or riid.eql(d3d.IID.ID3D12Object) or
+            riid.eql(d3d.IID.ID3D12DeviceChild) or riid.eql(d3d.IID.ID3D12Pageable) or
+            riid.eql(d3d.IID.ID3D12CommandSignature))
+        {
+            const self: *CommandSignature12 = @ptrCast(@alignCast(raw));
+            _ = self.ref_count.addRef();
+            ppv.* = raw;
+            return HResult.S_OK;
+        }
+        trace.log("bitters-d3d12: CommandSignature12.QI E_NOINTERFACE {{{x:0>8}-{x:0>4}-{x:0>4}-{x:0>2}{x:0>2}-{x:0>2}{x:0>2}{x:0>2}{x:0>2}{x:0>2}{x:0>2}}}\n", .{
+            riid.data1, riid.data2, riid.data3,
+            riid.data4[0], riid.data4[1], riid.data4[2], riid.data4[3],
+            riid.data4[4], riid.data4[5], riid.data4[6], riid.data4[7],
+        });
+        ppv.* = null;
+        return HResult.E_NOINTERFACE;
+    }
+
+    fn addRef(raw: *anyopaque) callconv(win_cc) u32 {
+        const self: *CommandSignature12 = @ptrCast(@alignCast(raw));
+        return self.ref_count.addRef();
+    }
+
+    fn release(raw: *anyopaque) callconv(win_cc) u32 {
+        const self: *CommandSignature12 = @ptrCast(@alignCast(raw));
+        const rem = self.ref_count.release();
+        if (rem == 0) {
+            _ = Device12.release(@ptrCast(self.device));
+            std.heap.page_allocator.destroy(self);
+        }
+        return rem;
+    }
+
+    fn getDevice(raw: *anyopaque, riid: *const abi.Guid, ppv: *?*anyopaque) callconv(win_cc) i32 {
+        const self: *CommandSignature12 = @ptrCast(@alignCast(raw));
+        return Device12.qi(@ptrCast(self.device), riid, ppv);
+    }
+
+    const vtbl = ID3D12CommandSignatureVtbl{
         .QueryInterface = qi,
         .AddRef = addRef,
         .Release = release,
@@ -1184,6 +1353,7 @@ pub const PipelineState12 = struct {
             ppv.* = raw;
             return HResult.S_OK;
         }
+        logNoInterface("PipelineState12", riid);
         ppv.* = null;
         return HResult.E_NOINTERFACE;
     }
@@ -1265,6 +1435,7 @@ pub const Heap12 = struct {
             ppv.* = raw;
             return HResult.S_OK;
         }
+        logNoInterface("Heap12", riid);
         ppv.* = null;
         return HResult.E_NOINTERFACE;
     }
@@ -1405,7 +1576,8 @@ pub const Resource12 = struct {
                 .size = @max(self.desc.Width, 16),
                 .usage = vk.BufferUsageFlags.TRANSFER_SRC | vk.BufferUsageFlags.TRANSFER_DST |
                     vk.BufferUsageFlags.UNIFORM_BUFFER | vk.BufferUsageFlags.STORAGE_BUFFER |
-                    vk.BufferUsageFlags.INDEX_BUFFER | vk.BufferUsageFlags.VERTEX_BUFFER,
+                    vk.BufferUsageFlags.INDEX_BUFFER | vk.BufferUsageFlags.VERTEX_BUFFER |
+                    0x00000100, // VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT
             };
             if (create_buf(ctx.device, &bci, null, &self.vk_buffer) != .success) return;
             var req = vk.MemoryRequirements{};
@@ -1524,6 +1696,7 @@ pub const Resource12 = struct {
             ppv.* = raw;
             return HResult.S_OK;
         }
+        logNoInterface("Resource12", riid);
         ppv.* = null;
         return HResult.E_NOINTERFACE;
     }
@@ -1643,6 +1816,29 @@ pub const Resource12 = struct {
         return HResult.S_OK;
     }
 
+    fn getProtectedResourceSession(_: *anyopaque, _: *const abi.Guid, ppv: ?*?*anyopaque) callconv(win_cc) i32 {
+        if (ppv) |p| p.* = null;
+        return HResult.DXGI_ERROR_NOT_FOUND;
+    }
+
+    fn getDesc1(raw: *anyopaque, out: *d3d.D3D12_RESOURCE_DESC1) callconv(win_cc) *d3d.D3D12_RESOURCE_DESC1 {
+        const self: *Resource12 = @ptrCast(@alignCast(raw));
+        out.* = .{
+            .Dimension = self.desc.Dimension,
+            .Alignment = self.desc.Alignment,
+            .Width = self.desc.Width,
+            .Height = self.desc.Height,
+            .DepthOrArraySize = self.desc.DepthOrArraySize,
+            .MipLevels = self.desc.MipLevels,
+            .Format = self.desc.Format,
+            .SampleDesc = self.desc.SampleDesc,
+            .Layout = self.desc.Layout,
+            .Flags = self.desc.Flags,
+            .SamplerFeedbackMipRegion = .{},
+        };
+        return out;
+    }
+
     const vtbl = ID3D12ResourceVtbl{
         .QueryInterface = qi,
         .AddRef = addRef,
@@ -1659,6 +1855,8 @@ pub const Resource12 = struct {
         .WriteToSubresource = writeToSubresource,
         .ReadFromSubresource = readFromSubresource,
         .GetHeapProperties = getHeapProperties,
+        .GetProtectedResourceSession = getProtectedResourceSession,
+        .GetDesc1 = getDesc1,
     };
 };
 
@@ -1695,6 +1893,7 @@ pub const DescriptorHeap12 = struct {
             ppv.* = raw;
             return HResult.S_OK;
         }
+        logNoInterface("DescriptorHeap12", riid);
         ppv.* = null;
         return HResult.E_NOINTERFACE;
     }
@@ -1836,6 +2035,7 @@ pub const Fence12 = struct {
             ppv.* = raw;
             return HResult.S_OK;
         }
+        logNoInterface("Fence12", riid);
         ppv.* = null;
         return HResult.E_NOINTERFACE;
     }
@@ -1969,6 +2169,7 @@ pub const QueryHeap12 = struct {
             ppv.* = raw;
             return HResult.S_OK;
         }
+        logNoInterface("QueryHeap12", riid);
         ppv.* = null;
         return HResult.E_NOINTERFACE;
     }
@@ -2043,6 +2244,7 @@ pub const CommandAllocator12 = struct {
             ppv.* = raw;
             return HResult.S_OK;
         }
+        logNoInterface("CommandAllocator12", riid);
         ppv.* = null;
         return HResult.E_NOINTERFACE;
     }
@@ -2254,6 +2456,11 @@ pub const GraphicsCommandList12 = struct {
             ppv.* = raw;
             return HResult.S_OK;
         }
+        trace.log("bitters-d3d12: GraphicsCommandList12.QI E_NOINTERFACE {{{x:0>8}-{x:0>4}-{x:0>4}-{x:0>2}{x:0>2}-{x:0>2}{x:0>2}{x:0>2}{x:0>2}{x:0>2}{x:0>2}}}\n", .{
+            riid.data1, riid.data2, riid.data3,
+            riid.data4[0], riid.data4[1], riid.data4[2], riid.data4[3],
+            riid.data4[4], riid.data4[5], riid.data4[6], riid.data4[7],
+        });
         ppv.* = null;
         return HResult.E_NOINTERFACE;
     }
@@ -2732,7 +2939,51 @@ pub const GraphicsCommandList12 = struct {
     fn noopSo(_: *anyopaque, _: u32, _: u32, _: ?*const anyopaque) callconv(win_cc) void {}
     fn noopDiscard(_: *anyopaque, _: ?*anyopaque, _: ?*const anyopaque) callconv(win_cc) void {}
     fn noopPred(_: *anyopaque, _: ?*anyopaque, _: u64, _: u32) callconv(win_cc) void {}
-    fn noopIndirect(_: *anyopaque, _: ?*anyopaque, _: u32, _: ?*anyopaque, _: u64, _: ?*anyopaque, _: u64) callconv(win_cc) void {}
+    fn executeIndirect(
+        raw: *anyopaque,
+        cmd_sig_raw: ?*anyopaque,
+        max_cmd_count: u32,
+        arg_buf_raw: ?*anyopaque,
+        arg_buf_offset: u64,
+        _: ?*anyopaque,
+        _: u64,
+    ) callconv(win_cc) void {
+        const self: *GraphicsCommandList12 = @ptrCast(@alignCast(raw));
+        const sig: *CommandSignature12 = @ptrCast(@alignCast(cmd_sig_raw orelse return));
+        const arg_res: *Resource12 = @ptrCast(@alignCast(arg_buf_raw orelse return));
+        if (max_cmd_count == 0) return;
+        const offset = arg_buf_offset + sig.exec_offset;
+        switch (sig.exec_type) {
+            .DRAW => {
+                self.draw_count += 1;
+                self.ensureRenderingActive();
+                if (self.device.vk_ctx.available and self.vk_cmd != null and arg_res.vk_buffer != vk.NULL_HANDLE) {
+                    if (self.device.vk_ctx.loader.vkCmdDrawIndirect) |f| {
+                        f(self.vk_cmd, arg_res.vk_buffer, offset, max_cmd_count, sig.byte_stride);
+                    }
+                }
+            },
+            .DRAW_INDEXED => {
+                self.draw_count += 1;
+                self.ensureRenderingActive();
+                if (self.device.vk_ctx.available and self.vk_cmd != null and arg_res.vk_buffer != vk.NULL_HANDLE) {
+                    if (self.device.vk_ctx.loader.vkCmdDrawIndexedIndirect) |f| {
+                        f(self.vk_cmd, arg_res.vk_buffer, offset, max_cmd_count, sig.byte_stride);
+                    }
+                }
+            },
+            .DISPATCH => {
+                self.dispatch_count += 1;
+                self.endRenderingIfActive();
+                if (self.device.vk_ctx.available and self.vk_cmd != null and arg_res.vk_buffer != vk.NULL_HANDLE) {
+                    if (self.device.vk_ctx.loader.vkCmdDispatchIndirect) |f| {
+                        f(self.vk_cmd, arg_res.vk_buffer, offset);
+                    }
+                }
+            },
+            else => {},
+        }
+    }
     fn noopAtomic(_: *anyopaque, _: ?*anyopaque, _: u64, _: ?*anyopaque, _: u64, _: u32, _: ?*const anyopaque, _: ?*const anyopaque) callconv(win_cc) void {}
     fn noopDepthBounds(_: *anyopaque, _: f32, _: f32) callconv(win_cc) void {}
     fn noopResolveReg(_: *anyopaque, _: ?*anyopaque, _: u32, _: u32, _: u32, _: ?*anyopaque, _: u32, _: ?*const d3d.D3D12_RECT, _: dxgi.DXGI_FORMAT, _: u32) callconv(win_cc) void {}
@@ -2806,7 +3057,7 @@ pub const GraphicsCommandList12 = struct {
         .SetMarker = noopMarker,
         .BeginEvent = noopMarker,
         .EndEvent = noop1,
-        .ExecuteIndirect = noopIndirect,
+        .ExecuteIndirect = executeIndirect,
         .AtomicCopyBufferUINT = noopAtomic,
         .AtomicCopyBufferUINT64 = noopAtomic,
         .OMSetDepthBounds = noopDepthBounds,
@@ -2871,6 +3122,7 @@ pub const CommandQueue12 = struct {
             ppv.* = raw;
             return HResult.S_OK;
         }
+        logNoInterface("CommandQueue12", riid);
         ppv.* = null;
         return HResult.E_NOINTERFACE;
     }
@@ -3170,6 +3422,11 @@ pub const Device12 = struct {
             ppv.* = raw;
             return HResult.S_OK;
         }
+        trace.log("bitters-d3d12: Device12.QI E_NOINTERFACE {{{x:0>8}-{x:0>4}-{x:0>4}-{x:0>2}{x:0>2}-{x:0>2}{x:0>2}{x:0>2}{x:0>2}{x:0>2}{x:0>2}}}\n", .{
+            riid.data1, riid.data2, riid.data3,
+            riid.data4[0], riid.data4[1], riid.data4[2], riid.data4[3],
+            riid.data4[4], riid.data4[5], riid.data4[6], riid.data4[7],
+        });
         ppv.* = null;
         return HResult.E_NOINTERFACE;
     }
@@ -3199,6 +3456,7 @@ pub const Device12 = struct {
         const q = CommandQueue12.create(self, desc) catch return HResult.E_OUTOFMEMORY;
         const hr = CommandQueue12.qi(@ptrCast(q), riid, ppv);
         _ = CommandQueue12.release(@ptrCast(q));
+        trace.log("bitters-d3d12: CreateCommandQueue type={} -> hr=0x{x}\n", .{ @intFromEnum(desc.Type), @as(u32, @bitCast(hr)) });
         return hr;
     }
 
@@ -3207,6 +3465,7 @@ pub const Device12 = struct {
         const ca = CommandAllocator12.create(self, list_type) catch return HResult.E_OUTOFMEMORY;
         const hr = CommandAllocator12.qi(@ptrCast(ca), riid, ppv);
         _ = CommandAllocator12.release(@ptrCast(ca));
+        trace.log("bitters-d3d12: CreateCommandAllocator type={} -> hr=0x{x}\n", .{ @intFromEnum(list_type), @as(u32, @bitCast(hr)) });
         return hr;
     }
 
@@ -3215,6 +3474,7 @@ pub const Device12 = struct {
         const pso = PipelineState12.createGraphics(self, desc) catch return HResult.E_OUTOFMEMORY;
         const hr = PipelineState12.qi(@ptrCast(pso), riid, ppv);
         _ = PipelineState12.release(@ptrCast(pso));
+        trace.log("bitters-d3d12: CreateGraphicsPipelineState -> hr=0x{x}\n", .{@as(u32, @bitCast(hr))});
         return hr;
     }
 
@@ -3223,6 +3483,7 @@ pub const Device12 = struct {
         const pso = PipelineState12.createCompute(self, desc) catch return HResult.E_OUTOFMEMORY;
         const hr = PipelineState12.qi(@ptrCast(pso), riid, ppv);
         _ = PipelineState12.release(@ptrCast(pso));
+        trace.log("bitters-d3d12: CreateComputePipelineState -> hr=0x{x}\n", .{@as(u32, @bitCast(hr))});
         return hr;
     }
 
@@ -3233,6 +3494,7 @@ pub const Device12 = struct {
         const cl = GraphicsCommandList12.create(self, list_type, ca, pso) catch return HResult.E_OUTOFMEMORY;
         const hr = GraphicsCommandList12.qi(@ptrCast(cl), riid, ppv);
         _ = GraphicsCommandList12.release(@ptrCast(cl));
+        trace.log("bitters-d3d12: CreateCommandList type={} -> hr=0x{x}\n", .{ @intFromEnum(list_type), @as(u32, @bitCast(hr)) });
         return hr;
     }
 
@@ -3655,13 +3917,31 @@ pub const Device12 = struct {
     fn stubNotImplShared3(_: *anyopaque, _: ?[*:0]const u16, _: u32, _: ?*?*anyopaque) callconv(win_cc) i32 {
         return HResult.E_NOTIMPL;
     }
-    fn stubCmdSig(_: *anyopaque, _: ?*const anyopaque, _: ?*anyopaque, _: *const abi.Guid, ppv: ?*?*anyopaque) callconv(win_cc) i32 {
-        if (ppv) |p| p.* = null;
-        return HResult.E_NOTIMPL;
+    fn createCommandSignature(
+        raw: *anyopaque,
+        desc_raw: ?*const anyopaque,
+        _: ?*anyopaque,
+        riid: *const abi.Guid,
+        ppv: ?*?*anyopaque,
+    ) callconv(win_cc) i32 {
+        const self: *Device12 = @ptrCast(@alignCast(raw));
+        const desc: *const d3d.D3D12_COMMAND_SIGNATURE_DESC = @ptrCast(@alignCast(desc_raw orelse return HResult.E_INVALIDARG));
+        const sig = CommandSignature12.create(self, desc) catch return HResult.E_OUTOFMEMORY;
+        if (ppv) |out| {
+            const hr = CommandSignature12.qi(@ptrCast(sig), riid, out);
+            _ = CommandSignature12.release(@ptrCast(sig));
+            trace.log("bitters-d3d12: CreateCommandSignature stride={} nargs={} -> hr=0x{x}\n", .{ desc.ByteStride, desc.NumArgumentDescs, @as(u32, @bitCast(hr)) });
+            return hr;
+        }
+        _ = CommandSignature12.release(@ptrCast(sig));
+        trace.log("bitters-d3d12: CreateCommandSignature (null ppv) -> S_OK\n", .{});
+        return HResult.S_OK;
     }
     fn stubTiling(_: *anyopaque, _: ?*anyopaque, _: ?*u32, _: ?*anyopaque, _: ?*anyopaque, _: ?*u32, _: u32, _: ?*anyopaque) callconv(win_cc) void {}
-    fn stubPipeLib(_: *anyopaque, _: ?*const anyopaque, _: usize, _: *const abi.Guid, _: ?*?*anyopaque) callconv(win_cc) i32 {
-        return HResult.E_NOTIMPL;
+    fn stubPipeLib(_: *anyopaque, _: ?*const anyopaque, _: usize, _: *const abi.Guid, ppv: ?*?*anyopaque) callconv(win_cc) i32 {
+        trace.log("bitters-d3d12: CreatePipelineLibrary -> DXGI_ERROR_UNSUPPORTED\n", .{});
+        if (ppv) |p| p.* = null;
+        return @bitCast(@as(u32, 0x887A0004)); // DXGI_ERROR_UNSUPPORTED
     }
     fn stubMultiFence(_: *anyopaque, _: ?[*]const ?*anyopaque, _: ?[*]const u64, _: u32, _: u32, h_ev: ?*anyopaque) callconv(win_cc) i32 {
         if (h_ev) |ev| _ = Win32Sync.SetEvent(ev);
@@ -3670,8 +3950,375 @@ pub const Device12 = struct {
     fn stubResPrio(_: *anyopaque, _: u32, _: ?[*]const ?*anyopaque, _: ?[*]const u32) callconv(win_cc) i32 {
         return HResult.S_OK;
     }
-    fn stubPipeStream(_: *anyopaque, _: ?*const anyopaque, _: *const abi.Guid, _: ?*?*anyopaque) callconv(win_cc) i32 {
+    fn createPipelineStateStream(
+        raw: *anyopaque,
+        stream_desc_raw: ?*const anyopaque,
+        riid: *const abi.Guid,
+        ppv: ?*?*anyopaque,
+    ) callconv(win_cc) i32 {
+        const self: *Device12 = @ptrCast(@alignCast(raw));
+        const out_ppv = ppv orelse return HResult.E_INVALIDARG;
+        const sdesc: *const d3d.D3D12_PIPELINE_STATE_STREAM_DESC = @ptrCast(@alignCast(stream_desc_raw orelse {
+            out_ppv.* = null;
+            return HResult.E_INVALIDARG;
+        }));
+        const base_ptr = sdesc.pPipelineStateSubobjectStream orelse {
+            out_ppv.* = null;
+            return HResult.E_INVALIDARG;
+        };
+        const bytes: [*]const u8 = @ptrCast(base_ptr);
+        const total = sdesc.SizeInBytes;
+
+        var gdesc = d3d.D3D12_GRAPHICS_PIPELINE_STATE_DESC{};
+        var cdesc = d3d.D3D12_COMPUTE_PIPELINE_STATE_DESC{};
+        var has_cs = false;
+
+        var off: usize = 0;
+        while (off + 4 <= total) {
+            const stype = std.mem.readInt(u32, bytes[off..][0..4], .little);
+            off += 4;
+            switch (stype) {
+                0 => { // ROOT_SIGNATURE (*anyopaque)
+                    off = std.mem.alignForward(usize, off, @alignOf(usize));
+                    if (off + @sizeOf(?*anyopaque) > total) break;
+                    const rs: ?*anyopaque = @ptrFromInt(std.mem.readInt(usize, bytes[off..][0..@sizeOf(usize)], .little));
+                    gdesc.pRootSignature = rs;
+                    cdesc.pRootSignature = rs;
+                    off += @sizeOf(?*anyopaque);
+                },
+                1, 2, 3, 4, 5, 6, 24, 25 => { // VS, PS, DS, HS, GS, CS, AS, MS (D3D12_SHADER_BYTECODE)
+                    off = std.mem.alignForward(usize, off, @alignOf(d3d.D3D12_SHADER_BYTECODE));
+                    if (off + @sizeOf(d3d.D3D12_SHADER_BYTECODE) > total) break;
+                    var bc = d3d.D3D12_SHADER_BYTECODE{};
+                    @memcpy(std.mem.asBytes(&bc), bytes[off..][0..@sizeOf(d3d.D3D12_SHADER_BYTECODE)]);
+                    switch (stype) {
+                        1 => gdesc.VS = bc,
+                        2 => gdesc.PS = bc,
+                        3 => gdesc.DS = bc,
+                        4 => gdesc.HS = bc,
+                        5 => gdesc.GS = bc,
+                        6 => {
+                            cdesc.CS = bc;
+                            has_cs = true;
+                        },
+                        else => {},
+                    }
+                    off += @sizeOf(d3d.D3D12_SHADER_BYTECODE);
+                },
+                7 => { // STREAM_OUTPUT
+                    off = std.mem.alignForward(usize, off, @alignOf(d3d.D3D12_STREAM_OUTPUT_DESC));
+                    if (off + @sizeOf(d3d.D3D12_STREAM_OUTPUT_DESC) > total) break;
+                    @memcpy(std.mem.asBytes(&gdesc.StreamOutput), bytes[off..][0..@sizeOf(d3d.D3D12_STREAM_OUTPUT_DESC)]);
+                    off += @sizeOf(d3d.D3D12_STREAM_OUTPUT_DESC);
+                },
+                8 => { // BLEND
+                    off = std.mem.alignForward(usize, off, @alignOf(d3d.D3D12_BLEND_DESC));
+                    if (off + @sizeOf(d3d.D3D12_BLEND_DESC) > total) break;
+                    @memcpy(std.mem.asBytes(&gdesc.BlendState), bytes[off..][0..@sizeOf(d3d.D3D12_BLEND_DESC)]);
+                    off += @sizeOf(d3d.D3D12_BLEND_DESC);
+                },
+                9 => { // SAMPLE_MASK
+                    if (off + 4 > total) break;
+                    gdesc.SampleMask = std.mem.readInt(u32, bytes[off..][0..4], .little);
+                    off += 4;
+                },
+                10 => { // RASTERIZER
+                    off = std.mem.alignForward(usize, off, @alignOf(d3d.D3D12_RASTERIZER_DESC));
+                    if (off + @sizeOf(d3d.D3D12_RASTERIZER_DESC) > total) break;
+                    @memcpy(std.mem.asBytes(&gdesc.RasterizerState), bytes[off..][0..@sizeOf(d3d.D3D12_RASTERIZER_DESC)]);
+                    off += @sizeOf(d3d.D3D12_RASTERIZER_DESC);
+                },
+                11 => { // DEPTH_STENCIL
+                    off = std.mem.alignForward(usize, off, @alignOf(d3d.D3D12_DEPTH_STENCIL_DESC));
+                    if (off + @sizeOf(d3d.D3D12_DEPTH_STENCIL_DESC) > total) break;
+                    @memcpy(std.mem.asBytes(&gdesc.DepthStencilState), bytes[off..][0..@sizeOf(d3d.D3D12_DEPTH_STENCIL_DESC)]);
+                    off += @sizeOf(d3d.D3D12_DEPTH_STENCIL_DESC);
+                },
+                12 => { // INPUT_LAYOUT
+                    off = std.mem.alignForward(usize, off, @alignOf(d3d.D3D12_INPUT_LAYOUT_DESC));
+                    if (off + @sizeOf(d3d.D3D12_INPUT_LAYOUT_DESC) > total) break;
+                    @memcpy(std.mem.asBytes(&gdesc.InputLayout), bytes[off..][0..@sizeOf(d3d.D3D12_INPUT_LAYOUT_DESC)]);
+                    off += @sizeOf(d3d.D3D12_INPUT_LAYOUT_DESC);
+                },
+                13 => { // IB_STRIP_CUT_VALUE
+                    if (off + 4 > total) break;
+                    gdesc.IBStripCutValue = std.mem.readInt(u32, bytes[off..][0..4], .little);
+                    off += 4;
+                },
+                14 => { // PRIMITIVE_TOPOLOGY
+                    if (off + 4 > total) break;
+                    gdesc.PrimitiveTopologyType = @enumFromInt(std.mem.readInt(u32, bytes[off..][0..4], .little));
+                    off += 4;
+                },
+                15 => { // RENDER_TARGET_FORMATS
+                    off = std.mem.alignForward(usize, off, @alignOf(d3d.D3D12_RT_FORMAT_ARRAY));
+                    if (off + @sizeOf(d3d.D3D12_RT_FORMAT_ARRAY) > total) break;
+                    var rt_arr = d3d.D3D12_RT_FORMAT_ARRAY{};
+                    @memcpy(std.mem.asBytes(&rt_arr), bytes[off..][0..@sizeOf(d3d.D3D12_RT_FORMAT_ARRAY)]);
+                    gdesc.RTVFormats = rt_arr.RTFormats;
+                    gdesc.NumRenderTargets = @min(rt_arr.NumRenderTargets, 8);
+                    off += @sizeOf(d3d.D3D12_RT_FORMAT_ARRAY);
+                },
+                16 => { // DEPTH_STENCIL_FORMAT
+                    if (off + 4 > total) break;
+                    gdesc.DSVFormat = @enumFromInt(std.mem.readInt(u32, bytes[off..][0..4], .little));
+                    off += 4;
+                },
+                17 => { // SAMPLE_DESC
+                    off = std.mem.alignForward(usize, off, @alignOf(dxgi.DXGI_SAMPLE_DESC));
+                    if (off + @sizeOf(dxgi.DXGI_SAMPLE_DESC) > total) break;
+                    @memcpy(std.mem.asBytes(&gdesc.SampleDesc), bytes[off..][0..@sizeOf(dxgi.DXGI_SAMPLE_DESC)]);
+                    off += @sizeOf(dxgi.DXGI_SAMPLE_DESC);
+                },
+                18 => { // NODE_MASK
+                    if (off + 4 > total) break;
+                    const nm = std.mem.readInt(u32, bytes[off..][0..4], .little);
+                    gdesc.NodeMask = nm;
+                    cdesc.NodeMask = nm;
+                    off += 4;
+                },
+                19 => { // CACHED_PSO
+                    off = std.mem.alignForward(usize, off, @alignOf(d3d.D3D12_CACHED_PIPELINE_STATE));
+                    if (off + @sizeOf(d3d.D3D12_CACHED_PIPELINE_STATE) > total) break;
+                    off += @sizeOf(d3d.D3D12_CACHED_PIPELINE_STATE);
+                },
+                20 => { // FLAGS
+                    if (off + 4 > total) break;
+                    const fl = std.mem.readInt(u32, bytes[off..][0..4], .little);
+                    gdesc.Flags = fl;
+                    cdesc.Flags = fl;
+                    off += 4;
+                },
+                21 => { // DEPTH_STENCIL1 (D3D12_DEPTH_STENCIL_DESC + i32 DepthBoundsTestEnable)
+                    off = std.mem.alignForward(usize, off, @alignOf(d3d.D3D12_DEPTH_STENCIL_DESC));
+                    const sz = @sizeOf(d3d.D3D12_DEPTH_STENCIL_DESC) + 4;
+                    if (off + sz > total) break;
+                    @memcpy(std.mem.asBytes(&gdesc.DepthStencilState), bytes[off..][0..@sizeOf(d3d.D3D12_DEPTH_STENCIL_DESC)]);
+                    off += sz;
+                },
+                22 => { // VIEW_INSTANCING (u32 + ptr + u32 = 24 bytes on Win64)
+                    off = std.mem.alignForward(usize, off, @alignOf(usize));
+                    const sz: usize = @sizeOf(usize) * 3;
+                    if (off + sz > total) break;
+                    off += sz;
+                },
+                26 => { // DEPTH_STENCIL2 (60 bytes)
+                    if (off + 60 > total) break;
+                    off += 60;
+                },
+                27, 28 => { // RASTERIZER1 / RASTERIZER2 (40 bytes)
+                    if (off + 40 > total) break;
+                    off += 40;
+                },
+                else => break,
+            }
+            off = std.mem.alignForward(usize, off, @alignOf(usize));
+        }
+
+        const pso = if (has_cs)
+            (PipelineState12.createCompute(self, &cdesc) catch return HResult.E_OUTOFMEMORY)
+        else
+            (PipelineState12.createGraphics(self, &gdesc) catch return HResult.E_OUTOFMEMORY);
+        const hr = PipelineState12.qi(@ptrCast(pso), riid, out_ppv);
+        _ = PipelineState12.release(@ptrCast(pso));
+        return hr;
+    }
+    fn stubProtectedSession(_: *anyopaque, _: ?*const anyopaque, _: *const abi.Guid, ppv: ?*?*anyopaque) callconv(win_cc) i32 {
+        if (ppv) |p| p.* = null;
         return HResult.E_NOTIMPL;
+    }
+
+    // ID3D12Device5..10 implementations
+    fn createLifetimeTracker(_: *anyopaque, _: ?*anyopaque, _: *const abi.Guid, ppv: ?*?*anyopaque) callconv(win_cc) i32 {
+        if (ppv) |p| p.* = null;
+        return HResult.E_NOTIMPL;
+    }
+    fn removeDevice(_: *anyopaque) callconv(win_cc) void {}
+    fn enumerateMetaCommands(_: *anyopaque, num: *u32, _: ?*anyopaque) callconv(win_cc) i32 {
+        num.* = 0;
+        return HResult.S_OK;
+    }
+    fn enumerateMetaCommandParams(_: *anyopaque, _: *const abi.Guid, _: u32, total: ?*usize, count: ?*u32, _: ?*anyopaque) callconv(win_cc) i32 {
+        if (total) |t| t.* = 0;
+        if (count) |c| c.* = 0;
+        return HResult.E_NOTIMPL;
+    }
+    fn createMetaCommand(_: *anyopaque, _: *const abi.Guid, _: u32, _: ?*const anyopaque, _: usize, _: *const abi.Guid, ppv: ?*?*anyopaque) callconv(win_cc) i32 {
+        if (ppv) |p| p.* = null;
+        return HResult.E_NOTIMPL;
+    }
+    fn createStateObject(_: *anyopaque, _: ?*const anyopaque, _: *const abi.Guid, ppv: ?*?*anyopaque) callconv(win_cc) i32 {
+        if (ppv) |p| p.* = null;
+        return HResult.E_NOTIMPL;
+    }
+    fn getRtPrebuildInfo(_: *anyopaque, _: ?*const anyopaque, info_raw: ?*anyopaque) callconv(win_cc) void {
+        if (info_raw) |p| {
+            const out: *[3]u64 = @ptrCast(@alignCast(p));
+            out.* = .{ 256, 256, 256 };
+        }
+    }
+    fn checkDriverMatchingId(_: *anyopaque, _: u32, _: ?*const anyopaque) callconv(win_cc) u32 {
+        return 0; // D3D12_DRIVER_MATCHING_IDENTIFIER_COMPATIBLE_WITH_DEVICE
+    }
+    fn setBackgroundProcMode(_: *anyopaque, _: u32, _: u32, _: ?*anyopaque, further: ?*i32) callconv(win_cc) i32 {
+        if (further) |f| f.* = 0;
+        return HResult.S_OK;
+    }
+    fn addToStateObject(_: *anyopaque, _: ?*const anyopaque, _: ?*anyopaque, _: *const abi.Guid, ppv: ?*?*anyopaque) callconv(win_cc) i32 {
+        if (ppv) |p| p.* = null;
+        return HResult.E_NOTIMPL;
+    }
+    fn desc1ToDesc(d1: *const d3d.D3D12_RESOURCE_DESC1) d3d.D3D12_RESOURCE_DESC {
+        return .{
+            .Dimension = d1.Dimension,
+            .Alignment = d1.Alignment,
+            .Width = d1.Width,
+            .Height = d1.Height,
+            .DepthOrArraySize = d1.DepthOrArraySize,
+            .MipLevels = d1.MipLevels,
+            .Format = d1.Format,
+            .SampleDesc = d1.SampleDesc,
+            .Layout = d1.Layout,
+            .Flags = d1.Flags,
+        };
+    }
+    fn getResourceAllocationInfo2(
+        raw: *anyopaque,
+        out: *d3d.D3D12_RESOURCE_ALLOCATION_INFO,
+        visible_mask: u32,
+        num: u32,
+        descs_opt: ?[*]const d3d.D3D12_RESOURCE_DESC1,
+        info1_opt: ?*anyopaque,
+    ) callconv(win_cc) *d3d.D3D12_RESOURCE_ALLOCATION_INFO {
+        _ = raw;
+        _ = visible_mask;
+        var total: u64 = 0;
+        if (descs_opt) |descs| {
+            const info1_slice: ?[*]d3d.D3D12_RESOURCE_ALLOCATION_INFO = if (info1_opt) |p| @ptrCast(@alignCast(p)) else null;
+            for (0..num) |i| {
+                const d = desc1ToDesc(&descs[i]);
+                const sz: u64 = @intCast(d3d12_h.d3d12_core_h__d3d12_resource_byte_size(
+                    @intFromEnum(d.Dimension),
+                    d.Width,
+                    d.Height,
+                    d.DepthOrArraySize,
+                    @intFromEnum(d.Format),
+                ));
+                const aligned = d3d12_h.d3d12_core_h__d3d12_align_up_u64(@max(sz, 65536), 65536);
+                if (info1_slice) |arr| {
+                    // D3D12_RESOURCE_ALLOCATION_INFO1 is { Offset, Alignment, SizeInBytes } (24 bytes)
+                    const p24: [*]u64 = @ptrCast(arr);
+                    p24[i * 3 + 0] = total;
+                    p24[i * 3 + 1] = 65536;
+                    p24[i * 3 + 2] = aligned;
+                }
+                total += aligned;
+            }
+        }
+        out.* = .{ .SizeInBytes = total, .Alignment = 65536 };
+        return out;
+    }
+    fn createCommittedResource2(
+        raw: *anyopaque,
+        hp: *const d3d.D3D12_HEAP_PROPERTIES,
+        flags: u32,
+        d1: *const d3d.D3D12_RESOURCE_DESC1,
+        state: u32,
+        clear_val: ?*const d3d.D3D12_CLEAR_VALUE,
+        _: ?*anyopaque,
+        riid: *const abi.Guid,
+        ppv: ?*?*anyopaque,
+    ) callconv(win_cc) i32 {
+        const d = desc1ToDesc(d1);
+        return createCommittedResource(raw, hp, flags, &d, state, clear_val, riid, ppv);
+    }
+    fn createPlacedResource1(
+        raw: *anyopaque,
+        heap: ?*anyopaque,
+        off: u64,
+        d1: *const d3d.D3D12_RESOURCE_DESC1,
+        state: u32,
+        clear_val: ?*const d3d.D3D12_CLEAR_VALUE,
+        riid: *const abi.Guid,
+        ppv: ?*?*anyopaque,
+    ) callconv(win_cc) i32 {
+        const d = desc1ToDesc(d1);
+        return createPlacedResource(raw, heap, off, &d, state, clear_val, riid, ppv);
+    }
+    fn createSamplerFeedbackUav(_: *anyopaque, _: ?*anyopaque, _: ?*anyopaque, _: d3d.D3D12_CPU_DESCRIPTOR_HANDLE) callconv(win_cc) void {}
+    fn getCopyableFootprints1(
+        raw: *anyopaque,
+        d1: *const d3d.D3D12_RESOURCE_DESC1,
+        first_sub: u32,
+        num_subs: u32,
+        base_off: u64,
+        layouts: ?[*]d3d.D3D12_PLACED_SUBRESOURCE_FOOTPRINT,
+        num_rows: ?[*]u32,
+        row_sizes: ?[*]u64,
+        total_bytes: ?*u64,
+    ) callconv(win_cc) void {
+        const d = desc1ToDesc(d1);
+        getCopyableFootprints(raw, &d, first_sub, num_subs, base_off, layouts, num_rows, row_sizes, total_bytes);
+    }
+    fn createShaderCacheSession(_: *anyopaque, _: ?*const anyopaque, _: *const abi.Guid, ppv: ?*?*anyopaque) callconv(win_cc) i32 {
+        if (ppv) |p| p.* = null;
+        return @bitCast(@as(u32, 0x887A0004)); // DXGI_ERROR_UNSUPPORTED
+    }
+    fn shaderCacheControl(_: *anyopaque, _: u32, _: u32) callconv(win_cc) i32 {
+        return HResult.S_OK;
+    }
+    fn createCommandQueue1(
+        raw: *anyopaque,
+        desc: *const d3d.D3D12_COMMAND_QUEUE_DESC,
+        _: *const abi.Guid,
+        riid: *const abi.Guid,
+        ppv: *?*anyopaque,
+    ) callconv(win_cc) i32 {
+        return createCommandQueue(raw, desc, riid, ppv);
+    }
+    fn createCommittedResource3(
+        raw: *anyopaque,
+        hp: *const d3d.D3D12_HEAP_PROPERTIES,
+        flags: u32,
+        d1: *const d3d.D3D12_RESOURCE_DESC1,
+        layout: u32,
+        clear_val: ?*const d3d.D3D12_CLEAR_VALUE,
+        _: ?*anyopaque,
+        _: u32,
+        _: ?[*]const dxgi.DXGI_FORMAT,
+        riid: *const abi.Guid,
+        ppv: ?*?*anyopaque,
+    ) callconv(win_cc) i32 {
+        const d = desc1ToDesc(d1);
+        return createCommittedResource(raw, hp, flags, &d, layout, clear_val, riid, ppv);
+    }
+    fn createPlacedResource2(
+        raw: *anyopaque,
+        heap: ?*anyopaque,
+        off: u64,
+        d1: *const d3d.D3D12_RESOURCE_DESC1,
+        layout: u32,
+        clear_val: ?*const d3d.D3D12_CLEAR_VALUE,
+        _: u32,
+        _: ?[*]const dxgi.DXGI_FORMAT,
+        riid: *const abi.Guid,
+        ppv: ?*?*anyopaque,
+    ) callconv(win_cc) i32 {
+        const d = desc1ToDesc(d1);
+        return createPlacedResource(raw, heap, off, &d, layout, clear_val, riid, ppv);
+    }
+    fn createReservedResource2(
+        raw: *anyopaque,
+        d: *const d3d.D3D12_RESOURCE_DESC,
+        layout: u32,
+        clear_val: ?*const d3d.D3D12_CLEAR_VALUE,
+        _: ?*anyopaque,
+        _: u32,
+        _: ?[*]const dxgi.DXGI_FORMAT,
+        riid: *const abi.Guid,
+        ppv: ?*?*anyopaque,
+    ) callconv(win_cc) i32 {
+        return createReservedResource(raw, d, layout, clear_val, riid, ppv);
     }
     fn stubOpenHeapAddr(_: *anyopaque, _: ?*const anyopaque, _: *const abi.Guid, _: ?*?*anyopaque) callconv(win_cc) i32 {
         return HResult.E_NOTIMPL;
@@ -3750,22 +4397,44 @@ pub const Device12 = struct {
         .GetCopyableFootprints = getCopyableFootprints,
         .CreateQueryHeap = createQueryHeap,
         .SetStablePowerState = okStable,
-        .CreateCommandSignature = stubCmdSig,
+        .CreateCommandSignature = createCommandSignature,
         .GetResourceTiling = stubTiling,
         .GetAdapterLuid = getAdapterLuid,
         .CreatePipelineLibrary = stubPipeLib,
         .SetEventOnMultipleFenceCompletion = stubMultiFence,
         .SetResidencyPriority = stubResPrio,
-        .CreatePipelineState = stubPipeStream,
+        .CreatePipelineState = createPipelineStateStream,
         .OpenExistingHeapFromAddress = stubOpenHeapAddr,
         .OpenExistingHeapFromFileMapping = stubNotImplShared2,
         .EnqueueMakeResident = stubEnqueueRes,
         .CreateCommandList1 = createCommandList1,
-        .CreateProtectedResourceSession = stubPipeStream,
+        .CreateProtectedResourceSession = stubProtectedSession,
         .CreateCommittedResource1 = createCommittedResource1,
         .CreateHeap1 = createHeap1,
         .CreateReservedResource1 = createReservedResource1,
         .GetResourceAllocationInfo1 = getResourceAllocationInfo1,
+        .CreateLifetimeTracker = createLifetimeTracker,
+        .RemoveDevice = removeDevice,
+        .EnumerateMetaCommands = enumerateMetaCommands,
+        .EnumerateMetaCommandParameters = enumerateMetaCommandParams,
+        .CreateMetaCommand = createMetaCommand,
+        .CreateStateObject = createStateObject,
+        .GetRaytracingAccelerationStructurePrebuildInfo = getRtPrebuildInfo,
+        .CheckDriverMatchingIdentifier = checkDriverMatchingId,
+        .SetBackgroundProcessingMode = setBackgroundProcMode,
+        .AddToStateObject = addToStateObject,
+        .CreateProtectedResourceSession1 = stubProtectedSession,
+        .GetResourceAllocationInfo2 = getResourceAllocationInfo2,
+        .CreateCommittedResource2 = createCommittedResource2,
+        .CreatePlacedResource1 = createPlacedResource1,
+        .CreateSamplerFeedbackUnorderedAccessView = createSamplerFeedbackUav,
+        .GetCopyableFootprints1 = getCopyableFootprints1,
+        .CreateShaderCacheSession = createShaderCacheSession,
+        .ShaderCacheControl = shaderCacheControl,
+        .CreateCommandQueue1 = createCommandQueue1,
+        .CreateCommittedResource3 = createCommittedResource3,
+        .CreatePlacedResource2 = createPlacedResource2,
+        .CreateReservedResource2 = createReservedResource2,
     };
 
     const bridge_vtbl = abi.IBittersVulkanBridgeVtbl{
@@ -3905,6 +4574,7 @@ pub fn d3d12CreateDevice(
     const dev = Device12.create(minimum_feature_level) catch return HResult.E_OUTOFMEMORY;
     const hr = Device12.qi(@ptrCast(dev), id, pp_device.?);
     _ = Device12.release(@ptrCast(dev));
+    trace.log("bitters-d3d12: D3D12CreateDevice fl=0x{x} -> hr=0x{x}\n", .{ @intFromEnum(minimum_feature_level), @as(u32, @bitCast(hr)) });
     return hr;
 }
 
@@ -3930,6 +4600,9 @@ pub fn d3d12GetInterface(rclsid: ?*const abi.Guid, riid: ?*const abi.Guid, ppv: 
         _ = SdkConfiguration12.release(@ptrCast(cfg));
         return hr;
     }
+    trace.log("bitters-d3d12: d3d12GetInterface E_NOINTERFACE clsid={{{x:0>8}-{x:0>4}-{x:0>4}}} riid={{{x:0>8}-{x:0>4}-{x:0>4}}}\n", .{
+        clsid.data1, clsid.data2, clsid.data3, id.data1, id.data2, id.data3,
+    });
     ppv.?.* = null;
     return HResult.E_NOINTERFACE;
 }

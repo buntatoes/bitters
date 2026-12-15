@@ -237,6 +237,43 @@ pub const DXGI_ADAPTER_DESC1 = extern struct {
     Flags: u32 = 0,
 };
 
+pub const DXGI_ADAPTER_DESC2 = extern struct {
+    Description: [128]u16 = @splat(0),
+    VendorId: u32 = 0,
+    DeviceId: u32 = 0,
+    SubSysId: u32 = 0,
+    Revision: u32 = 0,
+    DedicatedVideoMemory: usize = 0,
+    DedicatedSystemMemory: usize = 0,
+    SharedSystemMemory: usize = 0,
+    AdapterLuid: LUID = .{},
+    Flags: u32 = 0,
+    GraphicsPreemptionGranularity: u32 = 0,
+    ComputePreemptionGranularity: u32 = 0,
+};
+
+pub const DXGI_ADAPTER_DESC3 = extern struct {
+    Description: [128]u16 = @splat(0),
+    VendorId: u32 = 0,
+    DeviceId: u32 = 0,
+    SubSysId: u32 = 0,
+    Revision: u32 = 0,
+    DedicatedVideoMemory: usize = 0,
+    DedicatedSystemMemory: usize = 0,
+    SharedSystemMemory: usize = 0,
+    AdapterLuid: LUID = .{},
+    Flags: u32 = 0,
+    GraphicsPreemptionGranularity: u32 = 0,
+    ComputePreemptionGranularity: u32 = 0,
+};
+
+pub const DXGI_QUERY_VIDEO_MEMORY_INFO = extern struct {
+    Budget: u64 = 0,
+    CurrentUsage: u64 = 0,
+    AvailableForReservation: u64 = 0,
+    CurrentReservation: u64 = 0,
+};
+
 pub const DXGI_OUTPUT_DESC = extern struct {
     DeviceName: [32]u16 = @splat(0),
     DesktopCoordinates: RECT = .{},

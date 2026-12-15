@@ -10,6 +10,7 @@ const vk = @import("../vk/types.zig");
 const vk_loader = @import("../vk/loader.zig");
 const vk_vendor = @import("../vk/vendor.zig");
 const dxgi = @import("types.zig");
+const trace = @import("../d3d11/trace.zig");
 const adapter_h = @import("adapter_core_h");
 
 const win_cc = abi.win_cc;
@@ -40,7 +41,7 @@ pub const IDXGIOutputVtbl = extern struct {
     GetFrameStatistics: *const fn (*anyopaque, *dxgi.DXGI_FRAME_STATISTICS) callconv(win_cc) i32,
 };
 
-pub const IDXGIAdapter1Vtbl = extern struct {
+pub const IDXGIAdapter4Vtbl = extern struct {
     // IUnknown (0..2)
     QueryInterface: *const fn (*anyopaque, *const abi.Guid, *?*anyopaque) callconv(win_cc) i32,
     AddRef: *const fn (*anyopaque) callconv(win_cc) u32,
@@ -55,9 +56,21 @@ pub const IDXGIAdapter1Vtbl = extern struct {
     GetDesc: *const fn (*anyopaque, *dxgi.DXGI_ADAPTER_DESC) callconv(win_cc) i32,
     CheckInterfaceSupport: *const fn (*anyopaque, *const abi.Guid, ?*i64) callconv(win_cc) i32,
     // IDXGIAdapter1 (10)
-    // Twelve COM vtable slots just to ask a chunk of angry sand what its goddamn name is.
     GetDesc1: *const fn (*anyopaque, *dxgi.DXGI_ADAPTER_DESC1) callconv(win_cc) i32,
+    // IDXGIAdapter2 (11)
+    GetDesc2: *const fn (*anyopaque, *dxgi.DXGI_ADAPTER_DESC2) callconv(win_cc) i32,
+    // IDXGIAdapter3 (12..17)
+    RegisterHardwareContentProtectionTeardownStatusEvent: *const fn (*anyopaque, ?*anyopaque, *u32) callconv(win_cc) i32,
+    UnregisterHardwareContentProtectionTeardownStatus: *const fn (*anyopaque, u32) callconv(win_cc) void,
+    QueryVideoMemoryInfo: *const fn (*anyopaque, u32, u32, *dxgi.DXGI_QUERY_VIDEO_MEMORY_INFO) callconv(win_cc) i32,
+    SetVideoMemoryReservation: *const fn (*anyopaque, u32, u32, u64) callconv(win_cc) i32,
+    RegisterVideoMemoryBudgetChangeNotificationEvent: *const fn (*anyopaque, ?*anyopaque, *u32) callconv(win_cc) i32,
+    UnregisterVideoMemoryBudgetChangeNotification: *const fn (*anyopaque, u32) callconv(win_cc) void,
+    // IDXGIAdapter4 (18)
+    GetDesc3: *const fn (*anyopaque, *dxgi.DXGI_ADAPTER_DESC3) callconv(win_cc) i32,
 };
+
+pub const IDXGIAdapter1Vtbl = IDXGIAdapter4Vtbl;
 
 comptime {
     abi.assertVtableCount(IDXGIOutputVtbl, 19);
@@ -66,11 +79,14 @@ comptime {
     abi.assertVtableSlot(IDXGIOutputVtbl, "WaitForVBlank", 10);
     abi.assertVtableSlot(IDXGIOutputVtbl, "GetFrameStatistics", 18);
 
-    abi.assertVtableCount(IDXGIAdapter1Vtbl, 11);
-    abi.assertVtableSlot(IDXGIAdapter1Vtbl, "EnumOutputs", 7);
-    abi.assertVtableSlot(IDXGIAdapter1Vtbl, "GetDesc", 8);
-    abi.assertVtableSlot(IDXGIAdapter1Vtbl, "CheckInterfaceSupport", 9);
-    abi.assertVtableSlot(IDXGIAdapter1Vtbl, "GetDesc1", 10);
+    abi.assertVtableCount(IDXGIAdapter4Vtbl, 19);
+    abi.assertVtableSlot(IDXGIAdapter4Vtbl, "EnumOutputs", 7);
+    abi.assertVtableSlot(IDXGIAdapter4Vtbl, "GetDesc", 8);
+    abi.assertVtableSlot(IDXGIAdapter4Vtbl, "CheckInterfaceSupport", 9);
+    abi.assertVtableSlot(IDXGIAdapter4Vtbl, "GetDesc1", 10);
+    abi.assertVtableSlot(IDXGIAdapter4Vtbl, "GetDesc2", 11);
+    abi.assertVtableSlot(IDXGIAdapter4Vtbl, "QueryVideoMemoryInfo", 14);
+    abi.assertVtableSlot(IDXGIAdapter4Vtbl, "GetDesc3", 18);
 }
 
 pub const HostDisplayInfo = struct {
@@ -438,12 +454,20 @@ pub const Adapter = extern struct {
         if (riid.eql(abi.IID.IUnknown) or
             riid.eql(abi.IID.IDXGIObject) or
             riid.eql(abi.IID.IDXGIAdapter) or
-            riid.eql(abi.IID.IDXGIAdapter1))
+            riid.eql(abi.IID.IDXGIAdapter1) or
+            riid.eql(abi.IID.IDXGIAdapter2) or
+            riid.eql(abi.IID.IDXGIAdapter3) or
+            riid.eql(abi.IID.IDXGIAdapter4))
         {
             _ = self.refs.addRef();
             ppv.* = self;
             return HResult.S_OK;
         }
+        trace.log("bitters-dxgi: Adapter.QI E_NOINTERFACE {{{x:0>8}-{x:0>4}-{x:0>4}-{x:0>2}{x:0>2}-{x:0>2}{x:0>2}{x:0>2}{x:0>2}{x:0>2}{x:0>2}}}\n", .{
+            riid.data1, riid.data2, riid.data3,
+            riid.data4[0], riid.data4[1], riid.data4[2], riid.data4[3],
+            riid.data4[4], riid.data4[5], riid.data4[6], riid.data4[7],
+        });
         ppv.* = null;
         return HResult.E_NOINTERFACE;
     }
@@ -530,9 +554,79 @@ pub const Adapter = extern struct {
         dxgi.copyAsciiToUtf16(128, &desc.Description, &self.name);
         return HResult.S_OK;
     }
+
+    fn getDesc2(self_raw: *anyopaque, desc: *dxgi.DXGI_ADAPTER_DESC2) callconv(win_cc) i32 {
+        const self = fromOpaque(self_raw);
+        desc.* = .{
+            .VendorId = self.vendor_id,
+            .DeviceId = self.device_id,
+            .DedicatedVideoMemory = @intCast(@min(self.dedicated_vram, std.math.maxInt(usize))),
+            .DedicatedSystemMemory = 0,
+            .SharedSystemMemory = @intCast(@min(self.shared_mem, std.math.maxInt(usize))),
+            .AdapterLuid = .{ .LowPart = self.luid_low, .HighPart = 0 },
+            .Flags = 0,
+            .GraphicsPreemptionGranularity = 0,
+            .ComputePreemptionGranularity = 0,
+        };
+        dxgi.copyAsciiToUtf16(128, &desc.Description, &self.name);
+        return HResult.S_OK;
+    }
+
+    fn registerTeardownEvent(_: *anyopaque, _: ?*anyopaque, cookie: *u32) callconv(win_cc) i32 {
+        cookie.* = 1;
+        return HResult.S_OK;
+    }
+
+    fn unregisterTeardownEvent(_: *anyopaque, _: u32) callconv(win_cc) void {}
+
+    fn queryVideoMemoryInfo(
+        self_raw: *anyopaque,
+        _: u32,
+        segment_group: u32,
+        info: *dxgi.DXGI_QUERY_VIDEO_MEMORY_INFO,
+    ) callconv(win_cc) i32 {
+        const self = fromOpaque(self_raw);
+        const total = if (segment_group == 0) self.dedicated_vram else self.shared_mem;
+        const budget = if (total > 0) (total * 9) / 10 else @as(u64, 4) * 1024 * 1024 * 1024;
+        info.* = .{
+            .Budget = budget,
+            .CurrentUsage = 0,
+            .AvailableForReservation = budget / 2,
+            .CurrentReservation = 0,
+        };
+        return HResult.S_OK;
+    }
+
+    fn setVideoMemoryReservation(_: *anyopaque, _: u32, _: u32, _: u64) callconv(win_cc) i32 {
+        return HResult.S_OK;
+    }
+
+    fn registerBudgetEvent(_: *anyopaque, _: ?*anyopaque, cookie: *u32) callconv(win_cc) i32 {
+        cookie.* = 2;
+        return HResult.S_OK;
+    }
+
+    fn unregisterBudgetEvent(_: *anyopaque, _: u32) callconv(win_cc) void {}
+
+    fn getDesc3(self_raw: *anyopaque, desc: *dxgi.DXGI_ADAPTER_DESC3) callconv(win_cc) i32 {
+        const self = fromOpaque(self_raw);
+        desc.* = .{
+            .VendorId = self.vendor_id,
+            .DeviceId = self.device_id,
+            .DedicatedVideoMemory = @intCast(@min(self.dedicated_vram, std.math.maxInt(usize))),
+            .DedicatedSystemMemory = 0,
+            .SharedSystemMemory = @intCast(@min(self.shared_mem, std.math.maxInt(usize))),
+            .AdapterLuid = .{ .LowPart = self.luid_low, .HighPart = 0 },
+            .Flags = 0,
+            .GraphicsPreemptionGranularity = 0,
+            .ComputePreemptionGranularity = 0,
+        };
+        dxgi.copyAsciiToUtf16(128, &desc.Description, &self.name);
+        return HResult.S_OK;
+    }
 };
 
-const adapter_vtbl = IDXGIAdapter1Vtbl{
+const adapter_vtbl = IDXGIAdapter4Vtbl{
     .QueryInterface = Adapter.queryInterface,
     .AddRef = Adapter.addRef,
     .Release = Adapter.release,
@@ -544,4 +638,12 @@ const adapter_vtbl = IDXGIAdapter1Vtbl{
     .GetDesc = Adapter.getDesc,
     .CheckInterfaceSupport = Adapter.checkInterfaceSupport,
     .GetDesc1 = Adapter.getDesc1,
+    .GetDesc2 = Adapter.getDesc2,
+    .RegisterHardwareContentProtectionTeardownStatusEvent = Adapter.registerTeardownEvent,
+    .UnregisterHardwareContentProtectionTeardownStatus = Adapter.unregisterTeardownEvent,
+    .QueryVideoMemoryInfo = Adapter.queryVideoMemoryInfo,
+    .SetVideoMemoryReservation = Adapter.setVideoMemoryReservation,
+    .RegisterVideoMemoryBudgetChangeNotificationEvent = Adapter.registerBudgetEvent,
+    .UnregisterVideoMemoryBudgetChangeNotification = Adapter.unregisterBudgetEvent,
+    .GetDesc3 = Adapter.getDesc3,
 };
