@@ -649,7 +649,7 @@ test "contract: strict swapchain caps clamping, HDR10 ST2084, fifo_latest_ready_
     try std.testing.expect(ident.VendorId != 0x1002 or ident.DeviceId != 0x744C);
 }
 
-test "contract: sleep-based frame pacer (BITTERS_MAX_FPS / PISCO_FPS_LIMIT) 500 FPS ceiling and interval math" {
+test "contract: sleep-based frame pacer (BITTERS_MAX_FPS / SHOCHU_FPS_LIMIT) 500 FPS ceiling and interval math" {
     // Unset defaults to 500 FPS safety ceiling (2.0 ms) for unlocked SyncInterval==0 swapchains
     try std.testing.expectEqual(@as(u32, 500), swapchain_mod.parseFpsLimit(null, null));
     try std.testing.expectEqual(@as(u32, 500), swapchain_mod.parseFpsLimit("", ""));
@@ -668,7 +668,7 @@ test "contract: sleep-based frame pacer (BITTERS_MAX_FPS / PISCO_FPS_LIMIT) 500 
     try std.testing.expectEqual(@as(u32, 0), swapchain_mod.parseFpsLimit("UNLIMITED", null));
     try std.testing.expectEqual(@as(u64, 0), swapchain_mod.frameIntervalNs(0));
 
-    // Fallback to PISCO_FPS_LIMIT when BITTERS_MAX_FPS is unset, and explicit BITTERS_MAX_FPS override
+    // Fallback to SHOCHU_FPS_LIMIT when BITTERS_MAX_FPS is unset, and explicit BITTERS_MAX_FPS override
     try std.testing.expectEqual(@as(u32, 60), swapchain_mod.parseFpsLimit(null, "60"));
     try std.testing.expectEqual(@as(u32, 144), swapchain_mod.parseFpsLimit("144", "60"));
     try std.testing.expectEqual(@as(u64, 16_666_666), swapchain_mod.frameIntervalNs(60));

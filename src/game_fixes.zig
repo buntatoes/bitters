@@ -80,7 +80,7 @@ pub fn initFromProcess() void {
 
     var app_buf: [64]u8 = @splat(0);
     var app_len: usize = 0;
-    const app_vars = [_][*:0]const u8{ "PISCO_APPID", "STEAM_COMPAT_APP_ID", "SteamAppId" };
+    const app_vars = [_][*:0]const u8{ "SHOCHU_APPID", "STEAM_COMPAT_APP_ID", "SteamAppId" };
     for (app_vars) |vname| {
         const n = k32.GetEnvironmentVariableA(vname, &app_buf, app_buf.len);
         if (n > 0 and n < app_buf.len) {
@@ -90,7 +90,7 @@ pub fn initFromProcess() void {
     }
 
     var eng_buf: [64]u8 = @splat(0);
-    const eng_n = k32.GetEnvironmentVariableA("PISCO_ENGINE", &eng_buf, eng_buf.len);
+    const eng_n = k32.GetEnvironmentVariableA("SHOCHU_ENGINE", &eng_buf, eng_buf.len);
     const eng_slice: []const u8 = if (eng_n > 0 and eng_n < eng_buf.len) eng_buf[0..eng_n] else "";
 
     var exe_buf: [512]u8 = @splat(0);
@@ -225,7 +225,7 @@ test "bitters game_fixes enforces Core -> Engine -> Game policy inheritance and 
     try std.testing.expectEqual(EngineKind.ue4, activeProfile().engine);
     try std.testing.expect(activePolicy().enable_geometry_shaders);
 
-    // Unregistered title with PISCO_ENGINE=ue4 inherits Tier 2 UE4 engine policy cleanly
+    // Unregistered title with SHOCHU_ENGINE=ue4 inherits Tier 2 UE4 engine policy cleanly
     setActiveProcessWithEngine("1304930", "TOTClient-Win64-Shipping.exe", "ue4");
     try std.testing.expectEqual(EngineKind.ue4, activeEngine().kind);
     try std.testing.expectEqualStrings("Unreal Engine 4", activeEngine().name);

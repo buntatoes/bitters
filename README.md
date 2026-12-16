@@ -5,7 +5,7 @@
 <h1 align="center">Bitters</h1>
 
 <p align="center">
-  <strong>Direct3D 8–12 and DXGI to Vulkan translation layer for <a href="https://github.com/buntatoes/pisco">Pisco</a> and <a href="https://github.com/buntatoes/shochu">Shochu</a> on FreeBSD.</strong>
+  <strong>Direct3D 8–12 and DXGI to Vulkan translation layer for <a href="https://github.com/buntatoes/shochu">Shochu</a> on FreeBSD.</strong>
 </p>
 
 <p align="center">
@@ -33,7 +33,7 @@ Bitters implements DXGI and Direct3D 8–12 on top of Vulkan 1.3 and 1.4. It is 
 
 | Branch | Purpose |
 | :--- | :--- |
-| `stable` | Tested milestone snapshots for Pisco integration. |
+| `stable` | Tested milestone snapshots for Shochu integration. |
 | `unstable` | Active development and API bring-up. |
 
 ## Building & Testing
@@ -65,9 +65,8 @@ Build options:
 
 ## Ecosystem
 
-Bitters is the graphics layer of the Pisco compatibility stack:
+Bitters is the graphics layer of the Shochu compatibility stack:
 
-- [Pisco](https://github.com/buntatoes/pisco): Compatibility tool, launcher, and prefix tooling.
 - [Shochu](https://github.com/buntatoes/shochu): Windows compatibility runtime.
 - [Tonic](https://github.com/buntatoes/tonic): SAPI 5 speech synthesis and recognition runtime.
 - [Coupe](https://github.com/buntatoes/coupe), [Potato](https://github.com/buntatoes/potato), and [Tumbler](https://github.com/buntatoes/tumbler): Companion geometry, OpenXR, and AV1 decoder libraries.

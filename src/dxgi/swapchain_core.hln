@@ -124,12 +124,12 @@ def parse_fps_str(ptr: Ptr[U8], len: Usize) -> U32
   return val.to_u32
 end
 
-def swapchain_parse_fps_limit(bitters_ptr: Ptr[U8], bitters_len: Usize, pisco_ptr: Ptr[U8], pisco_len: Usize) -> U32
+def swapchain_parse_fps_limit(bitters_ptr: Ptr[U8], bitters_len: Usize, shochu_ptr: Ptr[U8], shochu_len: Usize) -> U32
   r1: U32 = parse_fps_str(bitters_ptr, bitters_len)
   if r1 != 0xFFFFFFFF
     return r1
   end
-  r2: U32 = parse_fps_str(pisco_ptr, pisco_len)
+  r2: U32 = parse_fps_str(shochu_ptr, shochu_len)
   if r2 != 0xFFFFFFFF
     return r2
   end

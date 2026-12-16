@@ -24,13 +24,13 @@ const HResult = abi.HResult;
 pub const MAX_FPS_CEILING: u32 = 500;
 pub const DEFAULT_MAX_FPS: u32 = 500;
 
-/// Parses `BITTERS_MAX_FPS` (falling back to `PISCO_FPS_LIMIT`) via native H (`swapchain_core.hln`).
-pub fn parseFpsLimit(bitters_max_fps: ?[]const u8, pisco_fps_limit: ?[]const u8) u32 {
+/// Parses `BITTERS_MAX_FPS` (falling back to `SHOCHU_FPS_LIMIT`) via native H (`swapchain_core.hln`).
+pub fn parseFpsLimit(bitters_max_fps: ?[]const u8, shochu_fps_limit: ?[]const u8) u32 {
     const bp: [*c]u8 = if (bitters_max_fps) |b| (if (b.len == 0) null else @constCast(b.ptr)) else null;
     const bl: usize = if (bitters_max_fps) |b| b.len else 0;
-    const pp: [*c]u8 = if (pisco_fps_limit) |p| (if (p.len == 0) null else @constCast(p.ptr)) else null;
-    const pl: usize = if (pisco_fps_limit) |p| p.len else 0;
-    return sc_h.swapchain_core_h__swapchain_parse_fps_limit(bp, bl, pp, pl);
+    const sp: [*c]u8 = if (shochu_fps_limit) |s| (if (s.len == 0) null else @constCast(s.ptr)) else null;
+    const sl: usize = if (shochu_fps_limit) |s| s.len else 0;
+    return sc_h.swapchain_core_h__swapchain_parse_fps_limit(bp, bl, sp, sl);
 }
 
 /// Returns the target frame interval in nanoseconds for `fps_limit` (0 when disabled).
@@ -92,8 +92,8 @@ fn queryConfiguredFpsLimit() u32 {
     var b1: [32]u8 = undefined;
     var b2: [32]u8 = undefined;
     const bitters_env = readSwapchainEnvVar("BITTERS_MAX_FPS", &b1);
-    const pisco_env = readSwapchainEnvVar("PISCO_FPS_LIMIT", &b2);
-    return parseFpsLimit(bitters_env, pisco_env);
+    const shochu_env = readSwapchainEnvVar("SHOCHU_FPS_LIMIT", &b2);
+    return parseFpsLimit(bitters_env, shochu_env);
 }
 
 fn monotonicTimeNs() u64 {
