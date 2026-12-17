@@ -1,0 +1,23 @@
+# SPDX-License-Identifier: BSD-3-Clause
+# Copyright (c) 2026 buntatoes
+#
+# Tier 3 Isolated Bitters Graphics Profile: 9 Kings (Steam AppID 2784470).
+# Inherits shared Unity graphics policy from `engines/unity.hln`; keep any
+# 9 Kings-only graphics overrides or hooks strictly here.
+
+import "types" as types
+
+@[nogc]
+def g2784470_profile() -> types.GameProfile
+  p = types.default_game_profile()
+  p.appid_ptr = types.ro_ptr("2784470")
+  p.appid_len = 7
+  p.name_ptr = types.ro_ptr("9 Kings")
+  p.name_len = 7
+  p.engine = types.EngineKind.unity
+  p.status = types.GameStatus.playable
+  p.exe0_ptr = types.ro_ptr("9Kings.exe")
+  p.exe0_len = 10
+  p.exe_count = 1
+  p
+end

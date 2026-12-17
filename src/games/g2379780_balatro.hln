@@ -1,0 +1,23 @@
+# SPDX-License-Identifier: BSD-3-Clause
+# Copyright (c) 2026 buntatoes
+#
+# Tier 3 Isolated Bitters Graphics Profile: Balatro (Steam AppID 2379780).
+# Inherits shared SDL2/LOVE2D policy from `engines/sdl_love.hln`; keep any
+# Balatro-only overrides or hooks strictly here.
+
+import "types" as types
+
+@[nogc]
+def g2379780_profile() -> types.GameProfile
+  p = types.default_game_profile()
+  p.appid_ptr = types.ro_ptr("2379780")
+  p.appid_len = 7
+  p.name_ptr = types.ro_ptr("Balatro")
+  p.name_len = 7
+  p.engine = types.EngineKind.sdl_love
+  p.status = types.GameStatus.playable
+  p.exe0_ptr = types.ro_ptr("Balatro.exe")
+  p.exe0_len = 11
+  p.exe_count = 1
+  p
+end

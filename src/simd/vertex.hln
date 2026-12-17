@@ -1,0 +1,136 @@
+# SPDX-License-Identifier: BSD-3-Clause
+# Copyright (c) 2026 buntatoes
+#
+# Vertex attribute unpacking (D3DCOLOR, UBYTE4N, FLOAT16x4) and index buffer
+# widening / triangle-fan expansion kernels using H Simd[T, N] with runtime-gated AVX2 on x86_64.
+
+import "cpuid" as cpuid
+
+@[cfg(x86_64)]
+@[nogc]
+priv def widen_indices_u16_to_u32_avx2_chunks(dst: Ptr[U32], src: Ptr[U16], chunks8: Usize) -> Void
+  if chunks8 == 0
+    return
+  end
+  asm(
+    "movq $0, %r8\nmovq $1, %r9\nmovq $2, %r10\n1:\nvpmovzxwd (%r9), %ymm0\nvmovdqu %ymm0, (%r8)\naddq $$16, %r9\naddq $$32, %r8\ndecq %r10\njnz 1b\nvzeroupper",
+    "r,r,r,~{r8},~{r9},~{r10},~{ymm0},~{cc},~{memory}",
+    dst, src, chunks8
+  )
+end
+
+@[nogc]
+def unpack_d3d_color_to_rgba_f32(dst_f32: Ptr[F32], src: Ptr[U32], count: Usize) -> Void
+  inv_v = Simd[F32, 4].splat(1.0.to_f32 / 255.0.to_f32)
+  i: Usize = 0
+  while i < count
+    packed = src[i]
+    rgba = Simd[U32, 4].new(
+      (packed >> 16) & 255.to_u32,
+      (packed >> 8) & 255.to_u32,
+      packed & 255.to_u32,
+      (packed >> 24) & 255.to_u32
+    ).cast[F32]() * inv_v
+    rgba.store(&dst_f32[i * 4])
+    i += 1
+  end
+end
+
+@[nogc]
+def unpack_ubyte4n_to_f32(dst_f32: Ptr[F32], src_bytes: Ptr[U8], count: Usize) -> Void
+  inv_v = Simd[F32, 4].splat(1.0.to_f32 / 255.0.to_f32)
+  i: Usize = 0
+  while i < count
+    off = i * 4
+    v = Simd[U8, 4].load(&src_bytes[off]).cast[F32]() * inv_v
+    v.store(&dst_f32[off])
+    i += 1
+  end
+end
+
+@[nogc]
+def f16_bits_to_f32_bits(h: U16) -> U32
+  sign = (h.to_u32 & 0x8000.to_u32) << 16
+  exp = (h.to_u32 >> 10) & 31.to_u32
+  mant = h.to_u32 & 0x03FF.to_u32
+
+  if exp == 0
+    if mant == 0
+      return sign
+    end
+    e: U32 = 113
+    m = mant
+    while (m & 0x0400.to_u32) == 0
+      m = m << 1
+      e -= 1
+    end
+    m = m & 0x03FF.to_u32
+    return sign | (e << 23) | (m << 13)
+  elsif exp == 31
+    return sign | 0x7F800000.to_u32 | (mant << 13)
+  end
+  sign | ((exp + 112.to_u32) << 23) | (mant << 13)
+end
+
+@[nogc]
+def unpack_float16x4_bits_to_f32_bits(dst_bits: Ptr[U32], src_bits: Ptr[U16], count: Usize) -> Void
+  total = count * 4
+  i: Usize = 0
+  while i < total
+    dst_bits[i] = f16_bits_to_f32_bits(src_bits[i])
+    i += 1
+  end
+end
+
+@[nogc]
+def widen_indices_u16_to_u32(dst: Ptr[U32], src: Ptr[U16], count: Usize) -> Void
+  i: Usize = 0
+  while i + 4 <= count
+    v = Simd[U16, 4].load(&src[i]).cast[U32]()
+    v.store(&dst[i])
+    i += 4
+  end
+  while i < count
+    dst[i] = src[i].to_u32
+    i += 1
+  end
+end
+
+@[cfg(x86_64)]
+@[nogc]
+def widen_indices_u16_to_u32_dispatched(dst: Ptr[U32], src: Ptr[U16], count: Usize) -> Void
+  i: Usize = 0
+  if count >= 8 and cpuid.has_avx2()
+    chunks = count / 8
+    widen_indices_u16_to_u32_avx2_chunks(dst, src, chunks)
+    i = chunks * 8
+  end
+  if i < count
+    widen_indices_u16_to_u32(&dst[i], &src[i], count - i)
+  end
+end
+
+@[cfg(not(x86_64))]
+@[nogc]
+def widen_indices_u16_to_u32_dispatched(dst: Ptr[U32], src: Ptr[U16], count: Usize) -> Void
+  widen_indices_u16_to_u32(dst, src, count)
+end
+
+@[nogc]
+def expand_triangle_fan_u16_to_list_u32(dst: Ptr[U32], src: Ptr[U16], count: Usize) -> Usize
+  if count < 3
+    return 0
+  end
+  tri_count = count - 2
+  anchor = src[0].to_u32
+  out: Usize = 0
+  t: Usize = 0
+  while t < tri_count
+    dst[out + 0] = anchor
+    dst[out + 1] = src[t + 1].to_u32
+    dst[out + 2] = src[t + 2].to_u32
+    out += 3
+    t += 1
+  end
+  out
+end

@@ -1,0 +1,238 @@
+# SPDX-License-Identifier: BSD-3-Clause
+# Copyright (c) 2026 buntatoes
+#
+# Pixel format conversion and 2x2 box mipmap downsampling kernels using
+# H Simd[U8, 16] portable 128-bit vectors with runtime-gated AVX2 fast paths on x86_64.
+
+import "cpuid" as cpuid
+
+@[cfg(x86_64)]
+@[align(32)]
+priv g_avx2_bgra_shuf: StaticArray[U8, 32] = [
+  2, 1, 0, 3, 6, 5, 4, 7, 10, 9, 8, 11, 14, 13, 12, 15,
+  2, 1, 0, 3, 6, 5, 4, 7, 10, 9, 8, 11, 14, 13, 12, 15
+]
+
+@[cfg(x86_64)]
+@[align(32)]
+priv g_avx2_alpha_ff: StaticArray[U8, 32] = [
+  0, 0, 0, 255, 0, 0, 0, 255, 0, 0, 0, 255, 0, 0, 0, 255,
+  0, 0, 0, 255, 0, 0, 0, 255, 0, 0, 0, 255, 0, 0, 0, 255
+]
+
+@[cfg(x86_64)]
+@[nogc]
+priv def swizzle_bgra_rgba_avx2_chunks(dst: Ptr[U8], src: Ptr[U8], chunks: Usize, force_alpha: Bool) -> Void
+  if chunks == 0
+    return
+  end
+  shuf_p = g_avx2_bgra_shuf.as_slice.ptr
+  if force_alpha
+    alpha_p = g_avx2_alpha_ff.as_slice.ptr
+    asm(
+      "vmovdqa ($3), %ymm1\nvmovdqa ($4), %ymm2\nmovq $0, %r8\nmovq $1, %r9\nmovq $2, %r10\n1:\nvmovdqu (%r9), %ymm0\nvpshufb %ymm1, %ymm0, %ymm0\nvpor %ymm2, %ymm0, %ymm0\nvmovdqu %ymm0, (%r8)\naddq $$32, %r9\naddq $$32, %r8\ndecq %r10\njnz 1b\nvzeroupper",
+      "r,r,r,r,r,~{r8},~{r9},~{r10},~{ymm0},~{ymm1},~{ymm2},~{cc},~{memory}",
+      dst, src, chunks, shuf_p, alpha_p
+    )
+  else
+    asm(
+      "vmovdqa ($3), %ymm1\nmovq $0, %r8\nmovq $1, %r9\nmovq $2, %r10\n1:\nvmovdqu (%r9), %ymm0\nvpshufb %ymm1, %ymm0, %ymm0\nvmovdqu %ymm0, (%r8)\naddq $$32, %r9\naddq $$32, %r8\ndecq %r10\njnz 1b\nvzeroupper",
+      "r,r,r,r,~{r8},~{r9},~{r10},~{ymm0},~{ymm1},~{cc},~{memory}",
+      dst, src, chunks, shuf_p
+    )
+  end
+end
+
+# Portable 128-bit SIMD BGRA8 <-> RGBA8 swizzle (safe on x86-64-v2, i686, aarch64).
+@[nogc]
+def swizzle_bgra_rgba_bytes(dst: Ptr[U8], src: Ptr[U8], byte_len: Usize) -> Void
+  pixel_bytes = byte_len & (~3.to_usize)
+  i: Usize = 0
+  while i + 16 <= pixel_bytes
+    v = Simd[U8, 16].load(&src[i])
+    s = v.shuffle(2, 1, 0, 3, 6, 5, 4, 7, 10, 9, 8, 11, 14, 13, 12, 15)
+    s.store(&dst[i])
+    i += 16
+  end
+  while i < pixel_bytes
+    b = src[i + 0]
+    g = src[i + 1]
+    r = src[i + 2]
+    a = src[i + 3]
+    dst[i + 0] = r
+    dst[i + 1] = g
+    dst[i + 2] = b
+    dst[i + 3] = a
+    i += 4
+  end
+end
+
+# Runtime-dispatched BGRA8 <-> RGBA8 swizzle using AVX2 when verified by CPUID + XGETBV(0).
+@[cfg(x86_64)]
+@[nogc]
+def swizzle_bgra_rgba_dispatched(dst: Ptr[U8], src: Ptr[U8], byte_len: Usize) -> Void
+  pixel_bytes = byte_len & (~3.to_usize)
+  i: Usize = 0
+  if pixel_bytes >= 32 and cpuid.has_avx2()
+    chunks = pixel_bytes / 32
+    swizzle_bgra_rgba_avx2_chunks(dst, src, chunks, false)
+    i = chunks * 32
+  end
+  if i < pixel_bytes
+    swizzle_bgra_rgba_bytes(&dst[i], &src[i], pixel_bytes - i)
+  end
+end
+
+@[cfg(not(x86_64))]
+@[nogc]
+def swizzle_bgra_rgba_dispatched(dst: Ptr[U8], src: Ptr[U8], byte_len: Usize) -> Void
+  swizzle_bgra_rgba_bytes(dst, src, byte_len)
+end
+
+# Portable 128-bit SIMD BGRX8 -> RGBA8 swizzle forcing alpha to 0xFF.
+@[nogc]
+def swizzle_bgrx_to_rgba_opaque_bytes(dst: Ptr[U8], src: Ptr[U8], byte_len: Usize) -> Void
+  pixel_bytes = byte_len & (~3.to_usize)
+  alpha_mask = Simd[U8, 16].new(0, 0, 0, 255, 0, 0, 0, 255, 0, 0, 0, 255, 0, 0, 0, 255)
+  i: Usize = 0
+  while i + 16 <= pixel_bytes
+    v = Simd[U8, 16].load(&src[i])
+    s = v.shuffle(2, 1, 0, 3, 6, 5, 4, 7, 10, 9, 8, 11, 14, 13, 12, 15) | alpha_mask
+    s.store(&dst[i])
+    i += 16
+  end
+  while i < pixel_bytes
+    b = src[i + 0]
+    g = src[i + 1]
+    r = src[i + 2]
+    dst[i + 0] = r
+    dst[i + 1] = g
+    dst[i + 2] = b
+    dst[i + 3] = 255
+    i += 4
+  end
+end
+
+# Runtime-dispatched BGRX8 -> RGBA8 opaque swizzle using AVX2 when verified by CPUID + XGETBV(0).
+@[cfg(x86_64)]
+@[nogc]
+def swizzle_bgrx_to_rgba_opaque_dispatched(dst: Ptr[U8], src: Ptr[U8], byte_len: Usize) -> Void
+  pixel_bytes = byte_len & (~3.to_usize)
+  i: Usize = 0
+  if pixel_bytes >= 32 and cpuid.has_avx2()
+    chunks = pixel_bytes / 32
+    swizzle_bgra_rgba_avx2_chunks(dst, src, chunks, true)
+    i = chunks * 32
+  end
+  if i < pixel_bytes
+    swizzle_bgrx_to_rgba_opaque_bytes(&dst[i], &src[i], pixel_bytes - i)
+  end
+end
+
+@[cfg(not(x86_64))]
+@[nogc]
+def swizzle_bgrx_to_rgba_opaque_dispatched(dst: Ptr[U8], src: Ptr[U8], byte_len: Usize) -> Void
+  swizzle_bgrx_to_rgba_opaque_bytes(dst, src, byte_len)
+end
+
+@[nogc]
+def expand_bgr24_to_rgba32_bytes(dst: Ptr[U8], src: Ptr[U8], src_byte_len: Usize) -> Void
+  count = src_byte_len / 3
+  p: Usize = 0
+  while p < count
+    si = p * 3
+    di = p * 4
+    dst[di + 0] = src[si + 2]
+    dst[di + 1] = src[si + 1]
+    dst[di + 2] = src[si + 0]
+    dst[di + 3] = 255
+    p += 1
+  end
+end
+
+@[nogc]
+def expand_rgb565_to_rgba32_u16(dst: Ptr[U8], src: Ptr[U16], pixel_count: Usize) -> Void
+  i: Usize = 0
+  while i < pixel_count
+    v = src[i]
+    r5 = ((v >> 11) & 31).to_u8
+    g6 = ((v >> 5) & 63).to_u8
+    b5 = (v & 31).to_u8
+    di = i * 4
+    dst[di + 0] = (r5 << 3) | (r5 >> 2)
+    dst[di + 1] = (g6 << 2) | (g6 >> 4)
+    dst[di + 2] = (b5 << 3) | (b5 >> 2)
+    dst[di + 3] = 255
+    i += 1
+  end
+end
+
+@[nogc]
+def expand_argb1555_to_rgba32_u16(dst: Ptr[U8], src: Ptr[U16], pixel_count: Usize) -> Void
+  i: Usize = 0
+  while i < pixel_count
+    v = src[i]
+    a8: U8 = 0
+    if (v & 0x8000) != 0
+      a8 = 255
+    end
+    r5 = ((v >> 10) & 31).to_u8
+    g5 = ((v >> 5) & 31).to_u8
+    b5 = (v & 31).to_u8
+    di = i * 4
+    dst[di + 0] = (r5 << 3) | (r5 >> 2)
+    dst[di + 1] = (g5 << 3) | (g5 >> 2)
+    dst[di + 2] = (b5 << 3) | (b5 >> 2)
+    dst[di + 3] = a8
+    i += 1
+  end
+end
+
+@[nogc]
+def downsample_box_2x2_rgba8_bytes(dst: Ptr[U8], src: Ptr[U8], src_width: Usize, src_height: Usize) -> Void
+  if src_width == 0 or src_height == 0
+    return
+  end
+  dst_w = src_width / 2
+  if dst_w == 0
+    dst_w = 1
+  end
+  dst_h = src_height / 2
+  if dst_h == 0
+    dst_h = 1
+  end
+  row_bytes = src_width * 4
+
+  y: Usize = 0
+  while y < dst_h
+    sy0 = y * 2
+    sy1 = sy0 + 1
+    if sy1 >= src_height
+      sy1 = src_height - 1
+    end
+    r0_off = sy0 * row_bytes
+    r1_off = sy1 * row_bytes
+    d_row = y * dst_w * 4
+    x: Usize = 0
+    while x < dst_w
+      sx0 = x * 2
+      sx1 = sx0 + 1
+      if sx1 >= src_width
+        sx1 = src_width - 1
+      end
+      p00 = r0_off + sx0 * 4
+      p01 = r0_off + sx1 * 4
+      p10 = r1_off + sx0 * 4
+      p11 = r1_off + sx1 * 4
+      di = d_row + x * 4
+      v00 = Simd[U8, 4].load(&src[p00]).cast[U16]()
+      v01 = Simd[U8, 4].load(&src[p01]).cast[U16]()
+      v10 = Simd[U8, 4].load(&src[p10]).cast[U16]()
+      v11 = Simd[U8, 4].load(&src[p11]).cast[U16]()
+      avg = ((v00 + v01 + v10 + v11 + Simd[U16, 4].splat(2)) >> Simd[U16, 4].splat(2)).cast[U8]()
+      avg.store(&dst[di])
+      x += 1
+    end
+    y += 1
+  end
+end

@@ -1,0 +1,440 @@
+# SPDX-License-Identifier: BSD-3-Clause
+# Copyright (c) 2026 buntatoes
+#
+# Deterministic 64-bit 4-lane state-key hashing (pipeline/sampler caches)
+# and streaming BLAKE3 cryptographic hashing (arbitrary length, Merkle tree) + hex formatting.
+
+const blake3_flag_chunk_start: U32 = 1
+const blake3_flag_chunk_end: U32 = 2
+const blake3_flag_parent: U32 = 4
+const blake3_flag_root: U32 = 8
+
+@[nogc]
+def rotl64(x: U64, n: U64) -> U64
+  (x << n) | (x >> (64 - n))
+end
+
+@[nogc]
+def rotr32(x: U32, n: U32) -> U32
+  (x >> n) | (x << (32.to_u32 - n))
+end
+
+@[nogc]
+def read_u32_le(p: Ptr[U8], off: Usize) -> U32
+  p[off].to_u32 | (p[off + 1].to_u32 << 8) | (p[off + 2].to_u32 << 16) | (p[off + 3].to_u32 << 24)
+end
+
+@[nogc]
+def read_u64_le(p: Ptr[U8], off: Usize) -> U64
+  lo = read_u32_le(p, off).to_u64
+  hi = read_u32_le(p, off + 4).to_u64
+  lo | (hi << 32)
+end
+
+@[nogc]
+def avalanche64(x_in: U64) -> U64
+  x = x_in
+  x = x ^ (x >> 33)
+  x = x * 0xFF51AFD7ED558CCD
+  x = x ^ (x >> 33)
+  x = x * 0xC4CEB9FE1A85EC53
+  x ^ (x >> 33)
+end
+
+@[nogc]
+def hash_state_bytes(data: Ptr[U8]?, len: Usize, seed: U64) -> U64
+  a0: U64 = seed ^ 0x243F6A8885A308D3
+  a1: U64 = seed ^ 0x13198A2E03707344
+  a2: U64 = seed ^ 0xA4093822299F31D0
+  a3: U64 = seed ^ 0x082EFA98EC4E6C89
+
+  i: Usize = 0
+  if data != nil
+    while i + 32 <= len
+      c0 = read_u64_le(data, i + 0)
+      c1 = read_u64_le(data, i + 8)
+      c2 = read_u64_le(data, i + 16)
+      c3 = read_u64_le(data, i + 24)
+      a0 = a0 ^ (c0 * 0x9E3779B185EBCA87)
+      a1 = a1 ^ (c1 * 0xC2B2AE3D27D4EB4F)
+      a2 = a2 ^ (c2 * 0x165667B19E3779F9)
+      a3 = a3 ^ (c3 * 0x85EBCA77C2B2AE63)
+      a0 = (a0 ^ (a0 >> 27)) * 0xBF58476D1CE4E5B9
+      a1 = (a1 ^ (a1 >> 27)) * 0x94D049BB133111EB
+      a2 = (a2 ^ (a2 >> 27)) * 0xD6E8FEB86659FD93
+      a3 = (a3 ^ (a3 >> 27)) * 0xA5A3564E27F8862D
+      i += 32
+    end
+  end
+
+  h = avalanche64(a0 ^ rotl64(a1, 13) ^ rotl64(a2, 29) ^ rotl64(a3, 47))
+  h = h ^ (len.to_u64 * 0x9E3779B97F4A7C15)
+
+  if data != nil
+    while i + 8 <= len
+      v = read_u64_le(data, i)
+      h = avalanche64(h ^ (v * 0x9E3779B185EBCA87))
+      i += 8
+    end
+
+    tail: U64 = 0
+    shift: U64 = 0
+    while i < len
+      tail = tail | (data[i].to_u64 << shift)
+      shift += 8
+      i += 1
+    end
+    if shift > 0
+      h = avalanche64(h ^ (tail * 0xC2B2AE3D27D4EB4F))
+    end
+  end
+
+  avalanche64(h)
+end
+
+@[nogc]
+def blake3_compress(
+  cv: Ptr[U32],
+  block_words: Ptr[U32],
+  counter: U64,
+  block_len: U32,
+  flags: U32,
+  out: Ptr[U32]
+) -> Void
+  st = StaticArray[U32, 16].zero()
+  m = StaticArray[U32, 16].zero()
+  i: Usize = 0
+  while i < 8
+    st[i] = cv[i]
+    i += 1
+  end
+  st[8] = 0x6A09E667.to_u32
+  st[9] = 0xBB67AE85.to_u32
+  st[10] = 0x3C6EF372.to_u32
+  st[11] = 0xA54FF53A.to_u32
+  st[12] = counter.to_u32
+  st[13] = (counter >> 32).to_u32
+  st[14] = block_len
+  st[15] = flags
+
+  i = 0
+  while i < 16
+    m[i] = block_words[i]
+    i += 1
+  end
+
+  r: I32 = 0
+  while r < 7
+    st[0] = st[0] + st[4] + m[0]
+    st[12] = rotr32(st[12] ^ st[0], 16)
+    st[8] = st[8] + st[12]
+    st[4] = rotr32(st[4] ^ st[8], 12)
+    st[0] = st[0] + st[4] + m[1]
+    st[12] = rotr32(st[12] ^ st[0], 8)
+    st[8] = st[8] + st[12]
+    st[4] = rotr32(st[4] ^ st[8], 7)
+
+    st[1] = st[1] + st[5] + m[2]
+    st[13] = rotr32(st[13] ^ st[1], 16)
+    st[9] = st[9] + st[13]
+    st[5] = rotr32(st[5] ^ st[9], 12)
+    st[1] = st[1] + st[5] + m[3]
+    st[13] = rotr32(st[13] ^ st[1], 8)
+    st[9] = st[9] + st[13]
+    st[5] = rotr32(st[5] ^ st[9], 7)
+
+    st[2] = st[2] + st[6] + m[4]
+    st[14] = rotr32(st[14] ^ st[2], 16)
+    st[10] = st[10] + st[14]
+    st[6] = rotr32(st[6] ^ st[10], 12)
+    st[2] = st[2] + st[6] + m[5]
+    st[14] = rotr32(st[14] ^ st[2], 8)
+    st[10] = st[10] + st[14]
+    st[6] = rotr32(st[6] ^ st[10], 7)
+
+    st[3] = st[3] + st[7] + m[6]
+    st[15] = rotr32(st[15] ^ st[3], 16)
+    st[11] = st[11] + st[15]
+    st[7] = rotr32(st[7] ^ st[11], 12)
+    st[3] = st[3] + st[7] + m[7]
+    st[15] = rotr32(st[15] ^ st[3], 8)
+    st[11] = st[11] + st[15]
+    st[7] = rotr32(st[7] ^ st[11], 7)
+
+    st[0] = st[0] + st[5] + m[8]
+    st[15] = rotr32(st[15] ^ st[0], 16)
+    st[10] = st[10] + st[15]
+    st[5] = rotr32(st[5] ^ st[10], 12)
+    st[0] = st[0] + st[5] + m[9]
+    st[15] = rotr32(st[15] ^ st[0], 8)
+    st[10] = st[10] + st[15]
+    st[5] = rotr32(st[5] ^ st[10], 7)
+
+    st[1] = st[1] + st[6] + m[10]
+    st[12] = rotr32(st[12] ^ st[1], 16)
+    st[11] = st[11] + st[12]
+    st[6] = rotr32(st[6] ^ st[11], 12)
+    st[1] = st[1] + st[6] + m[11]
+    st[12] = rotr32(st[12] ^ st[1], 8)
+    st[11] = st[11] + st[12]
+    st[6] = rotr32(st[6] ^ st[11], 7)
+
+    st[2] = st[2] + st[7] + m[12]
+    st[13] = rotr32(st[13] ^ st[2], 16)
+    st[8] = st[8] + st[13]
+    st[7] = rotr32(st[7] ^ st[8], 12)
+    st[2] = st[2] + st[7] + m[13]
+    st[13] = rotr32(st[13] ^ st[2], 8)
+    st[8] = st[8] + st[13]
+    st[7] = rotr32(st[7] ^ st[8], 7)
+
+    st[3] = st[3] + st[4] + m[14]
+    st[14] = rotr32(st[14] ^ st[3], 16)
+    st[9] = st[9] + st[14]
+    st[4] = rotr32(st[4] ^ st[9], 12)
+    st[3] = st[3] + st[4] + m[15]
+    st[14] = rotr32(st[14] ^ st[3], 8)
+    st[9] = st[9] + st[14]
+    st[4] = rotr32(st[4] ^ st[9], 7)
+
+    if r < 6
+      t0 = m[2];  t1 = m[6];  t2 = m[3];  t3 = m[10]
+      t4 = m[7];  t5 = m[0];  t6 = m[4];  t7 = m[13]
+      t8 = m[1];  t9 = m[11]; t10 = m[12]; t11 = m[5]
+      t12 = m[9]; t13 = m[14]; t14 = m[15]; t15 = m[8]
+      m[0] = t0;  m[1] = t1;  m[2] = t2;  m[3] = t3
+      m[4] = t4;  m[5] = t5;  m[6] = t6;  m[7] = t7
+      m[8] = t8;  m[9] = t9;  m[10] = t10; m[11] = t11
+      m[12] = t12; m[13] = t13; m[14] = t14; m[15] = t15
+    end
+    r += 1
+  end
+
+  i = 0
+  while i < 8
+    out[i] = st[i] ^ st[i + 8]
+    out[i + 8] = st[i + 8] ^ cv[i]
+    i += 1
+  end
+end
+
+@[nogc]
+def blake3_hash_chunk(
+  data: Ptr[U8]?,
+  base_off: Usize,
+  chunk_len: Usize,
+  chunk_counter: U64,
+  is_root: Bool,
+  out_cv: Ptr[U32]
+) -> Void
+  cv = StaticArray[U32, 8].zero()
+  cv[0] = 0x6A09E667.to_u32
+  cv[1] = 0xBB67AE85.to_u32
+  cv[2] = 0x3C6EF372.to_u32
+  cv[3] = 0xA54FF53A.to_u32
+  cv[4] = 0x510E527F.to_u32
+  cv[5] = 0x9B05688C.to_u32
+  cv[6] = 0x1F83D9AB.to_u32
+  cv[7] = 0x5BE0CD19.to_u32
+
+  words = StaticArray[U32, 16].zero()
+  out = StaticArray[U32, 16].zero()
+  block_buf = StaticArray[U8, 64].zero()
+
+  if chunk_len == 0
+    fl = blake3_flag_chunk_start | blake3_flag_chunk_end
+    if is_root
+      fl = fl | blake3_flag_root
+    end
+    blake3_compress(cv.as_slice.ptr, words.as_slice.ptr, chunk_counter, 0.to_u32, fl, out.as_slice.ptr)
+    k: Usize = 0
+    while k < 8
+      out_cv[k] = out[k]
+      k += 1
+    end
+    return
+  end
+
+  off: Usize = 0
+  while off < chunk_len
+    rem = chunk_len - off
+    blen = rem
+    if blen > 64
+      blen = 64
+    end
+    is_first = (off == 0)
+    is_last = (off + blen == chunk_len)
+
+    if blen == 64 and data != nil
+      wi: Usize = 0
+      while wi < 16
+        words[wi] = read_u32_le(data, base_off + off + wi * 4)
+        wi += 1
+      end
+    else
+      bi: Usize = 0
+      while bi < 64
+        block_buf[bi] = 0
+        bi += 1
+      end
+      if data != nil
+        bi = 0
+        while bi < blen
+          block_buf[bi] = data[base_off + off + bi]
+          bi += 1
+        end
+      end
+      wi: Usize = 0
+      while wi < 16
+        words[wi] = read_u32_le(block_buf.as_slice.ptr, wi * 4)
+        wi += 1
+      end
+    end
+
+    fl: U32 = 0
+    if is_first
+      fl = fl | blake3_flag_chunk_start
+    end
+    if is_last
+      fl = fl | blake3_flag_chunk_end
+      if is_root
+        fl = fl | blake3_flag_root
+      end
+    end
+    blake3_compress(cv.as_slice.ptr, words.as_slice.ptr, chunk_counter, blen.to_u32, fl, out.as_slice.ptr)
+    k: Usize = 0
+    while k < 8
+      cv[k] = out[k]
+      k += 1
+    end
+    off += blen
+  end
+
+  k: Usize = 0
+  while k < 8
+    out_cv[k] = cv[k]
+    k += 1
+  end
+end
+
+@[nogc]
+def blake3_hash_bytes(data: Ptr[U8]?, len: Usize, out_digest: Ptr[U8]) -> Void
+  iv = StaticArray[U32, 8].zero()
+  iv[0] = 0x6A09E667.to_u32
+  iv[1] = 0xBB67AE85.to_u32
+  iv[2] = 0x3C6EF372.to_u32
+  iv[3] = 0xA54FF53A.to_u32
+  iv[4] = 0x510E527F.to_u32
+  iv[5] = 0x9B05688C.to_u32
+  iv[6] = 0x1F83D9AB.to_u32
+  iv[7] = 0x5BE0CD19.to_u32
+
+  root_cv = StaticArray[U32, 8].zero()
+
+  if len <= 1024
+    blake3_hash_chunk(data, 0, len, 0, true, root_cv.as_slice.ptr)
+  else
+    cv_stack = StaticArray[U32, 432].zero()
+    stack_len: Usize = 0
+    chunk_counter: U64 = 0
+    new_cv = StaticArray[U32, 8].zero()
+    words = StaticArray[U32, 16].zero()
+    out = StaticArray[U32, 16].zero()
+
+    off: Usize = 0
+    while off < len
+      rem = len - off
+      clen = rem
+      if clen > 1024
+        clen = 1024
+      end
+      is_final_chunk = (off + clen == len)
+      blake3_hash_chunk(data, off, clen, chunk_counter, false, new_cv.as_slice.ptr)
+      chunk_counter += 1
+
+      if !is_final_chunk
+        total_chunks = chunk_counter
+        while (total_chunks & 1) == 0 and stack_len > 0
+          stack_len -= 1
+          base = stack_len * 8
+          k: Usize = 0
+          while k < 8
+            words[k] = cv_stack[base + k]
+            words[8 + k] = new_cv[k]
+            k += 1
+          end
+          blake3_compress(iv.as_slice.ptr, words.as_slice.ptr, 0, 64.to_u32, blake3_flag_parent, out.as_slice.ptr)
+          k = 0
+          while k < 8
+            new_cv[k] = out[k]
+            k += 1
+          end
+          total_chunks = total_chunks >> 1
+        end
+        base = stack_len * 8
+        k: Usize = 0
+        while k < 8
+          cv_stack[base + k] = new_cv[k]
+          k += 1
+        end
+        stack_len += 1
+      else
+        while stack_len > 0
+          stack_len -= 1
+          base = stack_len * 8
+          k: Usize = 0
+          while k < 8
+            words[k] = cv_stack[base + k]
+            words[8 + k] = new_cv[k]
+            k += 1
+          end
+          fl = blake3_flag_parent
+          if stack_len == 0
+            fl = fl | blake3_flag_root
+          end
+          blake3_compress(iv.as_slice.ptr, words.as_slice.ptr, 0, 64.to_u32, fl, out.as_slice.ptr)
+          k = 0
+          while k < 8
+            new_cv[k] = out[k]
+            k += 1
+          end
+        end
+        k: Usize = 0
+        while k < 8
+          root_cv[k] = new_cv[k]
+          k += 1
+        end
+      end
+      off += clen
+    end
+  end
+
+  i: Usize = 0
+  while i < 8
+    w = root_cv[i]
+    out_digest[i * 4 + 0] = (w & 255.to_u32).to_u8
+    out_digest[i * 4 + 1] = ((w >> 8) & 255.to_u32).to_u8
+    out_digest[i * 4 + 2] = ((w >> 16) & 255.to_u32).to_u8
+    out_digest[i * 4 + 3] = ((w >> 24) & 255.to_u32).to_u8
+    i += 1
+  end
+end
+
+@[nogc]
+def hex_nibble(n: U8) -> U8
+  if n < 10
+    return 48 + n
+  end
+  87 + n
+end
+
+@[nogc]
+def digest_to_hex(digest: Ptr[U8], out_hex: Ptr[U8]) -> Void
+  i: Usize = 0
+  while i < 32
+    b = digest[i]
+    out_hex[i * 2 + 0] = hex_nibble((b >> 4) & 15)
+    out_hex[i * 2 + 1] = hex_nibble(b & 15)
+    i += 1
+  end
+end

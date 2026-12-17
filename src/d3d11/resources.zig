@@ -5,7 +5,7 @@
 
 const std = @import("std");
 const abi = @import("../com/abi.zig");
-const simd_hash = @import("../simd/hash.zig");
+const simd_hash = @import("../simd/root.zig").hash;
 const shader_compiler = @import("../shader/root.zig");
 const vk = @import("../vk/types.zig");
 const d3d = @import("types.zig");

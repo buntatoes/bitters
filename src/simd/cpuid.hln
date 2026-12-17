@@ -1,0 +1,211 @@
+# SPDX-License-Identifier: BSD-3-Clause
+# Copyright (c) 2026 buntatoes
+#
+# Runtime CPUID + XGETBV(0) SIMD capability detection for portable x86-64-v2 binaries.
+# Validates OS XCR0 state before enabling AVX/AVX2/FMA or AVX-512F fast paths.
+
+@[repr(C)]
+struct CpuSimdCaps
+  sse4_2: Bool
+  popcnt: Bool
+  osxsave: Bool
+  avx: Bool
+  fma: Bool
+  avx2: Bool
+  avx512f: Bool
+end
+
+@[repr(U8)]
+enum SimdDispatchLevel
+  portable_v2 = 0
+  avx2_fma = 1
+end
+
+priv g_cached_caps: U32 = 0
+
+# Pure CPUID + XCR0 bit decoder used by runtime detection and unit tests.
+# - max_leaf:  CPUID leaf 0 EAX
+# - leaf1_ecx: CPUID leaf 1 ECX (SSE4.2=20, POPCNT=23, OSXSAVE=27, AVX=28, FMA=12)
+# - leaf7_ebx: CPUID leaf 7 subleaf 0 EBX (AVX2=5, AVX512F=16)
+# - xcr0:      XGETBV(0) value (must be 0 when OSXSAVE is not set)
+@[nogc]
+def decode_cpu_simd_caps(max_leaf: U32, leaf1_ecx: U32, leaf7_ebx: U32, xcr0: U64) -> CpuSimdCaps
+  if max_leaf < 1
+    return CpuSimdCaps.zero()
+  end
+
+  sse4_2 = (leaf1_ecx & (1.to_u32 << 20)) != 0
+  popcnt = (leaf1_ecx & (1.to_u32 << 23)) != 0
+  osxsave = (leaf1_ecx & (1.to_u32 << 27)) != 0
+  cpu_avx = (leaf1_ecx & (1.to_u32 << 28)) != 0
+  cpu_fma = (leaf1_ecx & (1.to_u32 << 12)) != 0
+
+  # OS must enable both XMM (bit 1) and YMM (bit 2) state saving in XCR0.
+  os_avx_ok = osxsave and ((xcr0 & 0x6) == 0x6)
+  avx = cpu_avx and os_avx_ok
+  fma = cpu_fma and avx
+
+  avx2 = false
+  avx512f = false
+  if max_leaf >= 7 and os_avx_ok
+    avx2 = (leaf7_ebx & (1.to_u32 << 5)) != 0
+    # AVX-512 additionally requires opmask (bit 5), ZMM_Hi256 (bit 6), and Hi16_ZMM (bit 7).
+    os_avx512_ok = (xcr0 & 0xE6) == 0xE6
+    avx512f = os_avx512_ok and ((leaf7_ebx & (1.to_u32 << 16)) != 0)
+  end
+
+  CpuSimdCaps.new(sse4_2, popcnt, osxsave, avx, fma, avx2, avx512f)
+end
+
+@[cfg(x86_64)]
+@[nogc]
+priv def cpuid_eax(leaf: U32, subleaf: U32) -> U32
+  asm_intel[U32](
+    "mov eax, $1\nmov ecx, $2\ncpuid\nmov $0, eax",
+    "=&r,r,r,~{eax},~{ebx},~{ecx},~{edx}",
+    leaf,
+    subleaf
+  )
+end
+
+@[cfg(x86_64)]
+@[nogc]
+priv def cpuid_ebx(leaf: U32, subleaf: U32) -> U32
+  asm_intel[U32](
+    "mov eax, $1\nmov ecx, $2\ncpuid\nmov $0, ebx",
+    "=&r,r,r,~{eax},~{ebx},~{ecx},~{edx}",
+    leaf,
+    subleaf
+  )
+end
+
+@[cfg(x86_64)]
+@[nogc]
+priv def cpuid_ecx(leaf: U32, subleaf: U32) -> U32
+  asm_intel[U32](
+    "mov eax, $1\nmov ecx, $2\ncpuid\nmov $0, ecx",
+    "=&r,r,r,~{eax},~{ebx},~{ecx},~{edx}",
+    leaf,
+    subleaf
+  )
+end
+
+@[cfg(x86_64)]
+@[nogc]
+priv def read_xcr0() -> U64
+  asm_intel[U64](
+    "xor ecx, ecx\nxgetbv\nshl rdx, 32\nor rdx, rax\nmov $0, rdx",
+    "=&r,~{rax},~{rcx},~{rdx},~{cc}"
+  )
+end
+
+@[cfg(x86_64)]
+@[nogc]
+priv def probe_host_cpu_simd_caps() -> CpuSimdCaps
+  max_leaf = cpuid_eax(0, 0)
+  if max_leaf < 1
+    return CpuSimdCaps.zero()
+  end
+  l1_ecx = cpuid_ecx(1, 0)
+  osxsave = (l1_ecx & (1.to_u32 << 27)) != 0
+  xcr0: U64 = 0
+  if osxsave
+    xcr0 = read_xcr0()
+  end
+  l7_ebx: U32 = 0
+  if max_leaf >= 7
+    l7_ebx = cpuid_ebx(7, 0)
+  end
+  decode_cpu_simd_caps(max_leaf, l1_ecx, l7_ebx, xcr0)
+end
+
+@[cfg(not(x86_64))]
+@[nogc]
+priv def probe_host_cpu_simd_caps() -> CpuSimdCaps
+  CpuSimdCaps.zero()
+end
+
+@[nogc]
+priv def pack_caps(c: CpuSimdCaps) -> U32
+  mask: U32 = 1
+  if c.sse4_2
+    mask = mask | (1.to_u32 << 1)
+  end
+  if c.popcnt
+    mask = mask | (1.to_u32 << 2)
+  end
+  if c.osxsave
+    mask = mask | (1.to_u32 << 3)
+  end
+  if c.avx
+    mask = mask | (1.to_u32 << 4)
+  end
+  if c.fma
+    mask = mask | (1.to_u32 << 5)
+  end
+  if c.avx2
+    mask = mask | (1.to_u32 << 6)
+  end
+  if c.avx512f
+    mask = mask | (1.to_u32 << 7)
+  end
+  mask
+end
+
+@[nogc]
+priv def unpack_caps(mask: U32) -> CpuSimdCaps
+  CpuSimdCaps.new(
+    (mask & (1.to_u32 << 1)) != 0,
+    (mask & (1.to_u32 << 2)) != 0,
+    (mask & (1.to_u32 << 3)) != 0,
+    (mask & (1.to_u32 << 4)) != 0,
+    (mask & (1.to_u32 << 5)) != 0,
+    (mask & (1.to_u32 << 6)) != 0,
+    (mask & (1.to_u32 << 7)) != 0
+  )
+end
+
+# Returns cached host SIMD capabilities probed via CPUID + XGETBV(0).
+@[nogc]
+def detect_cpu_simd_caps() -> CpuSimdCaps
+  cached = (&g_cached_caps).atomic_load(1)
+  if cached != 0
+    return unpack_caps(cached)
+  end
+  probed = probe_host_cpu_simd_caps()
+  (&g_cached_caps).atomic_store(pack_caps(probed), 2)
+  probed
+end
+
+@[cfg(x86_64)]
+@[nogc]
+def has_avx2() -> Bool
+  detect_cpu_simd_caps().avx2
+end
+
+@[cfg(not(x86_64))]
+@[nogc]
+def has_avx2() -> Bool
+  false
+end
+
+@[cfg(x86_64)]
+@[nogc]
+def has_avx2_fma() -> Bool
+  c = detect_cpu_simd_caps()
+  c.avx2 and c.fma
+end
+
+@[cfg(not(x86_64))]
+@[nogc]
+def has_avx2_fma() -> Bool
+  false
+end
+
+@[nogc]
+def active_dispatch_level() -> SimdDispatchLevel
+  if has_avx2_fma()
+    return SimdDispatchLevel.avx2_fma
+  end
+  SimdDispatchLevel.portable_v2
+end

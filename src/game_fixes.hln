@@ -1,0 +1,351 @@
+# SPDX-License-Identifier: BSD-3-Clause
+# Copyright (c) 2026 buntatoes
+#
+# Bitters 3-Tier Layered Graphics Router (`Game -> Engine -> Core`).
+#
+# Architecture:
+# - Tier 1 (Universal Core): Standard DXGI/D3D/SPIR-V/Vulkan implementations with
+#   concrete `CorePolicy` defaults and zero game-specific branches.
+# - Tier 2 (Engine Modules): Shared engine policies & hooks under `engines/*.hln`
+#   (Unity, UE4, UE5, SDL2/LOVE2D, Source, Generic) composed over Core via `PolicyOverrides`.
+# - Tier 3 (Per-Game Modules): Isolated files under `games/g<appid>_<slug>.hln`
+#   composed over their Engine module via `PolicyOverrides` and routed `GameHooks`.
+#   Only the active title's chain is bound at attach time, guaranteeing zero
+#   cross-game interference or regressions.
+
+import "games/types" as types
+import "games/registry" as games
+import "engines/registry" as engines
+
+priv g_initialized: Bool = false
+priv g_policy_bound: Bool = false
+priv g_active_exe_buf: StaticArray[U8, 256] = StaticArray[U8, 256].zero()
+priv g_active_exe_len: Usize = 0
+priv g_active_appid_buf: StaticArray[U8, 64] = StaticArray[U8, 64].zero()
+priv g_active_appid_len: Usize = 0
+priv g_active_profile: types.GameProfile = types.GameProfile.zero()
+priv g_active_engine: types.EngineProfile = types.EngineProfile.zero()
+priv g_resolved_policy: types.CorePolicy = types.CorePolicy.zero()
+priv g_active_hooks: types.GameHooks = types.GameHooks.zero()
+
+@[nogc]
+priv def pick_hook(game_h: Ptr[Void]?, eng_h: Ptr[Void]?) -> Ptr[Void]?
+  if game_h != nil
+    return game_h
+  end
+  eng_h
+end
+
+@[nogc]
+def compose_hooks(engine_hooks: types.GameHooks, game_hooks: types.GameHooks) -> types.GameHooks
+  types.GameHooks.new(
+    pick_hook(game_hooks.on_init, engine_hooks.on_init),
+    pick_hook(game_hooks.on_swapchain_create, engine_hooks.on_swapchain_create),
+    pick_hook(game_hooks.on_present, engine_hooks.on_present),
+    pick_hook(game_hooks.on_present_frame, engine_hooks.on_present_frame),
+    pick_hook(game_hooks.on_create_shader, engine_hooks.on_create_shader),
+    pick_hook(game_hooks.on_draw, engine_hooks.on_draw),
+    pick_hook(game_hooks.on_clear, engine_hooks.on_clear),
+    pick_hook(game_hooks.on_dispatch, engine_hooks.on_dispatch)
+  )
+end
+
+# Resolves effective graphics policy strictly bottom-up:
+#   CorePolicy.defaults |> EngineProfile.overrides |> GameProfile.overrides
+@[nogc]
+def resolve_policy(engine_prof: types.EngineProfile, game_prof: types.GameProfile) -> types.CorePolicy
+  base = types.default_core_policy()
+  with_eng = types.core_policy_apply(base, engine_prof.overrides)
+  types.core_policy_apply(with_eng, game_prof.overrides)
+end
+
+@[nogc]
+def resolve_game_profile(appid_ptr: Ptr[U8]?, appid_len: Usize, exe_ptr: Ptr[U8]?, exe_len: Usize) -> types.GameProfile
+  games.resolve_game(appid_ptr, appid_len, exe_ptr, exe_len)
+end
+
+@[nogc]
+def resolve_engine_profile(kind: types.EngineKind) -> types.EngineProfile
+  engines.resolve_engine(kind)
+end
+
+@[nogc]
+def parse_engine_slug(slug_ptr: Ptr[U8]?, slug_len: Usize) -> types.EngineKind
+  engines.parse_engine_slug(slug_ptr, slug_len)
+end
+
+@[nogc]
+def is_initialized() -> Bool
+  g_initialized
+end
+
+@[nogc]
+def reset_initialized() -> Void
+  g_initialized = false
+end
+
+@[nogc]
+def bind_profile(profile: types.GameProfile, exe_ptr: Ptr[U8]?, exe_len: Usize) -> Void
+  g_active_profile = profile
+  g_active_engine = engines.resolve_engine(profile.engine)
+  g_resolved_policy = resolve_policy(g_active_engine, profile)
+  g_active_hooks = compose_hooks(g_active_engine.hooks, profile.hooks)
+  g_policy_bound = true
+
+  eng_init = g_active_engine.hooks.on_init
+  if eng_init != nil
+    f = bitcast[@[nogc] Fn(Ptr[U8]?, Usize) -> Void](eng_init)
+    f(exe_ptr, exe_len)
+  end
+  game_init = profile.hooks.on_init
+  if game_init != nil
+    f2 = bitcast[@[nogc] Fn(Ptr[U8]?, Usize) -> Void](game_init)
+    f2(exe_ptr, exe_len)
+  end
+end
+
+@[nogc]
+def set_active_process_with_engine(
+  appid_ptr: Ptr[U8]?,
+  appid_len: Usize,
+  path_ptr: Ptr[U8]?,
+  path_len: Usize,
+  eng_ptr: Ptr[U8]?,
+  eng_len: Usize
+) -> Void
+  base_start: Usize = 0
+  if path_ptr != nil and path_len > 0
+    k: Usize = path_len
+    while k > 0
+      k -= 1
+      c = path_ptr[k]
+      if c == '/' or c == '\\'
+        base_start = k + 1
+        break
+      end
+    end
+  end
+  base_len: Usize = 0
+  if path_ptr != nil and path_len > base_start
+    base_len = path_len - base_start
+  end
+  n = base_len
+  if n > 255
+    n = 255
+  end
+  i: Usize = 0
+  if path_ptr != nil
+    while i < n
+      g_active_exe_buf[i] = path_ptr[base_start + i]
+      i += 1
+    end
+  end
+  g_active_exe_buf[n] = 0
+  g_active_exe_len = n
+
+  an = appid_len
+  if an > 63
+    an = 63
+  end
+  j: Usize = 0
+  if appid_ptr != nil
+    while j < an
+      g_active_appid_buf[j] = appid_ptr[j]
+      j += 1
+    end
+  end
+  g_active_appid_buf[an] = 0
+  g_active_appid_len = an
+
+  exe_p: Ptr[U8]? = g_active_exe_buf.as_slice.ptr
+  app_p: Ptr[U8]? = g_active_appid_buf.as_slice.ptr
+  prof = games.resolve_game(app_p, an, exe_p, n)
+  if prof.name_len == 0 and eng_len > 0 and eng_ptr != nil
+    prof.engine = engines.parse_engine_slug(eng_ptr, eng_len)
+  end
+  bind_profile(prof, exe_p, n)
+end
+
+@[nogc]
+def init_once_with_env(
+  appid_ptr: Ptr[U8]?,
+  appid_len: Usize,
+  exe_ptr: Ptr[U8]?,
+  exe_len: Usize,
+  eng_ptr: Ptr[U8]?,
+  eng_len: Usize
+) -> Void
+  if g_initialized
+    return
+  end
+  g_initialized = true
+  set_active_process_with_engine(appid_ptr, appid_len, exe_ptr, exe_len, eng_ptr, eng_len)
+end
+
+@[nogc]
+def set_active_process(appid_ptr: Ptr[U8]?, appid_len: Usize, path_ptr: Ptr[U8]?, path_len: Usize) -> Void
+  set_active_process_with_engine(appid_ptr, appid_len, path_ptr, path_len, nil, 0)
+end
+
+@[nogc]
+def set_active_executable(path_ptr: Ptr[U8]?, path_len: Usize) -> Void
+  set_active_process(nil, 0, path_ptr, path_len)
+end
+
+@[nogc]
+def active_executable_ptr() -> Ptr[U8]
+  g_active_exe_buf.as_slice.ptr
+end
+
+@[nogc]
+def active_executable_len() -> Usize
+  g_active_exe_len
+end
+
+@[nogc]
+def active_appid_ptr() -> Ptr[U8]
+  g_active_appid_buf.as_slice.ptr
+end
+
+@[nogc]
+def active_appid_len() -> Usize
+  g_active_appid_len
+end
+
+@[nogc]
+def active_profile() -> types.GameProfile
+  if !g_policy_bound
+    return types.default_game_profile()
+  end
+  g_active_profile
+end
+
+@[nogc]
+def active_engine() -> types.EngineProfile
+  if !g_policy_bound
+    return engines.resolve_engine(types.EngineKind.generic)
+  end
+  g_active_engine
+end
+
+@[nogc]
+def active_policy() -> types.CorePolicy
+  if !g_policy_bound
+    return types.default_core_policy()
+  end
+  g_resolved_policy
+end
+
+@[nogc]
+def active_flags() -> types.CorePolicy
+  active_policy()
+end
+
+@[nogc]
+def active_hooks() -> types.GameHooks
+  g_active_hooks
+end
+
+@[nogc]
+def on_swapchain_create(info: Ptr[types.SwapChainCreateHookInfo]) -> Void
+  eng_fn = g_active_engine.hooks.on_swapchain_create
+  if eng_fn != nil
+    f = bitcast[@[nogc] Fn(Ptr[types.SwapChainCreateHookInfo]) -> Void](eng_fn)
+    f(info)
+  end
+  game_fn = g_active_profile.hooks.on_swapchain_create
+  if game_fn != nil
+    f2 = bitcast[@[nogc] Fn(Ptr[types.SwapChainCreateHookInfo]) -> Void](game_fn)
+    f2(info)
+  end
+end
+
+@[nogc]
+def on_present(info: Ptr[types.PresentHookInfo]) -> Void
+  eng_fn = g_active_engine.hooks.on_present
+  if eng_fn != nil
+    f = bitcast[@[nogc] Fn(Ptr[types.PresentHookInfo]) -> Void](eng_fn)
+    f(info)
+  end
+  game_fn = g_active_profile.hooks.on_present
+  if game_fn != nil
+    f2 = bitcast[@[nogc] Fn(Ptr[types.PresentHookInfo]) -> Void](game_fn)
+    f2(info)
+  end
+end
+
+@[nogc]
+def on_present_frame(info: Ptr[types.PresentFrameHookInfo]) -> Void
+  eng_fn = g_active_engine.hooks.on_present_frame
+  if eng_fn != nil
+    f = bitcast[@[nogc] Fn(Ptr[types.PresentFrameHookInfo]) -> Void](eng_fn)
+    f(info)
+  end
+  game_fn = g_active_profile.hooks.on_present_frame
+  if game_fn != nil
+    f2 = bitcast[@[nogc] Fn(Ptr[types.PresentFrameHookInfo]) -> Void](game_fn)
+    f2(info)
+  end
+end
+
+@[nogc]
+def on_create_shader(stage: U8, bytecode_len: Usize) -> Void
+  eng_fn = g_active_engine.hooks.on_create_shader
+  if eng_fn != nil
+    f = bitcast[@[nogc] Fn(U8, Usize) -> Void](eng_fn)
+    f(stage, bytecode_len)
+  end
+  game_fn = g_active_profile.hooks.on_create_shader
+  if game_fn != nil
+    f2 = bitcast[@[nogc] Fn(U8, Usize) -> Void](game_fn)
+    f2(stage, bytecode_len)
+  end
+end
+
+@[nogc]
+def on_draw(info: Ptr[types.DrawHookInfo]) -> Void
+  eng_fn = g_active_engine.hooks.on_draw
+  if eng_fn != nil
+    f = bitcast[@[nogc] Fn(Ptr[types.DrawHookInfo]) -> Void](eng_fn)
+    f(info)
+  end
+  game_fn = g_active_profile.hooks.on_draw
+  if game_fn != nil
+    f2 = bitcast[@[nogc] Fn(Ptr[types.DrawHookInfo]) -> Void](game_fn)
+    f2(info)
+  end
+end
+
+@[nogc]
+def on_clear(info: Ptr[types.ClearHookInfo]) -> Void
+  eng_fn = g_active_engine.hooks.on_clear
+  if eng_fn != nil
+    f = bitcast[@[nogc] Fn(Ptr[types.ClearHookInfo]) -> Void](eng_fn)
+    f(info)
+  end
+  game_fn = g_active_profile.hooks.on_clear
+  if game_fn != nil
+    f2 = bitcast[@[nogc] Fn(Ptr[types.ClearHookInfo]) -> Void](game_fn)
+    f2(info)
+  end
+end
+
+@[nogc]
+def on_dispatch(info: Ptr[types.DispatchHookInfo]) -> Void
+  eng_fn = g_active_engine.hooks.on_dispatch
+  if eng_fn != nil
+    f = bitcast[@[nogc] Fn(Ptr[types.DispatchHookInfo]) -> Void](eng_fn)
+    f(info)
+  end
+  game_fn = g_active_profile.hooks.on_dispatch
+  if game_fn != nil
+    f2 = bitcast[@[nogc] Fn(Ptr[types.DispatchHookInfo]) -> Void](game_fn)
+    f2(info)
+  end
+end
+
+@[nogc]
+def resolve_fixes_for_executable(exe_ptr: Ptr[U8]?, exe_len: Usize) -> types.CorePolicy
+  prof = games.resolve_game(nil, 0, exe_ptr, exe_len)
+  resolve_policy(engines.resolve_engine(prof.engine), prof)
+end

@@ -9,20 +9,20 @@ Bitters uses a **3-Tier Core + Engine + Direct-Hook (`GameHooks`) Architecture**
 ```text
 +-------------------------------------------------------------------------+
 | Tier 3: Isolated Per-Game Modules (`src/games/`)                        |
-|   - One file per title: `g<appid>_<slug>.zig`                           |
-|   - Registered in `src/games/registry.zig` (`all_profiles`)             |
-|   - Declares `GameProfile` (metadata, `GameFixFlags`, `GameHooks`)      |
+|   - One file per title: `g<appid>_<slug>.hln`                           |
+|   - Registered in `src/games/registry.hln` (`game_profile_at`)          |
+|   - Declares `GameProfile` (metadata, `PolicyOverrides`, `GameHooks`)   |
 +------------------------------------+------------------------------------+
                                      | composed over (per-game wins)
 +------------------------------------v------------------------------------+
 | Tier 2: Engine Modules (`src/engines/`)                                 |
-|   - Reusable bundles: `generic.zig`, `unity.zig`, `ue4.zig`, `ue5.zig`, |
-|     `sdl_love.zig`                                                      |
-|   - Resolved by `EngineKind` via `src/engines/registry.zig`             |
-|   - Declares `EngineProfile` (`kind`, `name`, `GameHooks`)              |
+|   - Reusable bundles: `generic.hln`, `unity.hln`, `ue4.hln`, `ue5.hln`, |
+|     `sdl_love.hln`, `source.hln`                                        |
+|   - Resolved by `EngineKind` via `src/engines/registry.hln`             |
+|   - Declares `EngineProfile` (`kind`, `name`, `PolicyOverrides`, hooks) |
 +------------------------------------+------------------------------------+
                                      | bound at DllMain attach via
-                                     | `src/game_fixes.zig`
+                                     | `src/game_fixes.hln`
 +------------------------------------v------------------------------------+
 | Tier 1: Universal Core (`src/dxgi/`, `src/d3d11/`, `src/d3d12/`, etc.)  |
 |   - Standard DXGI / D3D8–12 / SPIR-V 1.6 / Vulkan 1.4 implementations   |
@@ -36,8 +36,8 @@ Bitters uses a **3-Tier Core + Engine + Direct-Hook (`GameHooks`) Architecture**
 | Tier | Location | Responsibility |
 | :--- | :--- | :--- |
 | **Tier 1 — Universal Core** | `src/dxgi/`, `src/d3d12/`, `src/d3d11/`, `src/d3d10/`, `src/d3d9/`, `src/d3d8/`, `src/shader/`, `src/vk/` | Standard DXGI, Direct3D, shader translation, and Vulkan behavior with concrete `CorePolicy` defaults benefiting every game. Contains **zero** title-specific branches; calls into `src/game_fixes.zig` only at explicit hook seams. |
-| **Tier 2 — Engine Modules** | `src/engines/` (`registry.zig`, `generic.zig`, `unity.zig`, `ue4.zig`, `ue5.zig`, `sdl_love.zig`) | Reusable graphics `PolicyOverrides` and hooks scoped to an engine (`EngineKind`: `.unity`, `.ue4`, `.ue5`, `.sdl_love`, `.source`, `.custom`, `.generic`; also selectable via `SHOCHU_ENGINE`). Automatically composed beneath any game profile targeting that engine. |
-| **Tier 3 — Isolated Per-Game Modules** | `src/games/` (`types.zig`, `registry.zig`, `g<appid>_<slug>.zig`) | Title-specific metadata, optional `PolicyOverrides` (`CorePolicy |> Engine.overrides |> Game.overrides`), and optional `GameHooks` function pointers. Current profiles include `g2784470_9kings.zig` (9 Kings, Unity, `.playable`), `g2379780_balatro.zig` (Balatro, SDL2/LOVE2D, `.playable`), `g548430_drg.zig` (Deep Rock Galactic, UE4, `.in_progress`), and `g739630_phasmophobia.zig` (Phasmophobia, Unity 6, `.in_progress`). |
+| **Tier 2 — Engine Modules** | `src/engines/` (`registry.hln`, `generic.hln`, `unity.hln`, `ue4.hln`, `ue5.hln`, `sdl_love.hln`, `source.hln`) | Reusable graphics `PolicyOverrides` and hooks scoped to an engine (`EngineKind`: `.unity`, `.ue4`, `.ue5`, `.sdl_love`, `.source`, `.custom`, `.generic`; also selectable via `SHOCHU_ENGINE`). Automatically composed beneath any game profile targeting that engine. |
+| **Tier 3 — Isolated Per-Game Modules** | `src/games/` (`types.hln`, `registry.hln`, `g<appid>_<slug>.hln`) | Title-specific metadata, optional `PolicyOverrides` (`CorePolicy |> Engine.overrides |> Game.overrides`), and optional `GameHooks` function pointers. Current profiles include `g2784470_9kings.hln` (9 Kings, Unity, `playable`), `g2379780_balatro.hln` (Balatro, SDL2/LOVE2D, `playable`), `g548430_drg.hln` (Deep Rock Galactic, UE4, `in_progress`), `g739630_phasmophobia.hln` (Phasmophobia, Unity 6, `in_progress`), `g374320_ds3.hln` (DARK SOULS III, Generic, `in_progress`), and `g550_l4d2.hln` (Left 4 Dead 2, Source, `playable`). |
 
 ---
 
@@ -46,14 +46,14 @@ Bitters uses a **3-Tier Core + Engine + Direct-Hook (`GameHooks`) Architecture**
 When a game loads Bitters (`dxgi.dll` or `d3d11.dll`), `src/dxgi/dllmain.zig` and `src/d3d11/dllmain.zig` invoke `core.game_fixes.initFromProcess()` on `DLL_PROCESS_ATTACH` (`reason == 1`):
 
 1. **One-Time Process Identification**: `initFromProcess()` guards against repeated initialization (`g_initialized`), reads the active Steam AppID via `GetEnvironmentVariableA` in priority order (`SHOCHU_APPID`, then `STEAM_COMPAT_APP_ID`, then `SteamAppId`), reads `SHOCHU_ENGINE` for Tier-2 engine inheritance, and queries the host executable path via `GetModuleFileNameA(null, ...)`.
-2. **Profile Resolution (`src/games/registry.zig`)**: `setActiveProcessWithEngine(appid, exe_path, engine_hint)` extracts the executable basename and calls `games.resolve(appid, exe_basename)`. Resolution checks `all_profiles` by exact `appid` first, then falls back to a case-insensitive executable basename match. Unmatched titles inherit the `SHOCHU_ENGINE` engine module when set (otherwise `.generic`), with all hooks `null`.
-3. **Layered Policy & Hook Composition (`src/game_fixes.zig`)**: `bindProfile(profile, exe_basename)` resolves the matching `EngineProfile` via `engines.resolve(profile.engine)`, computes `CorePolicy |> Engine.overrides |> Game.overrides`, composes the active hook table via `composeHooks(g_active_engine.hooks, profile.hooks)`, and invokes `on_init(exe_basename)` if bound.
+2. **Profile Resolution (`src/games/registry.hln`)**: `set_active_process_with_engine` extracts the executable basename and calls `games.resolve_game`. Resolution checks registered profiles by exact `appid` first, then falls back to a case-insensitive executable basename match. Unmatched titles inherit the `SHOCHU_ENGINE` engine module when set (otherwise `.generic`), with all hooks `nil`.
+3. **Layered Policy & Hook Composition (`src/game_fixes.hln`)**: `bind_profile` resolves the matching `EngineProfile` via `engines.resolve_engine`, computes `CorePolicy |> Engine.overrides |> Game.overrides`, composes the active hook table via `compose_hooks`, and invokes `on_init` if bound. Remaining Zig callers reach the H router through the ABI bridge in `src/game_fixes.zig`.
 
 ---
 
 ## 3. Core Hook Seams (`GameHooks`) & Composition Precedence
 
-Shared types live in `src/games/types.zig` and are re-exported by `src/game_fixes.zig`.
+Shared types live in `src/games/types.hln` and are bridged into Zig by `src/game_fixes.zig`.
 
 ### `GameHooks` VTable
 
@@ -125,8 +125,8 @@ Declarative `GameFixFlags` are also queried via `game_fixes.activeFlags()` in Co
 
 The 3-tier model provides a disciplined path from initial game bring-up to universal graphics improvements:
 
-1. **Stage in Tier 3 (`src/games/g<appid>_<slug>.zig`)**: Prototype title-specific swapchain, present, or shader hooks strictly inside the title's isolated module. Verified playable games cannot be regressed by in-progress bring-up work.
-2. **Generalize to Tier 2 (`src/engines/<engine>.zig`)**: When multiple games on the same engine (Unity, UE4, UE5, or SDL2 / LOVE2D) require the same graphics adjustment, lift the hook into the corresponding engine module so all titles on that engine share it cleanly while retaining per-game override capability.
+1. **Stage in Tier 3 (`src/games/g<appid>_<slug>.hln`)**: Prototype title-specific swapchain, present, or shader hooks strictly inside the title's isolated module. Verified playable games cannot be regressed by in-progress bring-up work.
+2. **Generalize to Tier 2 (`src/engines/<engine>.hln`)**: When multiple games on the same engine (Unity, UE4, UE5, SDL2 / LOVE2D, or Source) require the same graphics adjustment, lift the hook into the corresponding engine module so all titles on that engine share it cleanly while retaining per-game override capability.
 3. **Promote to Tier 1 (Universal Core)**: Once root-caused to standard DXGI, Direct3D, SPIR-V, or Vulkan semantics and verified against existing playable titles and `zig build test`, implement the proper behavior in Core and remove the temporary Tier 2/3 hook.
 
 ---

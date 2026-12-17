@@ -1,0 +1,23 @@
+# SPDX-License-Identifier: BSD-3-Clause
+# Copyright (c) 2026 buntatoes
+#
+# Tier 3 Isolated Bitters Graphics Profile: Left 4 Dead 2 (Steam AppID 550).
+
+import "types" as types
+
+@[nogc]
+def g550_profile() -> types.GameProfile
+  p = types.default_game_profile()
+  p.appid_ptr = types.ro_ptr("550")
+  p.appid_len = 3
+  p.name_ptr = types.ro_ptr("Left 4 Dead 2")
+  p.name_len = 13
+  p.engine = types.EngineKind.source
+  p.status = types.GameStatus.playable
+  p.exe0_ptr = types.ro_ptr("left4dead2.exe")
+  p.exe0_len = 14
+  p.exe1_ptr = types.ro_ptr("hl2_linux")
+  p.exe1_len = 9
+  p.exe_count = 2
+  p
+end

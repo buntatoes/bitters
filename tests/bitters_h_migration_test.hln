@@ -1,0 +1,591 @@
+# SPDX-License-Identifier: BSD-3-Clause
+# Copyright (c) 2026 buntatoes
+#
+# Pure-H regression test suite for Bitters' 3-tier layered compatibility router
+# (`src/game_fixes.hln`, `src/engines/*.hln`, `src/games/*.hln`) and modular
+# SIMD subsystem (`src/simd/{cpuid,hash,pixel,vertex,simd_core}.hln`).
+
+import "std/test" as t
+import "../src/games/types" as types
+import "../src/games/registry" as games
+import "../src/engines/registry" as engines
+import "../src/game_fixes" as gf
+import "../src/simd/cpuid" as cpuid
+import "../src/simd/simd_core" as simd
+
+priv g_init_calls: U32 = 0
+priv g_init_last_len: Usize = 0
+priv g_present_frame_calls: U32 = 0
+priv g_shader_calls: U32 = 0
+priv g_shader_last_stage: U8 = 0
+priv g_shader_last_len: Usize = 0
+priv g_clear_calls: U32 = 0
+priv g_dispatch_calls: U32 = 0
+
+@[nogc]
+priv def hook_on_init(exe_ptr: Ptr[U8]?, exe_len: Usize) -> Void
+  _ = exe_ptr
+  g_init_calls += 1
+  g_init_last_len = exe_len
+end
+
+@[nogc]
+priv def hook_on_swapchain_create(info: Ptr[types.SwapChainCreateHookInfo]) -> Void
+  info.scale_to_surface_extent = false
+  info.allow_tearing = true
+  info.sync_interval = 0
+end
+
+@[nogc]
+priv def hook_on_present(info: Ptr[types.PresentHookInfo]) -> Void
+  info.sync_interval = 0
+  info.flags = info.flags | 0x200
+end
+
+@[nogc]
+priv def hook_on_present_frame(info: Ptr[types.PresentFrameHookInfo]) -> Void
+  _ = info
+  g_present_frame_calls += 1
+end
+
+@[nogc]
+priv def hook_on_create_shader(stage: U8, bytecode_len: Usize) -> Void
+  g_shader_calls += 1
+  g_shader_last_stage = stage
+  g_shader_last_len = bytecode_len
+end
+
+@[nogc]
+priv def hook_on_draw(info: Ptr[types.DrawHookInfo]) -> Void
+  if info.count == 777
+    info.skip_draw = true
+  end
+end
+
+@[nogc]
+priv def hook_on_clear(info: Ptr[types.ClearHookInfo]) -> Void
+  _ = info
+  g_clear_calls += 1
+end
+
+@[nogc]
+priv def hook_on_dispatch(info: Ptr[types.DispatchHookInfo]) -> Void
+  _ = info
+  g_dispatch_calls += 1
+end
+
+def sptr(s: String) -> Ptr[U8]?
+  if s.len == 0
+    return nil
+  end
+  bitcast[Ptr[U8]?](s.cstr)
+end
+
+def ptr_eq_str(p: Ptr[U8]?, n: Usize, expected: String) -> Bool
+  if n != expected.len
+    return false
+  end
+  if n == 0
+    return true
+  end
+  if p == nil
+    return false
+  end
+  i: Usize = 0
+  while i < n
+    if p[i] != expected[i]
+      return false
+    end
+    i += 1
+  end
+  true
+end
+
+def fabs_f32(x: F32) -> F32
+  if x < 0.0.to_f32
+    return -x
+  end
+  x
+end
+
+def test_tier2_engines_and_slug_parser() -> Void
+  gen = engines.resolve_engine(types.EngineKind.generic)
+  t.assert_eq_u64(types.EngineKind.generic.to_u8.to_u64, gen.kind.to_u8.to_u64, "generic kind")
+  t.assert(ptr_eq_str(gen.name_ptr, gen.name_len, "Generic"), "generic name")
+
+  uni = engines.resolve_engine(types.EngineKind.unity)
+  t.assert_eq_u64(types.EngineKind.unity.to_u8.to_u64, uni.kind.to_u8.to_u64, "unity kind")
+  t.assert(ptr_eq_str(uni.name_ptr, uni.name_len, "Unity"), "unity name")
+  t.assert_eq_u64(types.ov_true.to_u64, uni.overrides.enable_d3d11_queries.to_u64, "unity queries")
+  t.assert_eq_u64(types.ov_true.to_u64, uni.overrides.scale_to_surface_extent.to_u64, "unity scale")
+  t.assert_eq_u64(types.ov_true.to_u64, uni.overrides.direct_dynamic_map.to_u64, "unity direct map")
+  t.assert_eq_u64(types.ov_true.to_u64, uni.overrides.dedup_pass_state.to_u64, "unity dedup")
+
+  ue4 = engines.resolve_engine(types.EngineKind.ue4)
+  t.assert(ptr_eq_str(ue4.name_ptr, ue4.name_len, "Unreal Engine 4"), "ue4 name")
+  t.assert_eq_u64(types.ov_true.to_u64, ue4.overrides.enable_geometry_shaders.to_u64, "ue4 gs")
+  t.assert_eq_u64(types.ov_true.to_u64, ue4.overrides.enable_reflected_descriptors.to_u64, "ue4 reflected")
+  t.assert_eq_u64(types.ov_true.to_u64, ue4.overrides.enable_depth_only_null_ps.to_u64, "ue4 depth null ps")
+
+  ue5 = engines.resolve_engine(types.EngineKind.ue5)
+  t.assert(ptr_eq_str(ue5.name_ptr, ue5.name_len, "Unreal Engine 5"), "ue5 name")
+  t.assert_eq_u64(types.ov_true.to_u64, ue5.overrides.enable_geometry_shaders.to_u64, "ue5 gs")
+
+  sdl = engines.resolve_engine(types.EngineKind.sdl_love)
+  t.assert(ptr_eq_str(sdl.name_ptr, sdl.name_len, "SDL2 / LOVE2D"), "sdl_love name")
+  t.assert_eq_u64(types.ov_true.to_u64, sdl.overrides.enable_d3d11_queries.to_u64, "sdl_love queries")
+  t.assert_eq_u64(types.ov_true.to_u64, sdl.overrides.scale_to_surface_extent.to_u64, "sdl_love scale")
+
+  src = engines.resolve_engine(types.EngineKind.source)
+  t.assert(ptr_eq_str(src.name_ptr, src.name_len, "Source Engine"), "source name")
+
+  cust = engines.resolve_engine(types.EngineKind.custom)
+  t.assert(ptr_eq_str(cust.name_ptr, cust.name_len, "Generic"), "custom falls back to Generic")
+
+  t.assert_eq_u64(types.EngineKind.unity.to_u8.to_u64, engines.parse_engine_slug(sptr("Unity"), 5).to_u8.to_u64, "slug unity")
+  t.assert_eq_u64(types.EngineKind.ue4.to_u8.to_u64, engines.parse_engine_slug(sptr("UE4"), 3).to_u8.to_u64, "slug ue4")
+  t.assert_eq_u64(types.EngineKind.ue5.to_u8.to_u64, engines.parse_engine_slug(sptr("ue5"), 3).to_u8.to_u64, "slug ue5")
+  t.assert_eq_u64(types.EngineKind.sdl_love.to_u8.to_u64, engines.parse_engine_slug(sptr("SDL_LOVE"), 8).to_u8.to_u64, "slug sdl_love")
+  t.assert_eq_u64(types.EngineKind.source.to_u8.to_u64, engines.parse_engine_slug(sptr("source"), 6).to_u8.to_u64, "slug source")
+  t.assert_eq_u64(types.EngineKind.custom.to_u8.to_u64, engines.parse_engine_slug(sptr("custom"), 6).to_u8.to_u64, "slug custom")
+  t.assert_eq_u64(types.EngineKind.generic.to_u8.to_u64, engines.parse_engine_slug(sptr("other"), 5).to_u8.to_u64, "slug unknown")
+  t.assert_eq_u64(types.EngineKind.generic.to_u8.to_u64, engines.parse_engine_slug(nil, 0).to_u8.to_u64, "slug empty")
+end
+
+def test_tier3_game_profiles_and_parity() -> Void
+  t.assert_eq_u64(6, games.game_profile_count().to_u64, "6 registered game profiles")
+
+  k9 = games.resolve_game(sptr("2784470"), 7, sptr("9Kings.exe"), 10)
+  t.assert(ptr_eq_str(k9.name_ptr, k9.name_len, "9 Kings"), "9 Kings name")
+  t.assert_eq_u64(types.EngineKind.unity.to_u8.to_u64, k9.engine.to_u8.to_u64, "9 Kings unity")
+  t.assert_eq_u64(types.GameStatus.playable.to_u8.to_u64, k9.status.to_u8.to_u64, "9 Kings playable")
+  k9_icase = games.resolve_game(nil, 0, sptr("9kings.EXE"), 10)
+  t.assert(ptr_eq_str(k9_icase.appid_ptr, k9_icase.appid_len, "2784470"), "9 Kings exe icase")
+
+  drg = games.resolve_game(sptr("548430"), 6, sptr("FSD-Win64-Shipping.exe"), 22)
+  t.assert(ptr_eq_str(drg.name_ptr, drg.name_len, "Deep Rock Galactic"), "DRG name")
+  t.assert_eq_u64(types.EngineKind.ue4.to_u8.to_u64, drg.engine.to_u8.to_u64, "DRG ue4")
+  t.assert_eq_u64(types.GameStatus.in_progress.to_u8.to_u64, drg.status.to_u8.to_u64, "DRG status")
+  drg_exe0 = games.resolve_game(nil, 0, sptr("fsd.exe"), 7)
+  t.assert(ptr_eq_str(drg_exe0.appid_ptr, drg_exe0.appid_len, "548430"), "DRG exe0")
+  drg_exe1 = games.resolve_game(nil, 0, sptr("FSD-Win64-Shipping.exe"), 22)
+  t.assert(ptr_eq_str(drg_exe1.appid_ptr, drg_exe1.appid_len, "548430"), "DRG exe1")
+
+  phas = games.resolve_game(sptr("739630"), 6, sptr("Phasmophobia.exe"), 16)
+  t.assert(ptr_eq_str(phas.name_ptr, phas.name_len, "Phasmophobia"), "Phasmophobia name")
+  t.assert_eq_u64(types.EngineKind.unity.to_u8.to_u64, phas.engine.to_u8.to_u64, "Phasmophobia unity")
+  t.assert_eq_u64(types.GameStatus.in_progress.to_u8.to_u64, phas.status.to_u8.to_u64, "Phasmophobia status")
+
+  bal = games.resolve_game(sptr("2379780"), 7, sptr("Balatro.exe"), 11)
+  t.assert(ptr_eq_str(bal.name_ptr, bal.name_len, "Balatro"), "Balatro name")
+  t.assert_eq_u64(types.EngineKind.sdl_love.to_u8.to_u64, bal.engine.to_u8.to_u64, "Balatro sdl_love")
+  t.assert_eq_u64(types.GameStatus.playable.to_u8.to_u64, bal.status.to_u8.to_u64, "Balatro playable")
+
+  ds3 = games.resolve_game(sptr("374320"), 6, sptr("DarkSoulsIII.exe"), 16)
+  t.assert(ptr_eq_str(ds3.name_ptr, ds3.name_len, "DARK SOULS III"), "DS3 name")
+  t.assert_eq_u64(types.EngineKind.generic.to_u8.to_u64, ds3.engine.to_u8.to_u64, "DS3 generic")
+  t.assert_eq_u64(types.GameStatus.in_progress.to_u8.to_u64, ds3.status.to_u8.to_u64, "DS3 status")
+
+  l4d2 = games.resolve_game(sptr("550"), 3, sptr("left4dead2.exe"), 14)
+  t.assert(ptr_eq_str(l4d2.name_ptr, l4d2.name_len, "Left 4 Dead 2"), "L4D2 name")
+  t.assert_eq_u64(types.EngineKind.source.to_u8.to_u64, l4d2.engine.to_u8.to_u64, "L4D2 source")
+  t.assert_eq_u64(types.GameStatus.playable.to_u8.to_u64, l4d2.status.to_u8.to_u64, "L4D2 playable")
+  l4d2_linux = games.resolve_game(nil, 0, sptr("hl2_linux"), 9)
+  t.assert(ptr_eq_str(l4d2_linux.appid_ptr, l4d2_linux.appid_len, "550"), "L4D2 hl2_linux")
+
+  other = games.resolve_game(sptr("9999999"), 7, sptr("OtherTitle.exe"), 14)
+  t.assert_eq_u64(0, other.name_len.to_u64, "unknown name empty")
+  t.assert_eq_u64(types.EngineKind.generic.to_u8.to_u64, other.engine.to_u8.to_u64, "unknown generic")
+end
+
+def test_game_fixes_routing_inheritance_and_hook_isolation() -> Void
+  # Default policy before bind
+  def_pol = gf.active_policy()
+  t.assert(!def_pol.force_strict_sync, "default strict sync false")
+  t.assert(!def_pol.prefer_mailbox_present, "default mailbox false")
+  t.assert(def_pol.enable_d3d11_queries, "default queries true")
+  t.assert(def_pol.scale_to_surface_extent, "default scale true")
+  t.assert(def_pol.direct_dynamic_map, "default direct map true")
+  t.assert(def_pol.dedup_pass_state, "default dedup true")
+  t.assert_eq_u64(2, def_pol.frames_in_flight.to_u64, "default frames_in_flight 2")
+  t.assert(def_pol.enable_geometry_shaders, "default gs true")
+  t.assert(def_pol.enable_reflected_descriptors, "default reflected true")
+  t.assert(def_pol.enable_depth_only_null_ps, "default depth null ps true")
+  t.assert(!def_pol.enable_trace_frame_dump, "default trace dump false")
+
+  # Windows path basename extraction -> 9 Kings
+  gf.set_active_executable(sptr("C:\\Games\\9 Kings\\9Kings.exe"), 27)
+  t.assert(ptr_eq_str(gf.active_executable_ptr(), gf.active_executable_len(), "9Kings.exe"), "basename win path")
+  t.assert(ptr_eq_str(gf.active_profile().name_ptr, gf.active_profile().name_len, "9 Kings"), "active 9 Kings")
+  t.assert_eq_u64(types.EngineKind.unity.to_u8.to_u64, gf.active_engine().kind.to_u8.to_u64, "active Unity")
+
+  # Unix path basename extraction + AppID -> DRG
+  gf.set_active_process(sptr("548430"), 6, sptr("/games/drg/FSD.exe"), 18)
+  t.assert(ptr_eq_str(gf.active_executable_ptr(), gf.active_executable_len(), "FSD.exe"), "basename unix path")
+  t.assert(ptr_eq_str(gf.active_appid_ptr(), gf.active_appid_len(), "548430"), "active appid")
+  t.assert(ptr_eq_str(gf.active_profile().name_ptr, gf.active_profile().name_len, "Deep Rock Galactic"), "active DRG")
+  t.assert_eq_u64(types.EngineKind.ue4.to_u8.to_u64, gf.active_engine().kind.to_u8.to_u64, "active UE4")
+
+  # Unregistered title with SHOCHU_ENGINE=ue4 inherits Tier 2 UE4
+  gf.set_active_process_with_engine(sptr("1304930"), 7, sptr("TOTClient-Win64-Shipping.exe"), 28, sptr("ue4"), 3)
+  t.assert_eq_u64(types.EngineKind.ue4.to_u8.to_u64, gf.active_engine().kind.to_u8.to_u64, "engine hint ue4")
+  t.assert(ptr_eq_str(gf.active_engine().name_ptr, gf.active_engine().name_len, "Unreal Engine 4"), "engine hint name")
+  t.assert(gf.active_policy().enable_geometry_shaders, "engine hint gs")
+  t.assert(!gf.active_policy().enable_trace_frame_dump, "engine hint no trace dump")
+
+  # init_once_with_env binds strictly once until reset_initialized
+  gf.reset_initialized()
+  t.assert(!gf.is_initialized(), "not initialized after reset")
+  gf.init_once_with_env(sptr("2379780"), 7, sptr("Balatro.exe"), 11, nil, 0)
+  t.assert(gf.is_initialized(), "initialized after init_once")
+  t.assert(ptr_eq_str(gf.active_profile().name_ptr, gf.active_profile().name_len, "Balatro"), "init_once Balatro")
+  gf.init_once_with_env(sptr("550"), 3, sptr("left4dead2.exe"), 14, nil, 0)
+  t.assert(ptr_eq_str(gf.active_profile().name_ptr, gf.active_profile().name_len, "Balatro"), "init_once ignores second call")
+
+  # Explicit Tier 3 overrides + all 8 hooks active without bleeding after rebind
+  g_init_calls = 0
+  g_init_last_len = 0
+  g_present_frame_calls = 0
+  g_shader_calls = 0
+  g_clear_calls = 0
+  g_dispatch_calls = 0
+
+  synth = types.default_game_profile()
+  synth.appid_ptr = types.ro_ptr("9999998")
+  synth.appid_len = 7
+  synth.name_ptr = types.ro_ptr("SyntheticHookTitle")
+  synth.name_len = 18
+  synth.engine = types.EngineKind.ue4
+  synth.overrides.frames_in_flight = 1
+  synth.overrides.enable_geometry_shaders = types.ov_false
+  synth.overrides.force_strict_sync = types.ov_true
+  synth.overrides.enable_trace_frame_dump = types.ov_true
+  synth.hooks.on_init = bitcast[Ptr[Void]?](&hook_on_init)
+  synth.hooks.on_swapchain_create = bitcast[Ptr[Void]?](&hook_on_swapchain_create)
+  synth.hooks.on_present = bitcast[Ptr[Void]?](&hook_on_present)
+  synth.hooks.on_present_frame = bitcast[Ptr[Void]?](&hook_on_present_frame)
+  synth.hooks.on_create_shader = bitcast[Ptr[Void]?](&hook_on_create_shader)
+  synth.hooks.on_draw = bitcast[Ptr[Void]?](&hook_on_draw)
+  synth.hooks.on_clear = bitcast[Ptr[Void]?](&hook_on_clear)
+  synth.hooks.on_dispatch = bitcast[Ptr[Void]?](&hook_on_dispatch)
+
+  gf.bind_profile(synth, sptr("Synthetic.exe"), 13)
+  t.assert_eq_u64(1, g_init_calls.to_u64, "on_init called once")
+  t.assert_eq_u64(13, g_init_last_len.to_u64, "on_init exe len")
+  t.assert_eq_u64(1, gf.active_policy().frames_in_flight.to_u64, "override frames_in_flight=1")
+  t.assert(!gf.active_policy().enable_geometry_shaders, "override gs=false")
+  t.assert(gf.active_policy().force_strict_sync, "override strict_sync=true")
+  t.assert(gf.active_policy().enable_trace_frame_dump, "override trace_dump=true")
+  t.assert(gf.active_hooks().on_draw != nil, "active hook on_draw set")
+
+  sc = types.SwapChainCreateHookInfo.new(1920, 1080, 1, false, true)
+  gf.on_swapchain_create(&sc)
+  t.assert(!sc.scale_to_surface_extent, "hook cleared scale")
+  t.assert(sc.allow_tearing, "hook enabled tearing")
+  t.assert_eq_u64(0, sc.sync_interval.to_u64, "hook sync_interval=0")
+
+  pr = types.PresentHookInfo.new(1, 0, 1920, 1080, 1920, 1080)
+  gf.on_present(&pr)
+  t.assert_eq_u64(0, pr.sync_interval.to_u64, "hook present sync=0")
+  t.assert_eq_u64(0x200, pr.flags.to_u64, "hook present flags")
+
+  pf = types.PresentFrameHookInfo.zero()
+  gf.on_present_frame(&pf)
+  t.assert_eq_u64(1, g_present_frame_calls.to_u64, "hook present_frame")
+
+  gf.on_create_shader(1, 4096)
+  t.assert_eq_u64(1, g_shader_calls.to_u64, "hook shader count")
+  t.assert_eq_u64(1, g_shader_last_stage.to_u64, "hook shader stage")
+  t.assert_eq_u64(4096, g_shader_last_len.to_u64, "hook shader len")
+
+  dr = types.DrawHookInfo.zero()
+  dr.count = 777
+  gf.on_draw(&dr)
+  t.assert(dr.skip_draw, "hook draw skip_draw")
+
+  cl = types.ClearHookInfo.zero()
+  gf.on_clear(&cl)
+  t.assert_eq_u64(1, g_clear_calls.to_u64, "hook clear")
+
+  dp = types.DispatchHookInfo.zero()
+  gf.on_dispatch(&dp)
+  t.assert_eq_u64(1, g_dispatch_calls.to_u64, "hook dispatch")
+
+  # Rebind to 9 Kings -> zero bleed of overrides or hooks
+  gf.set_active_executable(sptr("9Kings.exe"), 10)
+  t.assert_eq_u64(2, gf.active_policy().frames_in_flight.to_u64, "9 Kings frames_in_flight restored")
+  t.assert(gf.active_policy().enable_geometry_shaders, "9 Kings gs restored")
+  t.assert(!gf.active_policy().force_strict_sync, "9 Kings strict_sync restored")
+  t.assert(!gf.active_policy().enable_trace_frame_dump, "9 Kings trace_dump restored")
+  t.assert(gf.active_hooks().on_present == nil, "9 Kings hooks cleared")
+
+  pr2 = types.PresentHookInfo.new(1, 0, 1920, 1080, 1920, 1080)
+  gf.on_present(&pr2)
+  t.assert_eq_u64(1, pr2.sync_interval.to_u64, "9 Kings present sync untouched")
+
+  pol_exe = gf.resolve_fixes_for_executable(sptr("9Kings.exe"), 10)
+  t.assert(pol_exe.scale_to_surface_extent and pol_exe.direct_dynamic_map and pol_exe.dedup_pass_state, "resolve_fixes_for_executable")
+end
+
+def test_simd_cpuid_xcr0_decoder_and_live_probe() -> Void
+  core_l1: U32 = (1.to_u32 << 20) | (1.to_u32 << 23) | (1.to_u32 << 27) | (1.to_u32 << 28) | (1.to_u32 << 12)
+  core_l7: U32 = 1.to_u32 << 5
+  core = simd.decode_cpu_simd_caps(7, core_l1, core_l7, 0x7)
+  t.assert(core.sse4_2 and core.popcnt and core.osxsave and core.avx and core.fma and core.avx2 and !core.avx512f, "Core/Ryzen AVX2+FMA")
+
+  pentium_l1: U32 = (1.to_u32 << 20) | (1.to_u32 << 23) | (1.to_u32 << 27)
+  pentium = simd.decode_cpu_simd_caps(7, pentium_l1, 0, 0x1)
+  t.assert(pentium.sse4_2 and pentium.popcnt and !pentium.avx and !pentium.avx2 and !pentium.fma, "Pentium/Celeron no AVX")
+
+  vm_masked = simd.decode_cpu_simd_caps(7, core_l1, core_l7 | (1.to_u32 << 16), 0x3)
+  t.assert(!vm_masked.avx and !vm_masked.avx2 and !vm_masked.fma and !vm_masked.avx512f, "VM masked XCR0 disables AVX/AVX2/AVX512")
+
+  no_osxsave = simd.decode_cpu_simd_caps(7, core_l1 & (~(1.to_u32 << 27)), core_l7, 0xFF)
+  t.assert(!no_osxsave.avx and !no_osxsave.avx2 and !no_osxsave.avx512f, "No OSXSAVE disables AVX/AVX2")
+
+  avx512 = simd.decode_cpu_simd_caps(7, core_l1, core_l7 | (1.to_u32 << 16), 0xE7)
+  t.assert(avx512.avx2 and avx512.avx512f, "AVX-512F enabled with XCR0 0xE7")
+
+  zero_leaf = simd.decode_cpu_simd_caps(0, core_l1, core_l7, 0xE7)
+  t.assert(!zero_leaf.sse4_2 and !zero_leaf.avx2, "max_leaf 0 disables all")
+
+  # Live CPUID + XGETBV(0) host probe is deterministic and does not fault
+  h1 = simd.detect_cpu_simd_caps()
+  h2 = simd.detect_cpu_simd_caps()
+  t.assert(h1.sse4_2 == h2.sse4_2 and h1.avx == h2.avx and h1.avx2 == h2.avx2 and h1.fma == h2.fma and h1.avx512f == h2.avx512f, "host probe deterministic")
+  lvl = simd.active_dispatch_level()
+  if simd.has_avx2_fma()
+    t.assert_eq_u64(cpuid.SimdDispatchLevel.avx2_fma.to_u8.to_u64, lvl.to_u8.to_u64, "dispatch avx2_fma")
+  else
+    t.assert_eq_u64(cpuid.SimdDispatchLevel.portable_v2.to_u8.to_u64, lvl.to_u8.to_u64, "dispatch portable_v2")
+  end
+end
+
+def test_simd_state_hash_and_blake3_golden_vectors() -> Void
+  buf_a = StaticArray[U8, 77].zero()
+  buf_b = StaticArray[U8, 77].zero()
+  buf_c = StaticArray[U8, 77].zero()
+  i: Usize = 0
+  while i < 77
+    v = ((i * 7 + 1) & 255).to_u8
+    buf_a[i] = v
+    buf_b[i] = v
+    buf_c[i] = v
+    i += 1
+  end
+  buf_b[76] = buf_b[76] ^ 0x01
+  buf_c[19] = buf_c[19] ^ 0x80
+
+  ha1 = simd.hash_state_bytes(buf_a.as_slice.ptr, 77, 0)
+  ha2 = simd.hash_state_bytes(buf_a.as_slice.ptr, 77, 0)
+  hb = simd.hash_state_bytes(buf_b.as_slice.ptr, 77, 0)
+  hc = simd.hash_state_bytes(buf_c.as_slice.ptr, 77, 0)
+  hs = simd.hash_state_bytes(buf_a.as_slice.ptr, 77, 1)
+  t.assert_eq_u64(ha1, ha2, "state hash deterministic")
+  t.assert(ha1 != hb and ha1 != hc and hb != hc and ha1 != hs, "state hash avalanche + seed")
+
+  # Official BLAKE3 vector: ""
+  dig = StaticArray[U8, 32].zero()
+  hex = StaticArray[U8, 64].zero()
+  simd.blake3_hash_bytes(nil, 0, dig.as_slice.ptr)
+  simd.digest_to_hex(dig.as_slice.ptr, hex.as_slice.ptr)
+  t.assert(ptr_eq_str(hex.as_slice.ptr, 64, "af1349b9f5f9a1a6a0404dea36dcc9499bcb25c9adc112b7cc9a93cae41f3262"), "BLAKE3 empty")
+
+  # Official BLAKE3 vector: "abc"
+  simd.blake3_hash_bytes(sptr("abc"), 3, dig.as_slice.ptr)
+  simd.digest_to_hex(dig.as_slice.ptr, hex.as_slice.ptr)
+  t.assert(ptr_eq_str(hex.as_slice.ptr, 64, "6437b3ac38465133ffb63b75273a8db548c558465d79db03fd359c6cd5bd9d85"), "BLAKE3 abc")
+
+  # Official BLAKE3 multi-chunk vector: 2049 bytes (i % 251)
+  buf2049 = StaticArray[U8, 2049].zero()
+  i = 0
+  while i < 2049
+    buf2049[i] = (i % 251).to_u8
+    i += 1
+  end
+  simd.blake3_hash_bytes(buf2049.as_slice.ptr, 2049, dig.as_slice.ptr)
+  simd.digest_to_hex(dig.as_slice.ptr, hex.as_slice.ptr)
+  t.assert(ptr_eq_str(hex.as_slice.ptr, 64, "5f4d72f40d7a5f82b15ca2b2e44b1de3c2ef86c426c95c1af0b6879522563030"), "BLAKE3 2049 multi-chunk")
+
+  # Multi-chunk 3500-byte shader payload vector
+  buf3500 = StaticArray[U8, 3500].zero()
+  i = 0
+  while i < 3500
+    buf3500[i] = ((i * 31 + 17) & 255).to_u8
+    i += 1
+  end
+  simd.blake3_hash_bytes(buf3500.as_slice.ptr, 3500, dig.as_slice.ptr)
+  simd.digest_to_hex(dig.as_slice.ptr, hex.as_slice.ptr)
+  t.assert(ptr_eq_str(hex.as_slice.ptr, 64, "31646a1971da97acab2dc743cf5f579a8156071124e2214da89b83ea632e339d"), "BLAKE3 3500 multi-chunk")
+end
+
+def test_simd_pixel_swizzle_expand_and_downsample() -> Void
+  # 7 pixels (28 bytes): 16-byte SIMD + 12-byte scalar tail
+  src28 = StaticArray[U8, 28].zero()
+  dst28 = StaticArray[U8, 28].zero()
+  i: Usize = 0
+  while i < 28
+    src28[i] = ((i * 17 + 3) & 255).to_u8
+    i += 1
+  end
+  simd.swizzle_bgra_rgba_bytes(dst28.as_slice.ptr, src28.as_slice.ptr, 28)
+  p: Usize = 0
+  while p < 7
+    t.assert_eq_u64(src28[p * 4 + 2].to_u64, dst28[p * 4 + 0].to_u64, "swizzle R")
+    t.assert_eq_u64(src28[p * 4 + 1].to_u64, dst28[p * 4 + 1].to_u64, "swizzle G")
+    t.assert_eq_u64(src28[p * 4 + 0].to_u64, dst28[p * 4 + 2].to_u64, "swizzle B")
+    t.assert_eq_u64(src28[p * 4 + 3].to_u64, dst28[p * 4 + 3].to_u64, "swizzle A")
+    p += 1
+  end
+
+  # In-place round-trip restores original
+  simd.swizzle_bgra_rgba_dispatched(dst28.as_slice.ptr, dst28.as_slice.ptr, 28)
+  i = 0
+  while i < 28
+    t.assert_eq_u64(src28[i].to_u64, dst28[i].to_u64, "in-place round-trip")
+    i += 1
+  end
+
+  # Large buffer (19 pixels = 76 bytes) exercises AVX2 32-byte chunks + 12-byte tail
+  big_src = StaticArray[U8, 76].zero()
+  big_port = StaticArray[U8, 76].zero()
+  big_disp = StaticArray[U8, 76].zero()
+  i = 0
+  while i < 76
+    big_src[i] = ((i * 29 + 7) & 255).to_u8
+    i += 1
+  end
+  simd.swizzle_bgra_rgba_bytes(big_port.as_slice.ptr, big_src.as_slice.ptr, 76)
+  simd.swizzle_bgra_rgba_dispatched(big_disp.as_slice.ptr, big_src.as_slice.ptr, 76)
+  i = 0
+  while i < 76
+    t.assert_eq_u64(big_port[i].to_u64, big_disp[i].to_u64, "BGRA dispatched == portable")
+    i += 1
+  end
+
+  simd.swizzle_bgrx_to_rgba_opaque_bytes(big_port.as_slice.ptr, big_src.as_slice.ptr, 76)
+  simd.swizzle_bgrx_to_rgba_opaque_dispatched(big_disp.as_slice.ptr, big_src.as_slice.ptr, 76)
+  i = 0
+  while i < 76
+    t.assert_eq_u64(big_port[i].to_u64, big_disp[i].to_u64, "BGRX dispatched == portable")
+    if (i & 3) == 3
+      t.assert_eq_u64(255, big_disp[i].to_u64, "BGRX alpha forced 255")
+    end
+    i += 1
+  end
+
+  # BGR24 -> RGBA32
+  bgr24: StaticArray[U8, 6] = [10, 20, 30, 40, 50, 60]
+  rgba8 = StaticArray[U8, 8].zero()
+  simd.expand_bgr24_to_rgba32_bytes(rgba8.as_slice.ptr, bgr24.as_slice.ptr, 6)
+  t.assert(rgba8[0] == 30 and rgba8[1] == 20 and rgba8[2] == 10 and rgba8[3] == 255, "BGR24 px0")
+  t.assert(rgba8[4] == 60 and rgba8[5] == 50 and rgba8[6] == 40 and rgba8[7] == 255, "BGR24 px1")
+
+  # RGB565 -> RGBA32
+  src565: StaticArray[U16, 5] = [0xF800, 0x07E0, 0x001F, 0xFFFF, 0x0000]
+  out565 = StaticArray[U8, 20].zero()
+  simd.expand_rgb565_to_rgba32_u16(out565.as_slice.ptr, src565.as_slice.ptr, 5)
+  t.assert(out565[0] == 255 and out565[1] == 0 and out565[2] == 0 and out565[3] == 255, "RGB565 red")
+  t.assert(out565[4] == 0 and out565[5] == 255 and out565[6] == 0 and out565[7] == 255, "RGB565 green")
+  t.assert(out565[8] == 0 and out565[9] == 0 and out565[10] == 255 and out565[11] == 255, "RGB565 blue")
+  t.assert(out565[12] == 255 and out565[13] == 255 and out565[14] == 255 and out565[15] == 255, "RGB565 white")
+  t.assert(out565[16] == 0 and out565[17] == 0 and out565[18] == 0 and out565[19] == 255, "RGB565 black")
+
+  # ARGB1555 -> RGBA32
+  src1555: StaticArray[U16, 3] = [0x8000, 0x7C00, 0xFC00]
+  out1555 = StaticArray[U8, 12].zero()
+  simd.expand_argb1555_to_rgba32_u16(out1555.as_slice.ptr, src1555.as_slice.ptr, 3)
+  t.assert(out1555[0] == 0 and out1555[1] == 0 and out1555[2] == 0 and out1555[3] == 255, "ARGB1555 opaque black")
+  t.assert(out1555[4] == 255 and out1555[5] == 0 and out1555[6] == 0 and out1555[7] == 0, "ARGB1555 transparent red")
+  t.assert(out1555[8] == 255 and out1555[9] == 0 and out1555[10] == 0 and out1555[11] == 255, "ARGB1555 opaque red")
+
+  # 2x2 box mipmap downsample (10x4 -> 5x2)
+  mip_src = StaticArray[U8, 160].zero()
+  mip_dst = StaticArray[U8, 40].zero()
+  i = 0
+  while i < 160
+    mip_src[i] = ((i * 31 + 11) & 255).to_u8
+    i += 1
+  end
+  simd.downsample_box_2x2_rgba8_bytes(mip_dst.as_slice.ptr, mip_src.as_slice.ptr, 10, 4)
+  y: Usize = 0
+  while y < 2
+    x: Usize = 0
+    while x < 5
+      c: Usize = 0
+      while c < 4
+        a = mip_src[((y * 2) * 10 + (x * 2)) * 4 + c].to_u32
+        b = mip_src[((y * 2) * 10 + (x * 2 + 1)) * 4 + c].to_u32
+        c0 = mip_src[((y * 2 + 1) * 10 + (x * 2)) * 4 + c].to_u32
+        d = mip_src[((y * 2 + 1) * 10 + (x * 2 + 1)) * 4 + c].to_u32
+        expected = ((a + b + c0 + d + 2) >> 2).to_u8
+        t.assert_eq_u64(expected.to_u64, mip_dst[(y * 5 + x) * 4 + c].to_u64, "2x2 box downsample exact")
+        c += 1
+      end
+      x += 1
+    end
+    y += 1
+  end
+end
+
+def test_simd_vertex_unpack_and_index_kernels() -> Void
+  # D3DCOLOR (0xAARRGGBB) -> RGBA F32
+  colors: StaticArray[U32, 2] = [0xFFFF8000, 0x8000FFFF]
+  out_c = StaticArray[F32, 8].zero()
+  simd.unpack_d3d_color_to_rgba_f32(out_c.as_slice.ptr, colors.as_slice.ptr, 2)
+  t.assert(fabs_f32(out_c[0] - 1.0.to_f32) < 0.0001.to_f32, "D3DCOLOR R")
+  t.assert(fabs_f32(out_c[1] - (128.0.to_f32 / 255.0.to_f32)) < 0.0001.to_f32, "D3DCOLOR G")
+  t.assert(fabs_f32(out_c[2] - 0.0.to_f32) < 0.0001.to_f32, "D3DCOLOR B")
+  t.assert(fabs_f32(out_c[3] - 1.0.to_f32) < 0.0001.to_f32, "D3DCOLOR A")
+
+  # UBYTE4N -> F32
+  ub4: StaticArray[U8, 4] = [0, 128, 255, 64]
+  out_u = StaticArray[F32, 4].zero()
+  simd.unpack_ubyte4n_to_f32(out_u.as_slice.ptr, ub4.as_slice.ptr, 1)
+  t.assert(fabs_f32(out_u[0]) < 0.0001.to_f32, "UBYTE4N 0")
+  t.assert(fabs_f32(out_u[1] - (128.0.to_f32 / 255.0.to_f32)) < 0.0001.to_f32, "UBYTE4N 128")
+  t.assert(fabs_f32(out_u[2] - 1.0.to_f32) < 0.0001.to_f32, "UBYTE4N 255")
+  t.assert(fabs_f32(out_u[3] - (64.0.to_f32 / 255.0.to_f32)) < 0.0001.to_f32, "UBYTE4N 64")
+
+  # IEEE-754 half-float (1.0=0x3C00, -2.5=0xC100, 0.5=0x3800, 4.0=0x4400)
+  h_bits: StaticArray[U16, 4] = [0x3C00, 0xC100, 0x3800, 0x4400]
+  f_bits = StaticArray[U32, 4].zero()
+  simd.unpack_float16x4_bits_to_f32_bits(f_bits.as_slice.ptr, h_bits.as_slice.ptr, 1)
+  t.assert_eq_u64(0x3F800000, f_bits[0].to_u64, "f16 1.0")
+  t.assert_eq_u64(0xC0200000, f_bits[1].to_u64, "f16 -2.5")
+  t.assert_eq_u64(0x3F000000, f_bits[2].to_u64, "f16 0.5")
+  t.assert_eq_u64(0x40800000, f_bits[3].to_u64, "f16 4.0")
+  t.assert_eq_u64(0x00000000, simd.f16_bits_to_f32_bits(0x0000).to_u64, "f16 +0.0")
+  t.assert_eq_u64(0x80000000, simd.f16_bits_to_f32_bits(0x8000).to_u64, "f16 -0.0")
+  t.assert_eq_u64(0x7F800000, simd.f16_bits_to_f32_bits(0x7C00).to_u64, "f16 +Inf")
+  t.assert_eq_u64(0x33800000, simd.f16_bits_to_f32_bits(0x0001).to_u64, "f16 smallest subnormal")
+
+  # u16 -> u32 index widening (19 elements exercises AVX2 16-elem chunks + 3-elem tail)
+  idx16 = StaticArray[U16, 19].zero()
+  idx32_p = StaticArray[U32, 19].zero()
+  idx32_d = StaticArray[U32, 19].zero()
+  i: Usize = 0
+  while i < 18
+    idx16[i] = (i * 137).to_u16
+    i += 1
+  end
+  idx16[18] = 65535
+  simd.widen_indices_u16_to_u32(idx32_p.as_slice.ptr, idx16.as_slice.ptr, 19)
+  simd.widen_indices_u16_to_u32_dispatched(idx32_d.as_slice.ptr, idx16.as_slice.ptr, 19)
+  i = 0
+  while i < 19
+    t.assert_eq_u64(idx16[i].to_u64, idx32_p[i].to_u64, "widen portable")
+    t.assert_eq_u64(idx16[i].to_u64, idx32_d[i].to_u64, "widen dispatched")
+    i += 1
+  end
+
+  # Triangle-fan expansion
+  fan: StaticArray[U16, 5] = [10, 11, 12, 13, 14]
+  tri = StaticArray[U32, 9].zero()
+  t.assert_eq_u64(0, simd.expand_triangle_fan_u16_to_list_u32(tri.as_slice.ptr, fan.as_slice.ptr, 2).to_u64, "fan < 3 returns 0")
+  written = simd.expand_triangle_fan_u16_to_list_u32(tri.as_slice.ptr, fan.as_slice.ptr, 5)
+  t.assert_eq_u64(9, written.to_u64, "fan 5 -> 9 indices")
+  t.assert(tri[0] == 10 and tri[1] == 11 and tri[2] == 12, "fan tri0")
+  t.assert(tri[3] == 10 and tri[4] == 12 and tri[5] == 13, "fan tri1")
+  t.assert(tri[6] == 10 and tri[7] == 13 and tri[8] == 14, "fan tri2")
+end

@@ -1,0 +1,79 @@
+# SPDX-License-Identifier: BSD-3-Clause
+# Copyright (c) 2026 buntatoes
+#
+# Central registry of isolated per-game Bitters graphics profiles.
+# To add a new title, create `games/g<appid>_<slug>.hln` and wire it here.
+
+import "types" as types
+import "g2784470_9kings" as g2784470
+import "g548430_drg" as g548430
+import "g739630_phasmophobia" as g739630
+import "g2379780_balatro" as g2379780
+import "g374320_ds3" as g374320
+import "g550_l4d2" as g550
+
+@[nogc]
+def game_profile_count() -> Usize
+  6
+end
+
+@[nogc]
+def game_profile_at(idx: Usize) -> types.GameProfile
+  if idx == 0
+    return g2784470.g2784470_profile()
+  elsif idx == 1
+    return g548430.g548430_profile()
+  elsif idx == 2
+    return g739630.g739630_profile()
+  elsif idx == 3
+    return g2379780.g2379780_profile()
+  elsif idx == 4
+    return g374320.g374320_profile()
+  elsif idx == 5
+    return g550.g550_profile()
+  end
+  types.default_game_profile()
+end
+
+@[nogc]
+priv def profile_matches_exe(p: types.GameProfile, exe_ptr: Ptr[U8]?, exe_len: Usize) -> Bool
+  if p.exe_count >= 1 and types.bytes_eql_icase(exe_ptr, exe_len, p.exe0_ptr, p.exe0_len)
+    return true
+  end
+  if p.exe_count >= 2 and types.bytes_eql_icase(exe_ptr, exe_len, p.exe1_ptr, p.exe1_len)
+    return true
+  end
+  if p.exe_count >= 3 and types.bytes_eql_icase(exe_ptr, exe_len, p.exe2_ptr, p.exe2_len)
+    return true
+  end
+  if p.exe_count >= 4 and types.bytes_eql_icase(exe_ptr, exe_len, p.exe3_ptr, p.exe3_len)
+    return true
+  end
+  false
+end
+
+@[nogc]
+def resolve_game(appid_ptr: Ptr[U8]?, appid_len: Usize, exe_ptr: Ptr[U8]?, exe_len: Usize) -> types.GameProfile
+  count = game_profile_count()
+  if appid_len > 0 and appid_ptr != nil
+    i: Usize = 0
+    while i < count
+      p = game_profile_at(i)
+      if p.appid_len > 0 and types.bytes_eql(p.appid_ptr, p.appid_len, appid_ptr, appid_len)
+        return p
+      end
+      i += 1
+    end
+  end
+  if exe_len > 0 and exe_ptr != nil
+    i: Usize = 0
+    while i < count
+      p = game_profile_at(i)
+      if profile_matches_exe(p, exe_ptr, exe_len)
+        return p
+      end
+      i += 1
+    end
+  end
+  types.default_game_profile()
+end

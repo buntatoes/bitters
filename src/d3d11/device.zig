@@ -6,7 +6,7 @@
 
 const std = @import("std");
 const abi = @import("../com/abi.zig");
-const simd_hash = @import("../simd/hash.zig");
+const simd_hash = @import("../simd/root.zig").hash;
 const dxgi = @import("../dxgi/types.zig");
 const dxgi_adapter = @import("../dxgi/adapter.zig");
 const dxgi_factory = @import("../dxgi/factory.zig");

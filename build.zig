@@ -68,6 +68,7 @@ const h_modules = [_]HModuleSpec{
     .{ .import_name = "d3d10_core_h", .src_path = "src/d3d10/d3d10_core.hln" },
     .{ .import_name = "resources_core_h", .src_path = "src/d3d11/resources_core.hln" },
     .{ .import_name = "ir_core_h", .src_path = "src/shader/ir_core.hln" },
+    .{ .import_name = "game_fixes_h", .src_path = "src/game_fixes.hln" },
 };
 
 pub fn build(b: *std.Build) void {

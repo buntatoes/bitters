@@ -1,0 +1,21 @@
+# SPDX-License-Identifier: BSD-3-Clause
+# Copyright (c) 2026 buntatoes
+#
+# Tier 2 Engine Module: Unreal Engine 4 (Bitters DXGI/D3D/Vulkan).
+# Shared UE4 deferred-rendering graphics policy inherited by all UE4 titles.
+
+import "../games/types" as types
+
+@[nogc]
+def ue4_profile() -> types.EngineProfile
+  p = types.EngineProfile.zero()
+  p.kind = types.EngineKind.ue4
+  p.name_ptr = types.ro_ptr("Unreal Engine 4")
+  p.name_len = 15
+  p.overrides.enable_d3d11_queries = types.ov_true
+  p.overrides.scale_to_surface_extent = types.ov_true
+  p.overrides.enable_geometry_shaders = types.ov_true
+  p.overrides.enable_reflected_descriptors = types.ov_true
+  p.overrides.enable_depth_only_null_ps = types.ov_true
+  p
+end

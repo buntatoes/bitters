@@ -1,0 +1,20 @@
+# SPDX-License-Identifier: BSD-3-Clause
+# Copyright (c) 2026 buntatoes
+#
+# Tier 2 Engine Module: Unity (Bitters DXGI/D3D/Vulkan).
+# Shared Unity graphics policy inherited by 9 Kings, Phasmophobia, and all Unity titles.
+
+import "../games/types" as types
+
+@[nogc]
+def unity_profile() -> types.EngineProfile
+  p = types.EngineProfile.zero()
+  p.kind = types.EngineKind.unity
+  p.name_ptr = types.ro_ptr("Unity")
+  p.name_len = 5
+  p.overrides.enable_d3d11_queries = types.ov_true
+  p.overrides.scale_to_surface_extent = types.ov_true
+  p.overrides.direct_dynamic_map = types.ov_true
+  p.overrides.dedup_pass_state = types.ov_true
+  p
+end

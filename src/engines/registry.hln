@@ -1,0 +1,48 @@
+# SPDX-License-Identifier: BSD-3-Clause
+# Copyright (c) 2026 buntatoes
+#
+# Tier 2 Engine Module Registry for Bitters.
+
+import "../games/types" as types
+import "generic" as generic
+import "unity" as unity
+import "ue4" as ue4
+import "ue5" as ue5
+import "sdl_love" as sdl_love
+import "source" as source
+
+@[nogc]
+def resolve_engine(kind: types.EngineKind) -> types.EngineProfile
+  match kind
+  when .unity
+    unity.unity_profile()
+  when .ue4
+    ue4.ue4_profile()
+  when .ue5
+    ue5.ue5_profile()
+  when .sdl_love
+    sdl_love.sdl_love_profile()
+  when .source
+    source.source_profile()
+  when .generic, .custom
+    generic.generic_profile()
+  end
+end
+
+@[nogc]
+def parse_engine_slug(slug_ptr: Ptr[U8]?, slug_len: Usize) -> types.EngineKind
+  if types.bytes_eql_icase_lit(slug_ptr, slug_len, "unity")
+    return types.EngineKind.unity
+  elsif types.bytes_eql_icase_lit(slug_ptr, slug_len, "ue4")
+    return types.EngineKind.ue4
+  elsif types.bytes_eql_icase_lit(slug_ptr, slug_len, "ue5")
+    return types.EngineKind.ue5
+  elsif types.bytes_eql_icase_lit(slug_ptr, slug_len, "sdl_love")
+    return types.EngineKind.sdl_love
+  elsif types.bytes_eql_icase_lit(slug_ptr, slug_len, "source")
+    return types.EngineKind.source
+  elsif types.bytes_eql_icase_lit(slug_ptr, slug_len, "custom")
+    return types.EngineKind.custom
+  end
+  types.EngineKind.generic
+end

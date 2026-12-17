@@ -1,0 +1,346 @@
+# SPDX-License-Identifier: BSD-3-Clause
+# Copyright (c) 2026 buntatoes
+#
+# Shared types for Bitters' 3-tier graphics compatibility architecture:
+#   Tier 1: Universal Core (DXGI/D3D/SPIR-V/Vulkan)
+#   Tier 2: Engine Modules (`engines/*.hln`)
+#   Tier 3: Per-Game Modules (`games/g<appid>_<slug>.hln`) wired through the layered router
+
+const ov_inherit: U8 = 0
+const ov_false: U8 = 1
+const ov_true: U8 = 2
+const ov_u8_inherit: U8 = 0
+
+@[repr(U8)]
+enum GameStatus
+  playable = 0
+  conditions = 1
+  in_progress = 2
+  planned = 3
+  broken = 4
+end
+
+@[repr(U8)]
+enum EngineKind
+  generic = 0
+  unity = 1
+  ue4 = 2
+  ue5 = 3
+  sdl_love = 4
+  source = 5
+  custom = 6
+end
+
+@[repr(C)]
+struct SwapChainCreateHookInfo
+  width: U32
+  height: U32
+  sync_interval: U32
+  allow_tearing: Bool
+  scale_to_surface_extent: Bool
+end
+
+@[repr(C)]
+struct PresentHookInfo
+  sync_interval: U32
+  flags: U32
+  backbuffer_w: U32
+  backbuffer_h: U32
+  surface_w: U32
+  surface_h: U32
+end
+
+@[repr(C)]
+struct PresentFrameHookInfo
+  present_index: U64
+  frame_draws: U64
+  gpu_opaque: Ptr[Void]?
+  backbuffer_opaque: Ptr[Void]?
+end
+
+@[repr(C)]
+struct DrawHookInfo
+  indexed: Bool
+  count: U32
+  instance_count: U32
+  start: U32
+  base_vertex: I32
+  rtv_count: U32
+  has_dsv: Bool
+  has_ps: Bool
+  has_gs: Bool
+  is_indirect: Bool
+  om_uav_mask: U8
+  ps_srv_mask: U32
+  rt0_width: U32
+  rt0_height: U32
+  rt0_depth: U32
+  rt0_format: U32
+  rt0_mip: U32
+  rt0_is_3d: Bool
+  dsv_width: U32
+  dsv_height: U32
+  dsv_format: U32
+  skip_draw: Bool
+  ctx_opaque: Ptr[Void]?
+  rtv_texs_opaque: Ptr[Void]?
+  rtv_tex3ds_opaque: Ptr[Void]?
+  dsv_tex_opaque: Ptr[Void]?
+  vs_opaque: Ptr[Void]?
+  ps_opaque: Ptr[Void]?
+  draw_state_opaque: Ptr[Void]?
+end
+
+@[repr(C)]
+struct ClearHookInfo
+  is_depth: Bool
+  width: U32
+  height: U32
+  format: U32
+  flags: U32
+  rgba: StaticArray[F32, 4]
+  depth: F32
+  stencil: U8
+end
+
+@[repr(C)]
+struct DispatchHookInfo
+  x: U32
+  y: U32
+  z: U32
+  is_indirect: Bool
+  srv_mask: U32
+  uav_mask: U8
+  cs_bytecode_len: Usize
+  uavs_opaque: Ptr[Void]?
+end
+
+# Direct Core Hook VTable routed exclusively for the active game/engine at attach time.
+# Every slot stores a C-ABI @[nogc] function pointer (or nil for zero overhead):
+#   on_init:             Fn(Ptr[U8]?, Usize) -> Void
+#   on_swapchain_create: Fn(Ptr[SwapChainCreateHookInfo]) -> Void
+#   on_present:          Fn(Ptr[PresentHookInfo]) -> Void
+#   on_present_frame:    Fn(Ptr[PresentFrameHookInfo]) -> Void
+#   on_create_shader:    Fn(U8, Usize) -> Void
+#   on_draw:             Fn(Ptr[DrawHookInfo]) -> Void
+#   on_clear:            Fn(Ptr[ClearHookInfo]) -> Void
+#   on_dispatch:         Fn(Ptr[DispatchHookInfo]) -> Void
+@[repr(C)]
+struct GameHooks
+  on_init: Ptr[Void]?
+  on_swapchain_create: Ptr[Void]?
+  on_present: Ptr[Void]?
+  on_present_frame: Ptr[Void]?
+  on_create_shader: Ptr[Void]?
+  on_draw: Ptr[Void]?
+  on_clear: Ptr[Void]?
+  on_dispatch: Ptr[Void]?
+end
+
+# Optional per-layer overrides (ov_inherit / 0 inherits from the layer below: Game -> Engine -> Core).
+@[repr(C)]
+struct PolicyOverrides
+  force_strict_sync: U8
+  prefer_mailbox_present: U8
+  enable_d3d11_queries: U8
+  scale_to_surface_extent: U8
+  direct_dynamic_map: U8
+  dedup_pass_state: U8
+  frames_in_flight: U8
+  enable_geometry_shaders: U8
+  enable_reflected_descriptors: U8
+  enable_depth_only_null_ps: U8
+  enable_trace_frame_dump: U8
+end
+
+# Concrete Tier 1 universal graphics defaults resolved via CorePolicy |> Engine.overrides |> Game.overrides.
+@[repr(C)]
+struct CorePolicy
+  force_strict_sync: Bool
+  prefer_mailbox_present: Bool
+  enable_d3d11_queries: Bool
+  scale_to_surface_extent: Bool
+  direct_dynamic_map: Bool
+  dedup_pass_state: Bool
+  frames_in_flight: U8
+  enable_geometry_shaders: Bool
+  enable_reflected_descriptors: Bool
+  enable_depth_only_null_ps: Bool
+  enable_trace_frame_dump: Bool
+end
+
+@[repr(C)]
+struct EngineProfile
+  kind: EngineKind
+  name_ptr: Ptr[U8]?
+  name_len: Usize
+  overrides: PolicyOverrides
+  hooks: GameHooks
+end
+
+@[repr(C)]
+struct GameProfile
+  appid_ptr: Ptr[U8]?
+  appid_len: Usize
+  name_ptr: Ptr[U8]?
+  name_len: Usize
+  engine: EngineKind
+  status: GameStatus
+  exe0_ptr: Ptr[U8]?
+  exe0_len: Usize
+  exe1_ptr: Ptr[U8]?
+  exe1_len: Usize
+  exe2_ptr: Ptr[U8]?
+  exe2_len: Usize
+  exe3_ptr: Ptr[U8]?
+  exe3_len: Usize
+  exe_count: U8
+  overrides: PolicyOverrides
+  hooks: GameHooks
+end
+
+@[nogc]
+def ro_ptr(p: Ptr[U8]) -> Ptr[U8]?
+  p
+end
+
+@[nogc]
+def empty_hooks() -> GameHooks
+  GameHooks.zero()
+end
+
+@[nogc]
+def empty_overrides() -> PolicyOverrides
+  PolicyOverrides.zero()
+end
+
+@[nogc]
+def default_core_policy() -> CorePolicy
+  CorePolicy.new(
+    false, # force_strict_sync
+    false, # prefer_mailbox_present
+    true,  # enable_d3d11_queries
+    true,  # scale_to_surface_extent
+    true,  # direct_dynamic_map
+    true,  # dedup_pass_state
+    2,     # frames_in_flight
+    true,  # enable_geometry_shaders
+    true,  # enable_reflected_descriptors
+    true,  # enable_depth_only_null_ps
+    false  # enable_trace_frame_dump
+  )
+end
+
+@[nogc]
+def apply_bool_ov(base: Bool, ov: U8) -> Bool
+  if ov == ov_false
+    return false
+  elsif ov == ov_true
+    return true
+  end
+  base
+end
+
+@[nogc]
+def apply_u8_ov(base: U8, ov: U8) -> U8
+  if ov != ov_u8_inherit
+    return ov
+  end
+  base
+end
+
+@[nogc]
+def core_policy_apply(base: CorePolicy, ov: PolicyOverrides) -> CorePolicy
+  CorePolicy.new(
+    apply_bool_ov(base.force_strict_sync, ov.force_strict_sync),
+    apply_bool_ov(base.prefer_mailbox_present, ov.prefer_mailbox_present),
+    apply_bool_ov(base.enable_d3d11_queries, ov.enable_d3d11_queries),
+    apply_bool_ov(base.scale_to_surface_extent, ov.scale_to_surface_extent),
+    apply_bool_ov(base.direct_dynamic_map, ov.direct_dynamic_map),
+    apply_bool_ov(base.dedup_pass_state, ov.dedup_pass_state),
+    apply_u8_ov(base.frames_in_flight, ov.frames_in_flight),
+    apply_bool_ov(base.enable_geometry_shaders, ov.enable_geometry_shaders),
+    apply_bool_ov(base.enable_reflected_descriptors, ov.enable_reflected_descriptors),
+    apply_bool_ov(base.enable_depth_only_null_ps, ov.enable_depth_only_null_ps),
+    apply_bool_ov(base.enable_trace_frame_dump, ov.enable_trace_frame_dump)
+  )
+end
+
+@[nogc]
+def default_game_profile() -> GameProfile
+  p = GameProfile.zero()
+  p.engine = EngineKind.generic
+  p.status = GameStatus.in_progress
+  p
+end
+
+@[nogc]
+def ascii_lower_byte(c: U8) -> U8
+  if c >= 'A' and c <= 'Z'
+    return c + 32
+  end
+  c
+end
+
+@[nogc]
+def bytes_eql(a_ptr: Ptr[U8]?, a_len: Usize, b_ptr: Ptr[U8]?, b_len: Usize) -> Bool
+  if a_len != b_len
+    return false
+  end
+  if a_len == 0
+    return true
+  end
+  if a_ptr == nil or b_ptr == nil
+    return false
+  end
+  i: Usize = 0
+  while i < a_len
+    if a_ptr[i] != b_ptr[i]
+      return false
+    end
+    i += 1
+  end
+  true
+end
+
+@[nogc]
+def bytes_eql_icase(a_ptr: Ptr[U8]?, a_len: Usize, b_ptr: Ptr[U8]?, b_len: Usize) -> Bool
+  if a_len != b_len
+    return false
+  end
+  if a_len == 0
+    return true
+  end
+  if a_ptr == nil or b_ptr == nil
+    return false
+  end
+  i: Usize = 0
+  while i < a_len
+    if ascii_lower_byte(a_ptr[i]) != ascii_lower_byte(b_ptr[i])
+      return false
+    end
+    i += 1
+  end
+  true
+end
+
+@[nogc]
+def bytes_eql_icase_lit(a_ptr: Ptr[U8]?, a_len: Usize, lit: String) -> Bool
+  if a_len != lit.len
+    return false
+  end
+  if a_len == 0
+    return true
+  end
+  if a_ptr == nil
+    return false
+  end
+  i: Usize = 0
+  while i < a_len
+    if ascii_lower_byte(a_ptr[i]) != ascii_lower_byte(lit[i])
+      return false
+    end
+    i += 1
+  end
+  true
+end

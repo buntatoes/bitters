@@ -1,0 +1,25 @@
+# SPDX-License-Identifier: BSD-3-Clause
+# Copyright (c) 2026 buntatoes
+#
+# Tier 3 Isolated Bitters Graphics Profile: Deep Rock Galactic (Steam AppID 548430).
+# Inherits shared UE4 graphics policy from `engines/ue4.hln`; keep any
+# DRG-specific graphics overrides or hooks strictly here.
+
+import "types" as types
+
+@[nogc]
+def g548430_profile() -> types.GameProfile
+  p = types.default_game_profile()
+  p.appid_ptr = types.ro_ptr("548430")
+  p.appid_len = 6
+  p.name_ptr = types.ro_ptr("Deep Rock Galactic")
+  p.name_len = 18
+  p.engine = types.EngineKind.ue4
+  p.status = types.GameStatus.in_progress
+  p.exe0_ptr = types.ro_ptr("FSD.exe")
+  p.exe0_len = 7
+  p.exe1_ptr = types.ro_ptr("FSD-Win64-Shipping.exe")
+  p.exe1_len = 22
+  p.exe_count = 2
+  p
+end
